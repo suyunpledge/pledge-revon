@@ -69,9 +69,11 @@ class ComputerTests(unittest.TestCase):
                  'class': 'menu_item', 'actions': ['click']} for i in range(60)]
         rows[-1]['name'] = '保存'
         calls = []
+        captures = []
 
         @contextmanager
         def controls():
+            captures.append(1)
             def dispatch(ref, action, text, before_input):
                 before_input()
                 calls.append((ref, action))
@@ -82,14 +84,17 @@ class ComputerTests(unittest.TestCase):
         register_computer_tools(self.registry, background=True)
         self.ctx.extras['artifact_inline_limit'] = 900
         page = self.observe()
+        first_id = page['observation_id']
         seen = list(page['state']['elements'])
         while 'next_offset' in page:
             result = self.registry.invoke('computer_observe', {'offset': page['next_offset']}, self.ctx)
             self.assertTrue(result.ok, result.error)
             self.assertLessEqual(len(result.content), 900)
             page = json.loads(result.content)
+            self.assertEqual(page['observation_id'], first_id)
             seen.extend(page['state']['elements'])
         self.assertEqual(seen, rows)
+        self.assertEqual(len(captures), 1)
         args = {'observation_id': page['observation_id'], 'ref': seen[-1]['ref'], 'action': 'click'}
         receipt = self.registry.invoke('computer_act', args, self.ctx)
         self.assertTrue(receipt.ok, receipt.error)
@@ -98,6 +103,34 @@ class ComputerTests(unittest.TestCase):
         self.assertFalse(self.registry.invoke('computer_act', args, self.ctx).ok)
         self.assertEqual(calls, [(rows[-1]['ref'], 'click')])
 
+    def test_background_pages_are_pinned_and_never_extend_approval_lifetime(self):
+        from contextlib import nullcontext
+        rows = [{'ref': 'row-' + str(i), 'actions': ['click']} for i in range(20)]
+        self.driver.background_controls = lambda: nullcontext(({'elements': rows}, None))
+        self.registry = ToolRegistry()
+        register_computer_tools(self.registry, background=True)
+        self.ctx.extras['artifact_inline_limit'] = 600
+        self.session.clock = lambda: 0
+        # Seed sometimes serializes both optional first-page fields explicitly.
+        initial = self.registry.invoke('computer_observe', {'offset': 0, 'observation_id': ''}, self.ctx)
+        self.assertTrue(initial.ok, initial.error)
+        first = json.loads(initial.content)
+        args = {'offset': first['next_offset'], 'observation_id': first['observation_id']}
+        rows[args['offset']]['ref'] = 'newly-arrived'
+        page = self.registry.invoke('computer_observe', args, self.ctx)
+        self.assertTrue(page.ok)
+        row = json.loads(page.content)['state']['elements'][0]
+        self.assertEqual(row['ref'], 'row-' + str(args['offset']))
+        rejected = self.registry.invoke('computer_act', {'observation_id': first['observation_id'],
+                                        'ref': row['ref'], 'action': 'click'}, self.ctx)
+        self.assertEqual(rejected.meta['error_code'], 'stale_observation')
+        self.observe()
+        self.assertEqual(self.registry.invoke('computer_observe', args, self.ctx).meta['error_code'], 'stale_observation')
+        fresh = self.observe()
+        self.session.clock = lambda: self.session.ttl + 1
+        args.update(offset=fresh['next_offset'], observation_id=fresh['observation_id'])
+        self.assertEqual(self.registry.invoke('computer_observe', args, self.ctx).meta['error_code'], 'stale_observation')
+
     def test_stale_state_and_expiry_do_not_send_input(self):
         observation = self.observe(); self.driver.text = 'external edit'
         self.assertEqual(self.act(observation).meta['error_code'], 'stale_observation')
@@ -105,6 +138,18 @@ class ComputerTests(unittest.TestCase):
         observation = self.observe(); self.session.clock = lambda: 100
         self.assertFalse(self.act(observation).ok)
         self.assertFalse(self.driver.inputs)
+
+    def test_revocation_at_dispatch_stops_post_action_reads_and_replay(self):
+        from unittest.mock import Mock
+        observed = self.observe()
+        self.driver.observe = Mock(wraps=self.driver.observe)
+        self.driver.act = Mock(side_effect=lambda *_: self.session.revoke())
+        result = self.act(observed)
+        self.assertEqual(result.meta['execution_state'], 'unknown')
+        self.assertEqual(result.meta['error_code'], 'cancelled_after_dispatch')
+        self.driver.observe.assert_called_once()  # pre-dispatch revalidation only
+        self.assertFalse(self.act(observed).ok)
+        self.driver.act.assert_called_once()
 
     def test_approval_denial_and_change_during_approval(self):
         observation = self.observe(); self.session.approve = None

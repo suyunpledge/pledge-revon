@@ -13,28 +13,58 @@ def _menu_action(role, available, state):
         return {0: 'expand', 1: 'collapse', 2: 'expand'}.get(state)
 
 
+def _wait_for_readback(matches, refresh, clock, sleep):
+    """Poll the bound pattern. An occluded browser can need one accessibility refresh."""
+    start = clock()
+    deadline = start + 1.5
+    refreshed = False
+    while not matches():
+        now = clock()
+        if now >= deadline:
+            raise RuntimeError('操作已派发，尚未读回预期状态。请检查目标，避免重复操作。')
+        if refresh is not None and now - start >= .25:
+            refreshed = refresh()
+            refresh = None
+            if refreshed:
+                continue
+        sleep(min(.05, deadline - now))
+    return 'scroll_into_view' if refreshed else None
+
+
+def _act_on_pattern(handle, op, observed, before_input, *, refresh=None, clock=time.monotonic, sleep=time.sleep):
+    """Dispatch once. Verify stateful actions on the same UIA pattern, never on adjacent controls."""
+    if op == 'invoke':
+        before_input()
+        handle.Invoke()
+        return 'dispatched_with_post_observation'
+
+    if op == 'toggle':
+        prop, perform = 'CurrentToggleState', handle.Toggle
+        # UIA supports three states; the provider decides its toggle cycle.
+        expected = {0, 1, 2} - {observed}
+    elif op == 'select':
+        prop, perform, expected = 'CurrentIsSelected', handle.Select, {True}
+    elif op == 'expand':
+        prop, perform, expected = 'CurrentExpandCollapseState', handle.Expand, {1}
+    elif op == 'collapse':
+        prop, perform, expected = 'CurrentExpandCollapseState', handle.Collapse, {0}
+    else:
+        raise ValueError('Unsupported background control pattern')
+
+    if getattr(handle, prop) != observed:
+        raise ValueError('目标控件状态已变化，请重新观察。')
+    before_input()
+    perform()
+    _wait_for_readback(lambda: getattr(handle, prop) in expected, refresh, clock, sleep)
+    return op + '_readback'
+
+
 def _set_value(handle, text, before_input, *, refresh=None, clock=time.monotonic, sleep=time.sleep):
     if handle.CurrentIsReadOnly:
         raise ValueError('文本框已变为只读。')
     before_input()
     handle.SetValue(text)
-    # Chromium can acknowledge SetValue before its accessibility tree updates.
-    # Poll only the same pattern on the same element; never repeat the write.
-    start = clock()
-    deadline = start + 1.5
-    refresh_used = False
-    while handle.CurrentValue != text:
-        now = clock()
-        if refresh is not None and now - start >= .25:
-            refresh_used = refresh()
-            refresh = None
-            if refresh_used:
-                continue
-        remaining = deadline - now
-        if remaining <= 0:
-            raise RuntimeError('文本已派发，尚未读回预期值。请检查目标状态后再继续。')
-        sleep(min(.05, remaining))
-    return 'scroll_into_view' if refresh_used else None
+    return _wait_for_readback(lambda: handle.CurrentValue == text, refresh, clock, sleep)
 
 
 @contextmanager
@@ -127,10 +157,11 @@ def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
             role = CONTROL_TYPES.get(get('ControlType'), 'control')
             operations = {}
             row = {'ref': ref, 'class': role, 'name': str(get('Name') or '')[:256]}
-            menu_action = _menu_action(role, get('IsExpandCollapsePatternAvailable'),
-                                       get('ExpandCollapseExpandCollapseState'))
+            menu_state = get('ExpandCollapseExpandCollapseState')
+            menu_action = _menu_action(role, get('IsExpandCollapsePatternAvailable'), menu_state)
             if menu_action:
                 operations[menu_action] = menu_action
+                row['expand_state'] = menu_state
             for op, available in patterns:
                 if get(available) != True:
                     continue
@@ -152,40 +183,40 @@ def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
             if operations:
                 row['actions'] = list(operations)
                 elements.append(row)
-                targets[ref] = (element, operations)
+                targets[ref] = (element, operations, row)
         state = {'elements': elements, 'truncated': found.Length > 256,
                  '_value_revision': hashlib.sha256(json.dumps(values).encode()).hexdigest()}
         if edge_page:
             state['document_ref'] = document_id
 
         def dispatch(ref, action, text, before_input):
-            element, operations = targets[ref]
+            element, operations, row = targets[ref]
             if element.CurrentProcessId != pid or element.CurrentIsPassword or not element.CurrentIsEnabled:
                 raise ValueError('后台控件已变化，请重新观察。')
             op = operations[action]
-            pattern, method = {'toggle': ('Toggle', 'Toggle'), 'select': ('SelectionItem', 'Select'),
-                               'invoke': ('Invoke', 'Invoke'), 'value': ('Value', 'SetValue'),
-                               'expand': ('ExpandCollapse', 'Expand'), 'collapse': ('ExpandCollapse', 'Collapse')}[op]
+            pattern = {'toggle': 'Toggle', 'select': 'SelectionItem', 'invoke': 'Invoke',
+                       'value': 'Value', 'expand': 'ExpandCollapse', 'collapse': 'ExpandCollapse'}[op]
             raw = element.GetCurrentPattern(getattr(uia, 'UIA_' + pattern + 'PatternId'))
             handle = raw.QueryInterface(getattr(uia, 'IUIAutomation' + pattern + 'Pattern'))
-            if op == 'value':
-                def refresh():
-                    # Chromium can receive the edit while its occluded AX tree
-                    # still advertises the old value. Refresh only its bound item.
-                    current = _edge_document(browser, client, uia, pid)
-                    if tuple(current.GetRuntimeId()) != document_id or element.CurrentIsPassword or not element.CurrentIsEnabled:
-                        raise ValueError('网页或字段已变化，请核对写入结果。')
-                    raw_scroll = element.GetCurrentPattern(uia.UIA_ScrollItemPatternId)
-                    if not raw_scroll:
-                        return False
-                    scroll = raw_scroll.QueryInterface(uia.IUIAutomationScrollItemPattern)
-                    before_input()
-                    scroll.ScrollIntoView()
-                    return True
-                return _set_value(handle, text, before_input, refresh=refresh if edge_page else None)
-            else:
+            def refresh():
+                current = _edge_document(browser, client, uia, pid)
+                if tuple(current.GetRuntimeId()) != document_id or element.CurrentIsPassword or not element.CurrentIsEnabled:
+                    raise ValueError('网页或控件已变化，请核对操作结果。')
+                raw_scroll = element.GetCurrentPattern(uia.UIA_ScrollItemPatternId)
+                if not raw_scroll:
+                    return False
+                scroll = raw_scroll.QueryInterface(uia.IUIAutomationScrollItemPattern)
                 before_input()
-                getattr(handle, method)()
+                scroll.ScrollIntoView()
+                return True
+
+            refresh_state = refresh if edge_page else None
+            if op == 'value':
+                return _set_value(handle, text, before_input, refresh=refresh_state)
+            state_field = {'toggle': 'checked', 'select': 'selected',
+                           'expand': 'expand_state', 'collapse': 'expand_state'}.get(op)
+            observed = row.get(state_field)
+            return _act_on_pattern(handle, op, observed, before_input, refresh=refresh_state)
 
         yield state, dispatch
     finally:

@@ -23,7 +23,8 @@ def inspect_window(driver, frame, request):
         # An accessibility provider may throw COMError or return a malformed
         # property. The captured client image is still valid for local OCR.
         tree = None
-    if tree is not None and tree['window']['process_id'] != driver.process_id:
+    if tree is not None and (tree['window']['process_id'] != driver.process_id
+                             or tree['window'].get('window_id') != driver.window):
         raise ValueError('Selected window changed during UI Automation')
     elements = []
     for item in (tree or {}).get('elements', []):
@@ -68,6 +69,8 @@ def inspect_window(driver, frame, request):
         x, y = item['center_px']
         return {'source': 'visfunc_uia', 'status': 'found', 'control': describe(item), 'point': {
             'found': True, 'x': x - origin_x, 'y': y - origin_y, 'label': _label(item)}}
+    if tree and tree['truncated']:
+        return {'source': 'visfunc_uia', 'status': 'partial', 'candidates': []}
     if role:
         return {'source': 'visfunc_uia', 'status': 'not_found' if tree else 'unavailable'}
 

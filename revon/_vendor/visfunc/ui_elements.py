@@ -379,6 +379,7 @@ def list_elements(
             "title": window.CurrentName or "",
             "bbox_px": [rect.left, rect.top, rect.right, rect.bottom],
             "process_id": window.CurrentProcessId,
+            "window_id": int(window.CurrentNativeWindowHandle or 0),
         },
         "elements": items,
         "truncated": truncated,
@@ -397,9 +398,10 @@ def find_element(
     want = _plain(query)
     if not want:
         raise ValueError("query must contain text")
+    kind = control_type.strip().casefold() if control_type is not None else None
     hits = []
     for element in result["elements"]:
-        if control_type is not None and element["control_type"] != control_type:
+        if kind is not None and element["control_type"].casefold() != kind:
             continue
         names = [
             element["name"],

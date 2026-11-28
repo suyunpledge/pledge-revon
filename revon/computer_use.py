@@ -140,10 +140,10 @@ class ComputerSession:
                 break
         return encode(payload)
 
-    def observe(self, ctx, *, background=False, offset=0):
+    def observe(self, ctx, *, background=False, offset=0, observation_id=None):
         try:
             with self.operation(ctx.cancellation):
-                return self._observe(ctx, background, offset)
+                return self._observe(ctx, background, offset, observation_id)
         except LockCancelled as exc:
             return self._failure('cancelled', str(exc))
 
@@ -158,15 +158,24 @@ class ComputerSession:
                     return element
             raise ValueError('当前观察中没有可操作的对应控件。')
 
-    def _observe(self, ctx, background, offset):
+    def _observe(self, ctx, background, offset, observation_id):
         with self._lock:
-            self._observations.pop(ctx.secret_scope, None)
             if self._revoked.is_set():
                 return self._failure('capability_revoked', 'Computer capability was revoked')
             if ctx.cancellation is not None and ctx.cancellation.is_set():
                 return self._failure('cancelled', 'Computer observation cancelled')
             try:
-                observation = self._capture(ctx.secret_scope, background)
+                if offset:
+                    observation = self._observations.get(ctx.secret_scope)
+                    if (not background or not observation or observation.get('input_mode') != 'background'
+                            or (observation_id is not None and observation['observation_id'] != observation_id)
+                            or self.clock() - observation['captured_at'] > self.ttl):
+                        return self._failure('stale_observation', 'Control page expired or was replaced. Read again from offset 0.')
+                    if offset >= len(observation['state']['elements']):
+                        return self._failure('invalid_arguments', 'Offset exceeds the observed control list')
+                else:
+                    self._observations.pop(ctx.secret_scope, None)
+                    observation = self._capture(ctx.secret_scope, background)
                 if self._revoked.is_set() or ctx.cancellation is not None and ctx.cancellation.is_set():
                     self._observations.pop(ctx.secret_scope, None)
                     return self._failure('cancelled', 'Computer observation cancelled')
@@ -178,12 +187,12 @@ class ComputerSession:
 
     def act(self, args, ctx, *, background=False, approve=None):
         try:
-            with self.operation(ctx.cancellation):
-                return self._act(args, ctx, background, approve)
+            with self.operation(ctx.cancellation) as token:
+                return self._act(args, ctx, background, approve, token)
         except LockCancelled as exc:
             return self._failure('cancelled', str(exc))
 
-    def _act(self, args, ctx, background, approve):
+    def _act(self, args, ctx, background, approve, token):
         if (set(args) - {'observation_id', 'ref', 'action', 'text'}
                 or not isinstance(args.get('action'), str)
                 or args.get('action') not in (BACKGROUND_ACTIONS if background else NATIVE_ACTIONS)
@@ -210,7 +219,9 @@ class ComputerSession:
                     details.update(control=element.get('name', ''), role=element.get('class', ''))
                 if approver is None or not approver(self.driver.target_id, details):
                     return self._failure('approval_required', 'Computer action was not approved by the host')
-                if ctx.cancellation is not None and ctx.cancellation.is_set():
+                if self._revoked.is_set():
+                    return self._failure('capability_revoked', 'Computer capability was revoked before input')
+                if token.is_set():
                     return self._failure('cancelled', 'Computer action cancelled before dispatch')
                 # Approval may wait while the target moves, navigates or changes.
                 with self._snapshot(background) as (current, dispatch):
@@ -220,7 +231,7 @@ class ComputerSession:
 
                     def start_input():
                         nonlocal dispatched
-                        if self._revoked.is_set() or ctx.cancellation is not None and ctx.cancellation.is_set():
+                        if token.is_set():
                             raise LockCancelled('Computer action cancelled before input')
                         if self.clock() - before['captured_at'] > self.ttl:
                             raise TimeoutError('Observation expired before input; observe again')
@@ -230,23 +241,23 @@ class ComputerSession:
 
                     arguments = (args['ref'], args['action'], args.get('text', ''))
                     if background:
-                        readback_refresh = dispatch(*arguments, before_input=start_input)
+                        readback = dispatch(*arguments, before_input=start_input)
                     else:
                         start_input()
                         dispatch(*arguments)
-                after = self._capture(ctx.secret_scope, background)
                 # Cancellation after dispatch must not hide possible effects.
-                if ctx.cancellation is not None and ctx.cancellation.is_set():
+                after = None if token.is_set() else self._capture(ctx.secret_scope, background)
+                if after is None or token.is_set():
                     self._observations.pop(ctx.secret_scope, None)
                     return self._failure('cancelled_after_dispatch', 'Action may have completed; observe before continuing', unknown=True)
                 verification = 'post_observation'
                 if background:
-                    verification = 'value_readback' if args['action'] == 'type_text' else 'dispatched_with_post_observation'
+                    verification = 'value_readback' if args['action'] == 'type_text' else (readback or 'dispatched_with_post_observation')
                 meta = {
                     'execution_state': 'completed', 'verification': verification,
                     'changed': after['revision'] != before['revision']}
-                if background and args['action'] == 'type_text' and readback_refresh == 'scroll_into_view':
-                    meta['readback_refresh'] = readback_refresh
+                if background and args['action'] == 'type_text' and readback == 'scroll_into_view':
+                    meta['readback_refresh'] = readback
                 return ToolResult(True, self._receipt(ctx, after), meta=meta)
             except Exception as exc:
                 self._observations.pop(ctx.secret_scope, None)
@@ -265,22 +276,28 @@ def register_computer_tools(registry, *, background=False, approve=None):
     """Trusted host opt-in only. Missing capability never exposes usable tools."""
     def observe(args, ctx):
         offset = args.get('offset', 0)
-        if set(args) - ({'offset'} if background else set()) or type(offset) is not int or not 0 <= offset < 256:
-            return ComputerSession._failure('invalid_arguments', 'Use an advertised background control page offset')
-        return ctx.extras['computer'].observe(ctx, background=background, offset=offset)
+        observation_id = args.get('observation_id')
+        if (set(args) - ({'offset', 'observation_id'} if background else set())
+                or type(offset) is not int or not 0 <= offset < 256
+                or 'observation_id' in args and (not isinstance(observation_id, str)
+                                                 or bool(offset) != bool(observation_id))):
+            return ComputerSession._failure('invalid_arguments', 'Use {} for a fresh observation. For more controls pass the last next_offset and observation_id.')
+        return ctx.extras['computer'].observe(ctx, background=background, offset=offset, observation_id=observation_id)
     def act(args, ctx):
         return ctx.extras['computer'].act(args, ctx, background=background, approve=approve)
     registry.register(ToolSpec('computer_observe',
         'List actionable accessibility controls in the selected background window, with fresh single-use refs. '
-        'Pass next_offset as offset for more controls. Use computer_act only for actions listed on a current ref.' if background else
+        'Start with {}. For the next page pass next_offset as offset and the same observation_id. Use computer_act only for actions listed on a current ref.' if background else
         'List classic native controls (buttons, text boxes) of the host-selected window with fresh refs. '
         'For Qt or other custom windows, use computer_screenshot with list_controls=true or target when available.',
         observe, schema={'type': 'object', 'properties': {
-            'offset': {'type': 'integer', 'minimum': 0, 'maximum': 255}} if background else {},
+            'offset': {'type': 'integer', 'minimum': 0, 'maximum': 255},
+            'observation_id': {'type': 'string', 'description': 'ID from the preceding page, for nonzero offset'}} if background else {},
             'additionalProperties': False}),
         trusted=True, effect=ToolEffect.READ, requires=('computer',))
     registry.register(ToolSpec('computer_act', 'One approved action on the selected control using a current observation/ref. '
-        'type_text replaces the entire value. Returns fresh controls. Button effects may arrive asynchronously; '
+        'type_text replaces the entire value. Background checkbox, selection and menu actions read back the target state. '
+        'Returns fresh controls. Button effects may arrive asynchronously; '
         'verify the application result before repeating. If outcome is unknown, inspect before continuing.',
         act, read_only=False, schema={'type': 'object', 'properties': {
             'observation_id': {'type': 'string'}, 'ref': {'type': 'string'},

@@ -20,6 +20,19 @@ from .workspace_service import field, button
 CONTROL_LABELS = {'type_text': '设置文本', 'click': '执行', 'expand': '展开菜单', 'collapse': '收起菜单'}
 
 
+def _control_subtitle(item):
+    parts = [item['class']]
+    checked = {0: '未勾选', 1: '已勾选', 2: '部分勾选'}.get(item.get('checked'))
+    expanded = {0: '已收起', 1: '已展开', 2: '部分展开'}.get(item.get('expand_state'))
+    if checked:
+        parts.append(checked)
+    if 'selected' in item:
+        parts.append('已选中' if item['selected'] else '未选中')
+    if expanded:
+        parts.append(expanded)
+    return ' · '.join(parts)
+
+
 def launch_background_edge(home, address):
     url = str(address or '').strip()
     parts = urlsplit(url)
@@ -76,7 +89,7 @@ class ComputerService:
             for item in observation.get('state', {}).get('elements', []):
                 allowed = item['actions'] if self.lane and self.lane.clicks else []
                 rows.append(dict(id=observation['observation_id'] + '|' + item['ref'],
-                    title=item.get('name') or item['class'], subtitle=item['class'],
+                    title=item.get('name') or item['class'], subtitle=_control_subtitle(item),
                     actions=[button('control_' + op, CONTROL_LABELS[op])
                              for op in allowed]))
         else:
@@ -196,6 +209,7 @@ class ComputerService:
                 if 'next_offset' not in (self.controls or {}):
                     raise ValueError('控件列表已更新，请重新读取。')
                 args['offset'] = self.controls['next_offset']
+                args['observation_id'] = self.controls['observation_id']
         elif action.startswith('control_') and action[8:] in CONTROL_LABELS:
             if not self.lane or not self.lane.background or not self.lane.clicks or self.host.profile == 'sandbox':
                 raise PermissionError('请先授权后台控件输入。')

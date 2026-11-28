@@ -60,6 +60,14 @@ class RecognitionTests(unittest.TestCase):
         self.assertIsNone(_menu_action('menu_item', True, 3))
         self.assertIsNone(_menu_action('button', True, 0))
 
+    def test_control_list_renders_observed_states(self):
+        from qt_frontend.computer_service import _control_subtitle
+        self.assertEqual(_control_subtitle({'class': 'button'}), 'button')
+        for state, label in enumerate(('未勾选', '已勾选', '部分勾选')):
+            self.assertEqual(_control_subtitle({'class': 'checkbox', 'checked': state}), 'checkbox · ' + label)
+        self.assertIn('已选中', _control_subtitle({'class': 'list_item', 'selected': True}))
+        self.assertIn('已收起', _control_subtitle({'class': 'menu_item', 'expand_state': 0}))
+
     def test_background_text_readback_waits_without_repeating_the_write(self):
         from unittest.mock import Mock, PropertyMock
         from revon.computer_background import _set_value
@@ -77,6 +85,32 @@ class RecognitionTests(unittest.TestCase):
                     _set_value(handle, 'new', before_input, clock=lambda: now[0], sleep=sleep)
             handle.SetValue.assert_called_once_with('new')
             before_input.assert_called_once_with()
+
+    def test_stateful_background_actions_verify_the_same_pattern_without_replay(self):
+        from unittest.mock import Mock, PropertyMock
+        from revon.computer_background import _act_on_pattern
+        for op, method, prop, initial, final in [
+                ('toggle', 'Toggle', 'CurrentToggleState', 1, 2),
+                ('select', 'Select', 'CurrentIsSelected', False, True),
+                ('expand', 'Expand', 'CurrentExpandCollapseState', 2, 1),
+                ('collapse', 'Collapse', 'CurrentExpandCollapseState', 1, 0)]:
+            with self.subTest(op=op):
+                handle, guard = Mock(), Mock()
+                setattr(type(handle), prop, PropertyMock(side_effect=[initial, initial, final]))
+                result = _act_on_pattern(handle, op, initial, guard, clock=lambda: 0., sleep=lambda _: None)
+                self.assertEqual(result, op + '_readback')
+                getattr(handle, method).assert_called_once_with()
+                guard.assert_called_once_with()
+
+        handle, guard = Mock(CurrentToggleState=1), Mock()
+        with self.assertRaisesRegex(ValueError, '已变化'):
+            _act_on_pattern(handle, 'toggle', 0, guard)
+        handle.Toggle.assert_not_called()
+        guard.assert_not_called()
+        times = iter([0., 1.5])
+        with self.assertRaisesRegex(RuntimeError, '尚未读回'):
+            _act_on_pattern(handle, 'toggle', 1, guard, clock=lambda: next(times))
+        handle.Toggle.assert_called_once_with()
 
     def test_occluded_edge_refreshes_only_a_stale_readback_and_never_rewrites(self):
         from unittest.mock import Mock
@@ -105,6 +139,26 @@ class RecognitionTests(unittest.TestCase):
                 self.assertEqual(refresh.call_count, int(initial == 'old'))
                 authorize.assert_called_once_with()
                 handle.SetValue.assert_called_once_with('new')
+
+    def test_occluded_edge_refreshes_toggle_and_selection_without_repeating_input(self):
+        from unittest.mock import Mock
+        from revon.computer_background import _act_on_pattern
+        for op, prop, method in [('toggle', 'CurrentToggleState', 'Toggle'),
+                                 ('select', 'CurrentIsSelected', 'Select')]:
+            with self.subTest(op=op):
+                handle = Mock(**{prop: 0})
+                now = [0.]
+                def sleep(seconds):
+                    now[0] += seconds
+                def refresh():
+                    self.assertGreaterEqual(now[0], .25)
+                    setattr(handle, prop, 1)
+                    return True
+                refresh_once = Mock(side_effect=refresh)
+                self.assertEqual(_act_on_pattern(handle, op, 0, lambda: None, refresh=refresh_once,
+                                                 clock=lambda: now[0], sleep=sleep), op + '_readback')
+                refresh_once.assert_called_once_with()
+                getattr(handle, method).assert_called_once_with()
 
     def test_edge_page_binding_rejects_replacement_document(self):
         driver = WindowsControlDriver.__new__(WindowsControlDriver)
@@ -138,7 +192,7 @@ class RecognitionTests(unittest.TestCase):
         field = dict(label, name='显示名称', control_type='edit', focused=True,
                      automation_id='parent.' * 30 + 'editLabel', value='QA-private-value')
         row = dict(label, name='Model A', control_type='list_item', selected=True)
-        tree = {'window': {'process_id': 34}, 'elements': [label] * 65 + [field, row], 'truncated': False}
+        tree = {'window': {'process_id': 34, 'window_id': 12}, 'elements': [label] * 65 + [field, row], 'truncated': False}
         with patch.object(computer_visfunc.ui_elements, 'list_elements', return_value=tree):
             result = computer_visfunc.inspect_window(driver, frame, {})
             focus, selected = result['controls'][:2]
@@ -147,7 +201,7 @@ class RecognitionTests(unittest.TestCase):
             self.assertTrue(focus['focused'] and focus['id'].endswith('editLabel'))
             self.assertTrue(selected['selected'])
             self.assertNotIn(field['value'], str(result))
-            found = computer_visfunc.inspect_window(driver, frame, {'target': focus['id'], 'role': 'edit'})
+            found = computer_visfunc.inspect_window(driver, frame, {'target': focus['id'], 'role': ' Edit '})
             self.assertEqual(found['control'], focus)
 
     def test_ambiguous_disabled_and_other_window_do_not_produce_a_point(self):
@@ -155,7 +209,7 @@ class RecognitionTests(unittest.TestCase):
         driver = SimpleNamespace(window=12, process_id=34)
         frame = {'rect': [-400, 20, 0, 300], 'client_rect': [-394, 51, -6, 294]}
         item = {'name': '提交', 'control_type': 'button', 'center_px': [-200, 110], 'enabled': True}
-        tree = {'window': {'process_id': 34}, 'elements': [item, dict(item)], 'truncated': False}
+        tree = {'window': {'process_id': 34, 'window_id': 12}, 'elements': [item, dict(item)], 'truncated': False}
         with patch.object(computer_visfunc.ui_elements, 'list_elements', return_value=tree) as read:
             inspect = lambda: computer_visfunc.inspect_window(driver, frame, {'target': '提交', 'role': 'button'})
             self.assertEqual(inspect()['status'], 'ambiguous')
@@ -163,6 +217,15 @@ class RecognitionTests(unittest.TestCase):
             self.assertEqual(inspect()['point']['x'], 200)
             item['enabled'] = False
             self.assertEqual(inspect()['status'], 'disabled')
+            tree['truncated'] = True
+            tree['elements'] = []
+            partial = computer_visfunc.inspect_window(driver, frame, {'target': '提交'})
+            self.assertEqual(partial['status'], 'partial')
+            self.assertNotIn('point', partial)
+            tree['window']['window_id'] = 13
+            with self.assertRaises(ValueError):
+                inspect()
+            tree['window']['window_id'] = 12
             tree['window']['process_id'] = 56
             with self.assertRaises(ValueError):
                 inspect()
@@ -204,6 +267,11 @@ def fixture(folder, background=False):
     for control in (edit, QCheckBox('Enabled option'), save, canvas):
         layout.addWidget(control)
     if background:
+        from PySide6.QtWidgets import QListWidget
+        profiles = QListWidget()
+        profiles.addItems(['First profile', 'Second profile'])
+        profiles.setCurrentRow(0)
+        layout.addWidget(profiles)
         secret = QLineEdit()
         secret.setEchoMode(QLineEdit.EchoMode.Password)
         secret.setAccessibleName('Private password fixture')
@@ -347,10 +415,13 @@ class BackgroundTests(unittest.TestCase):
                 names = {schema['function']['name'] for schema in lane.schemas()}
                 self.assertIn('computer_act', names)
                 self.assertFalse(names & {'computer_key', 'computer_type', 'computer_click'})
+                verifications = []
                 def call(name, args):
                     before = desktop_state()
                     result = lane.call(name, args)
                     self.assertTrue(result['ok'], result.get('error'))
+                    if name == 'computer_act':
+                        verifications.append(result['meta']['verification'])
                     after = desktop_state()
                     # In an interactive session the human may move the pointer or
                     # change apps. Compare positions/focus over idle intervals and
@@ -360,7 +431,8 @@ class BackgroundTests(unittest.TestCase):
                     return json.loads(result['content'])
                 state = call('computer_observe', {})
                 self.assertNotIn('Private password fixture', str(state))
-                for label, action in [('Profile name', 'type_text'), ('Enabled option', 'click'), ('Apply profile', 'click')]:
+                for label, action in [('Profile name', 'type_text'), ('Enabled option', 'click'),
+                                      ('Second profile', 'click'), ('Apply profile', 'click')]:
                     control = next(row for row in state['state']['elements'] if row['name'] == label)
                     args = {'observation_id': state['observation_id'], 'ref': control['ref'], 'action': action}
                     if action == 'type_text':
@@ -370,15 +442,26 @@ class BackgroundTests(unittest.TestCase):
                     self.assertFalse(lane.call('computer_act', args)['ok'])
                     if label == 'Enabled option':
                         self.assertEqual(next(row for row in state['state']['elements'] if row['name'] == label)['checked'], 1)
+                    if label == 'Second profile':
+                        self.assertTrue(next(row for row in state['state']['elements'] if row['name'] == label)['selected'])
+                located = call('computer_screenshot', {'target': 'Enabled option', 'role': 'CheckBox'})
+                self.assertEqual(located['local']['source'], 'visfunc_uia')
+                self.assertEqual(located['local']['status'], 'found')
+                self.assertEqual(located['local']['control']['checked'], 'on')
                 # UIA Invoke may return before Qt delivers its clicked signal.
                 deadline = time.monotonic() + 3
-                while not (root / 'invocations').exists() and time.monotonic() < deadline:
+                marker = root / 'invocations'
+                while time.monotonic() < deadline:
+                    if marker.exists() and marker.read_text(encoding='ascii'):
+                        break
                     desktop_state()
                     time.sleep(.02)
                 self.assertEqual((root / 'applied').read_text(encoding='utf8'), '后台中文 42')
                 self.assertEqual((root / 'invocations').read_text(encoding='ascii'), '1')
                 self.assertFalse((root / 'desktop-input').exists(), 'target received foreground activation or desktop input')
-                self.assertEqual(decisions, ['Profile name', 'Enabled option', 'Apply profile'])
+                self.assertEqual(decisions, ['Profile name', 'Enabled option', 'Second profile', 'Apply profile'])
+                self.assertEqual(verifications, ['value_readback', 'toggle_readback', 'select_readback',
+                                                'dispatched_with_post_observation'])
             finally:
                 (root / 'close').touch()
                 proc.wait(timeout=8)
