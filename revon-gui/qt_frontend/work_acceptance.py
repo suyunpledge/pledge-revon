@@ -191,24 +191,40 @@ def bind_audit(state, result, arguments=None):
     source_matches = source == expected or (arguments and Path(arguments.get('source', '')) == expected
                                             and source.is_absolute() and not expected.is_absolute()
                                             and bool(expected.parts) and source.parts[-len(expected.parts):] == expected.parts)
-    if (source_matches and result.get('ok') and a.get('source_sha256') == edit['before']
-            and a.get('target_sha256') == edit['after'] and a.get('mask_sha256') == edit['mask_hash']
-            and Path(a.get('target', '')) == Path(edit['target'])
+    if not (source_matches and result.get('ok') and a.get('source_sha256') == edit['before']
+            and a.get('mask_sha256') == edit['mask_hash'] and Path(a.get('target', '')) == Path(edit['target'])
             and Path(a.get('mask', '')) == Path(edit['mask'])):
-        return {'outside': a['outside_pixels'], 'different': a['different_pixels']}
-    return None
+        return None
+    current = a.get('target_sha256')
+    outside, different = a.get('outside_pixels'), a.get('different_pixels')
+    if (type(outside) is not int or type(different) is not int or not 0 <= different <= outside
+            or not isinstance(current, str) or not current):
+        return None
+    receipt = {'outside': outside, 'different': different}
+    if current != edit['after']:
+        if not re.fullmatch('[0-9a-f]{64}', current):
+            return None
+        receipt['changed_target_sha256'] = current
+    if different:
+        receipt['coordinates'] = [(p['x'], p['y']) for p in a.get('differences', [])[:16]
+                                  if isinstance(p, dict) and type(p.get('x')) is int and type(p.get('y')) is int]
+    return receipt
 
 
 def check_rows(state, audit, files):
     edit = state.get('edit') or {}
-    check = edit.get('check', {})
+    # Layout and survivor positions belong to the original edit result. The
+    # mask comparison is a new observation of the current file at that path.
+    stale = (audit or {}).get('changed_target_sha256')
+    measured = audit is not None and 'different' in audit
+    check = {} if stale else edit.get('check', {})
     observed = check.get('observations', [])
     groups = {g['id']: g['color'] for g in edit.get('requested', {}).get('objects', [])}
     relations = {(groups.get(e.get('subject')), e.get('relation'), groups.get(e.get('target')))
                  for e in check.get('relations', []) if e.get('satisfied')}
-    values = {'original': '原图 SHA-256 与编辑前一致' if audit else '',
-              'outside': f"实际掩膜外 {audit['outside']} 像素，差异 0" if audit and audit['different'] == 0 else '',
-              'positions': '保留物体的位置已与原图核对' if audit and edit.get('kept') else '',
+    values = {'original': '原图 SHA-256 与编辑前一致' if measured else '',
+              'outside': f"实际掩膜外 {audit['outside']} 像素，差异 0" if measured and audit['different'] == 0 else '',
+              'positions': '保留物体的位置已与原图核对' if measured and not stale and edit.get('kept') else '',
 
               'local': '已执行局部移除' if edit and not state.get('generation_attempted') else ''}
     rows = []
@@ -228,15 +244,33 @@ def check_rows(state, audit, files):
             path = kind[5:]
             if files.get(path) and files[path] == state.get('baseline', {}).get(path):
                 proof = f'{path} 编辑前后 SHA-256 一致'
-        detail = proof or ('选区外有差异' if kind == 'outside' and audit else '缺少匹配的工具证据')
-        rows.append((row['text'], bool(proof), detail))
+        detail = proof or '缺少匹配的工具证据'
+        if kind == 'outside' and measured and audit['different']:
+            detail = f"实际掩膜外 {audit['outside']} 个像素中有 {audit['different']} 个不同"
+            points = '、'.join(f'({x}, {y})' for x, y in audit.get('coordinates', []))
+            if points:
+                detail += '，从左上角起的差异坐标：' + points
+        elif stale and kind in ('counts', 'positions', 'relation'):
+            detail = '原布局回执对应修改前的版本'
+        status = 'verified' if proof else 'unverified'
+        if kind == 'outside' and measured and audit['different']:
+            status = 'failed'
+        rows.append({'condition': row['text'], 'verified': bool(proof), 'status': status, 'evidence': detail})
+    if stale:
+        rows.append({'condition': '修正版与编辑回执对应', 'verified': False, 'status': 'failed',
+                     'evidence': f"SHA-256 已变化（{edit['after'][:12]} → {stale[:12]}），旧回执已失效"})
     return rows
 
 
 def final_text(state, rows):
-    lines = ['逐项核验' if all(ok for _, ok, _ in rows) else '以下是本轮核验结果，仍有条件未确认。']
+    if any(r['status'] == 'failed' for r in rows):
+        heading = '验收未通过。'
+    else:
+        heading = '逐项核验' if all(r['verified'] for r in rows) else '以下是本轮核验结果，仍有条件未确认。'
+    lines = [heading]
     if state.get('edit'):
         lines.append('修正版：' + state['edit']['target'])
-    for text, ok, detail in rows:
-        lines.append(f"- {'已验证' if ok else '未验证'} · {text}（{detail}）")
+    labels = {'verified': '已验证', 'failed': '未通过', 'unverified': '未验证'}
+    for row in rows:
+        lines.append(f"- {labels[row['status']]} · {row['condition']}（{row['evidence']}）")
     return '\n'.join(lines)

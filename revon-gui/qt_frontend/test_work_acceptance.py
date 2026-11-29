@@ -95,6 +95,58 @@ class PreservationTests(unittest.TestCase):
             self.assertEqual(calls.count('verify_selection_pixels'), 1)
             self.assertIn('差异 0', result.text)
 
+    def test_changed_candidate_rechecked_on_resume_without_model_or_second_edit(self):
+        from hashlib import sha256
+        from PIL import Image
+        from .selection_pixels import save_selection, sidecar
+
+        class Client:
+            def list_tools(self, **_):
+                return []
+            def stream_chat(self, *_args, **_opts):
+                raise AssertionError('A stale receipt must be checked before model execution')
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            source, target = root / 'source.png', root / 'target.png'
+            mask = sidecar(target)
+            image = Image.new('RGB', (12, 10), (16, 22, 33))
+            image.save(source)
+            source_hash = sha256(source.read_bytes()).hexdigest()
+            mask_hash = save_selection(mask, Image.new('L', (1, 1), 255), (1, 1, 2, 2), image.size, source_hash)
+            image.putpixel((1, 1), (7, 8, 9))
+            image.save(target)
+            expected = sha256(target.read_bytes()).hexdigest()
+            edit = dict(source=str(source), target=str(target), mask=str(mask), before=source_hash,
+                        after=expected, mask_hash=mask_hash, kept=True)
+            for outside, allowed in ((True, True), (False, True), (True, False)):
+                with self.subTest(outside=outside, pixels_enabled=allowed):
+                    candidate = image.copy()
+                    candidate.putpixel((9, 3) if outside else (1, 1), (17, 22, 33))
+                    candidate.save(target)
+                    current = sha256(target.read_bytes()).hexdigest()
+                    task = ChatMessage('user', '继续', work_checks={'edit':edit, 'editing':True,
+                        'requirements':[{'kind':k,'text':k} for k in ('outside','original','positions')]})
+                    calls = []
+                    def dispatch(tool, args, cancel):
+                        calls.append(tool[1])
+                        return call(tool, args, root, None, cancel)
+                    reply = run(Client(), [task], model='test', effort=None, cancel=threading.Event(), resuming=True,
+                                authorize=lambda *_:None, mcp=(tools({}),dispatch), chunk=lambda _:None,
+                                tool_filter=lambda n: allowed or n != a.PIXELS, checkpoint=lambda _:None,
+                                status=lambda _:None, next_round=lambda:None).text
+                    self.assertEqual(calls, ['file_fingerprint'] + (['verify_selection_pixels'] if allowed else []))
+                    self.assertIn('验收未通过', reply)
+                    self.assertIn('旧回执已失效', reply)
+                    self.assertEqual('(9, 3)' in reply, outside and allowed)
+                    statuses = {r['condition']: r['status'] for r in task.work_checks['last_review']}
+                    self.assertEqual(statuses['positions'], 'unverified')
+                    self.assertEqual(statuses['original'], 'verified' if allowed else 'unverified')
+                    self.assertEqual(statuses['outside'], ('failed' if outside else 'verified') if allowed else 'unverified')
+                    restored = ChatMessage.from_session_dict(task.to_session_dict())
+                    self.assertEqual(restored.work_checks['last_pixel_failure']['changed_target_sha256'], current)
+                    self.assertEqual(sha256(target.read_bytes()).hexdigest(), current)
+
     def test_receipt_for_other_target_or_mask_cannot_satisfy_check(self):
         s = {'edit': {'source': 'a.png', 'target': 'b.png', 'mask': 'mask.png', 'before': '1',
                       'after': '2', 'mask_hash': '3'}}

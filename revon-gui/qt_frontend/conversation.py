@@ -380,6 +380,11 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
     if not chat_mode:
         checks = begin_checks()
 
+    def read_edit_audit(edit):
+        paths = {k: edit[k] for k in ('source', 'target', 'mask')}
+        observed = host_read(acceptance.PIXELS, paths)
+        return acceptance.bind_audit(checks, observed, paths)
+
     def finish(result):
         nonlocal audit
         if not checks:
@@ -388,14 +393,16 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             raise GenerationCancelled('已停止核验')
         edit = checks.get('edit')
         if edit and not audit:
-            paths = {k: edit[k] for k in ('source', 'target', 'mask')}
-            observed = host_read(acceptance.PIXELS, paths)
-            audit = acceptance.bind_audit(checks, observed, paths)
+            audit = read_edit_audit(edit)
         rows = acceptance.check_rows(checks, audit, file_hashes(checks['baseline']))
-        checks['last_review'] = [{'condition': t, 'verified': ok, 'evidence': detail} for t, ok, detail in rows]
+        if audit and (audit.get('changed_target_sha256') or audit.get('different')):
+            checks['last_pixel_failure'] = audit
+        else:
+            checks.pop('last_pixel_failure', None)
+        checks['last_review'] = rows
         checkpoint(copy.deepcopy(messages))
         report = acceptance.final_text(checks, rows)
-        if not all(ok for _, ok, _ in rows):
+        if not all(r['verified'] for r in rows):
             result.text = report
         else:
             result.text = (result.text.strip() + '\n\n' + report).strip()
@@ -403,6 +410,19 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         return result
 
     if resuming:
+        # Check the current artifact before letting the model act on historical
+        # receipts. This observation stays local and does not rewrite the prefix.
+        edit = checks.get('edit') if checks else None
+        if edit:
+            fingerprint = host_read(acceptance.DIGEST, {'path': edit['target']})
+            digest = fingerprint.get('sha256')
+            if (fingerprint.get('ok') and Path(fingerprint.get('path', '')) == Path(edit['target'])
+                    and isinstance(digest, str) and re.fullmatch('[0-9a-f]{64}', digest) and digest != edit['after']):
+                audit = read_edit_audit(edit)
+                if audit is None:
+                    audit = {'changed_target_sha256': digest}
+                if audit.get('changed_target_sha256'):
+                    return finish(CompletionResult(''))
         task = next(m for m in reversed(messages) if m.role == 'user')
         resume_note = ChatMessage('user', '继续这个任务。根据上面的工具回执和当前清单，只执行剩余步骤。'
             '已经提交成功的操作直接使用原结果；结果不明的操作先核实。当前清单：'
