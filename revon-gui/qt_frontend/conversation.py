@@ -31,6 +31,7 @@ TOOL_LABELS = {
     'inspect_image_layout': '核验原图布局',
     'verify_selection_pixels': '逐像素复核选区外', 'file_fingerprint': '核对文件 SHA-256',
     'remove_extra_image_object': '局部移除多余物体',
+    'restore_selection_pixel': '从原图恢复指定像素',
     'office_list': '列出办公文件', 'office_read': '读取办公内容', 'office_create': '新建办公文件',
     'office_apply': '提交办公编辑', 'office_export': '导出办公文件',
     'view_image': '查看图片', 'office_render': '渲染办公页面', 'read_pdf': '阅读 PDF',
@@ -380,6 +381,11 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
     if not chat_mode:
         checks = begin_checks()
 
+    def model_tools():
+        restricted = bool(checks and checks.get('pixel_request'))
+        return [row for row in tools or () if
+                (row['function']['name'] == acceptance.RESTORE) == restricted] or None
+
     def read_edit_audit(edit):
         paths = {k: edit[k] for k in ('source', 'target', 'mask')}
         observed = host_read(acceptance.PIXELS, paths)
@@ -392,28 +398,45 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         if cancel.is_set():
             raise GenerationCancelled('已停止核验')
         edit = checks.get('edit')
+        if edit and checks.get('pixel_request') and edit.get('pixel_change') and 'survivors' in edit:
+            from .image_removal import _kept_in_place
+            observed = host_read(acceptance.LAYOUT, {'path': edit['target'], 'object_layout': edit['requested']})
+            report = observed.get('object_report') or {}
+            if (observed.get('ok') and observed.get('files') == [edit['target']] and
+                    report.get('selected_sha256') == edit['after'] and report.get('requested') == edit['requested']
+                    and report.get('checks')):
+                edit['check'] = report['checks'][-1]
+                edit['kept'] = bool(edit['survivors']) and _kept_in_place(edit['survivors'], edit['check'])
         if edit and not audit:
             audit = read_edit_audit(edit)
         rows = acceptance.check_rows(checks, audit, file_hashes(checks['baseline']))
         if audit and (audit.get('changed_target_sha256') or audit.get('different')):
             checks['last_pixel_failure'] = audit
-        else:
+        elif audit is not None:
             checks.pop('last_pixel_failure', None)
         checks['last_review'] = rows
         checkpoint(copy.deepcopy(messages))
         report = acceptance.final_text(checks, rows)
         if not all(r['verified'] for r in rows):
-            result.text = report
+            result.text = ((checks.get('pixel_error', '') + '\n') if checks.get('pixel_error') else '') + report
         else:
             result.text = (result.text.strip() + '\n\n' + report).strip()
         result.responses_replay = []
         return result
 
+    if checks and checks.get('pixel_request'):
+        edit = checks['edit']
+        if (edit.get('pixel_change') or {}).get('point') == checks['pixel_request'] and not checks.get('last_pixel_failure'):
+            return finish(CompletionResult(''))
+        if not model_tools():
+            checks['pixel_error'] = '当前权限或工具设置未开放单像素恢复。'
+            return finish(CompletionResult(''))
+
     if resuming:
         # Check the current artifact before letting the model act on historical
         # receipts. This observation stays local and does not rewrite the prefix.
         edit = checks.get('edit') if checks else None
-        if edit:
+        if edit and not checks.get('pixel_request'):
             fingerprint = host_read(acceptance.DIGEST, {'path': edit['target']})
             digest = fingerprint.get('sha256')
             if (fingerprint.get('ok') and Path(fingerprint.get('path', '')) == Path(edit['target'])
@@ -505,7 +528,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                 if office_followup and not chat_mode and attempt == 0 and retries_left:
                     callbacks['retryable_office_round'] = True
                 result = client.stream_chat(current, model=model, reasoning_effort=effort, temperature=temperature,
-                                            on_chunk=emit, cancel_event=cancel, tools=tools, **callbacks)
+                                            on_chunk=emit, cancel_event=cancel, tools=model_tools(), **callbacks)
                 if on_usage:
                     on_usage(getattr(result, 'usage', None))
                 recovered_stream = attempt > 0
@@ -544,6 +567,10 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         result = stream(current, turn + 1)
         pending_images.clear()
         if not result.tool_calls:
+            if checks and checks.get('pixel_request') and not verify_hint and turn + 1 < max_turns:
+                verify_at = len(execution_messages())
+                verify_hint = '本轮尚无单像素恢复回执。请仅调用单像素恢复工具，坐标使用用户指定的值。'
+                continue
             if (checks and not verify_hint and not checks.get('edit') and turn + 1 < max_turns
                     and (checks['editing'] or any(r['kind'] == 'other' for r in checks['requirements']))):
                 verify_at = len(execution_messages())
@@ -555,7 +582,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         if authorize is None and enter_work is None and on_todos is None:
             raise GatewayError('当前连接没有工具执行权限。')
         calls = prepare_calls(result.tool_calls, model=getattr(result, 'model', '') or model)
-        available = {row['function']['name'] for row in tools or []}
+        available = {row['function']['name'] for row in model_tools() or []}
         for call in calls:
             function = call['function']
             name = function['name']
@@ -613,6 +640,9 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                             raise ValueError('请先检查本批三张图片，再继续读取。')
                         if checks:
                             acceptance.check_action(checks, name, arguments)
+                        if name == acceptance.RESTORE:
+                            from .pixel_restore import bound_arguments
+                            arguments = bound_arguments(checks, arguments)
                         desktop_grant = authorize(name, arguments, cancel)
                     if cancel.is_set():
                         raise GenerationCancelled('已停止工具调用')
@@ -648,6 +678,15 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                                 # Persist intent without an incomplete assistant/tool batch.
                                 checkpoint(copy.deepcopy(messages[:batch_start]))
                             response = invoke(arguments, dispatch_local)
+                            if name == acceptance.RESTORE and target == ('visual', 'restore_selection_pixel') and response.get('ok'):
+                                change = response['pixel_change']
+                                edit = checks['edit']
+                                survivors = edit.get('check', {}).get('observations', []) if edit.get('kept') else []
+                                edit.update(target=response['files'][0], mask=change['mask'], after=change['output_sha256'],
+                                            pixel_change=change, survivors=survivors, check={}, kept=False)
+                                checks.pop('last_pixel_failure', None)
+                                checks.pop('pixel_error', None)
+                                checkpoint(copy.deepcopy(messages[:batch_start]))
                             if local_edit:
                                 acceptance.record_edit(checks, arguments, response)
                                 if checks.get('edit') or response.get('meta', {}).get('execution_state') == 'not_started':
@@ -672,7 +711,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                             meta.update({k: desktop_grant[k] for k in ('desktop_profile', 'desktop_role')
                                          if k in desktop_grant})
                         if name == 'keystone_tool_search' and response.get('ok'):
-                            response = desktop_discovery(response, arguments, tools)
+                            response = desktop_discovery(response, arguments, model_tools())
             if name == 'keystone_fetch_url' and response.get('meta', {}).get('may_need_browser'):
                 from revon.web_backends import browser_reader
                 reader = browser_reader(row['function']['name'] for row in tools)
@@ -684,7 +723,11 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                 receipt(name, response)
             if progress is not None:
                 stage('result', tool_label(name) + ' · ' + receipt_outcome(response))
-            if (name == 'keystone_generate_image' and name in mcp_tools and mcp_tools[name][1] == ('media', 'image')
+            if name == acceptance.RESTORE and checks and checks.get('pixel_request') and not image_review:
+                image_review = response.get('content') or response.get('error') or '未取得像素恢复回执。'
+                if not response.get('ok'):
+                    checks['pixel_error'] = image_review
+            elif (name == 'keystone_generate_image' and name in mcp_tools and mcp_tools[name][1] == ('media', 'image')
                     and (response.get('dimensions_match') is False or response.get('layout_verified') is False
                          or response.get('object_report', {}).get('verified') is False)):
                 image_review = response['content']

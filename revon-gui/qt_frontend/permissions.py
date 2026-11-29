@@ -9,7 +9,7 @@ from pack_runtime import TOOLS as PACK_TOOLS
 
 MEDIATED = READ_PATH_TOOLS | set(READERS) | CATALOG.keys() | OFFICE.keys() | PACK_TOOLS.keys() | {'write_file', 'edit_file', 'apply_patch', 'delete_file', 'tool_search',
                              'public_search', 'view_image', 'inspect_image_layout', 'file_fingerprint', 'verify_selection_pixels', 'remove_extra_image_object', 'read_pdf', 'office_render', 'run_check', '7zip_extract', 'generate_image', 'generate_video',
-                             'calculator', 'datetime', 'text_transform', 'unit_convert'}
+                             'calculator', 'datetime', 'text_transform', 'unit_convert', 'restore_selection_pixel'}
 
 
 def tool_available(profile, name):
@@ -44,9 +44,12 @@ def authorize(profile, workspace, name, args, approve, cancel=None, template=Non
     name = name.removeprefix('keystone_')
     policy = profile_policy(Policy(workspace=Path(workspace).resolve()), profile)
     paths = [str(v) for k, v in args.items() if k in {'path', 'file', 'root', 'target', 'source', 'destination'} and v]
-    if name == 'verify_selection_pixels':
+    if name in {'verify_selection_pixels', 'restore_selection_pixel'}:
         from .selection_pixels import comparison_paths
         paths = [str(p) for p in comparison_paths(workspace, args)]
+        if name == 'restore_selection_pixel':
+            from .local_tool_runtime import workspace_path
+            paths.append(str(workspace_path(workspace, args.get('destination'))))
     if name == 'apply_patch':
         blocks = args.get('patches', args.get('edits', []))
         if not isinstance(blocks, list):
@@ -62,7 +65,7 @@ def authorize(profile, workspace, name, args, approve, cancel=None, template=Non
         effect = ToolEffect.READ
     if name in {'office_list', 'office_read', 'office_render'}:
         effect = ToolEffect.FILE_READ
-    if name in WRITE_TOOLS or name in FILES or name in OFFICE_WRITES or name in {'7zip_extract', 'comfyui_run', 'generate_image', 'generate_video', 'remove_extra_image_object'}:
+    if name in WRITE_TOOLS or name in FILES or name in OFFICE_WRITES or name in {'7zip_extract', 'comfyui_run', 'generate_image', 'generate_video', 'remove_extra_image_object', 'restore_selection_pixel'}:
         effect = ToolEffect.WRITE
     if name == 'run_check':
         # The Work handler uses the composed policy and presents the resolved command

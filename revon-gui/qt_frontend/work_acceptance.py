@@ -7,6 +7,8 @@ from pathlib import Path
 from revon.secrets import redact
 
 EDIT = 'keystone_remove_extra_image_object'
+RESTORE = 'keystone_restore_selection_pixel'
+LAYOUT = 'keystone_inspect_image_layout'
 PIXELS = 'keystone_verify_selection_pixels'
 DIGEST = 'keystone_file_fingerprint'
 READ_ONLY_OBSERVERS = frozenset(('visual', name) for name in
@@ -23,6 +25,14 @@ DIRECTIONS = dict(左='left_of', 右='right_of', 上='above', 下='below')
 COLOR = '[' + ''.join(COLORS) + ']'
 PAIR_COUNT = re.compile(rf'({COLOR})(?:色|船|和|、)*({COLOR})(?:色|两色|折纸船|船)*各([一二三四五六七八1-8])(艘|个|只)')
 PAIR_POSITION = re.compile(rf'({COLOR})[^，,；;]{{0,10}}?(?:在|位于)({COLOR})[^，,；;]{{0,7}}?([左右上下])')
+
+# Treat an explicit positive instruction as a narrowing of a failed edit. A
+# coordinate appearing in a question, negation, or audit alone grants no write.
+PIXEL_COMMAND = re.compile(
+    r'(?:^|[。；;！!\n，,])\s*(?:请|现在|只|仅|仅仅|仅需|只需)*(?:把|将)\s*'
+    r'(?:修正版(?:中|的)?|坐标(?:为)?|位于|\s)*[（(]\s*(\d{1,6})\s*[,，]\s*(\d{1,6})\s*[)）]'
+    r'\s*(?:处|的|这|个|单|一|\s)*像素(?:值)?(?:恢复|还原)(?:为|成|到)原图(?:中|对应|的|像素|数|值)*'
+    r'(?=\s*(?:[。；;！!\n，,]|$))')
 
 
 def layout_checks(clause):
@@ -75,23 +85,36 @@ def open_checks(messages):
     if not isinstance(text, str):
         return None
     previous = users[-2].work_checks if len(users) > 1 else None
+    points = PIXEL_COMMAND.findall(text)
+    point = [int(n) for n in points[0]] if len(points) == 1 else None
     if previous:
         source = previous.get('source_path')
         references_source = source and source in text
         review = previous.get('last_review', [])
         pending = not review or any(not r.get('verified') for r in review)
-        same_task = FOLLOW.search(text) or references_source or (
+        same_task = FOLLOW.search(text) or references_source or (point and previous.get('last_pixel_failure')) or (
             pending and re.search(r'刚才|上一步|该文件|其余|剩下|这张|the remaining|previous task', text, re.I))
         if not same_task or re.search(r'新任务|另一个任务|重新开始|start over|new task', text, re.I):
             previous = None
     data = copy.deepcopy(previous) if previous else {}
+    data.pop('pixel_request', None)
+    data.pop('pixel_error', None)
+    if point and data.get('editing') and data.get('edit') and data.get('last_pixel_failure'):
+        data['pixel_request'] = point
     editing = bool(data.get('editing') or IMAGE_EDIT.search(text))
     data.pop('request_frame', None)
     data.pop('last_review', None)
     rows = data.get('requirements', [])
     for row in conditions(text, editing):
+        if data.get('pixel_request') and row['kind'] == 'other' and re.fullmatch(
+                r'(?:其他|其余|其它)(?:所有)?像素(?:都|全部|均)?(?:保持)?不变', row['text']):
+            continue
         if row not in rows:
             rows.append(row)
+    if data.get('pixel_request'):
+        requirement = {'kind': 'pixel', 'point': point, 'text': f'只恢复 ({point[0]}, {point[1]}) 到原图像素值'}
+        if requirement not in rows:
+            rows.append(requirement)
     if not rows:
         return None
     if editing and not previous:
@@ -227,10 +250,16 @@ def check_rows(state, audit, files):
               'positions': '保留物体的位置已与原图核对' if measured and not stale and edit.get('kept') else '',
 
               'local': '已执行局部移除' if edit and not state.get('generation_attempted') else ''}
+    if values['local'] and state.get('pixel_request') and edit.get('pixel_change'):
+        values['local'] = '沿用上一轮移除结果，本轮仅恢复指定像素'
     rows = []
     for row in state['requirements']:
         kind = row['kind']
         proof = values.get(kind)
+        if kind == 'pixel' and measured and not stale:
+            change = edit.get('pixel_change') or {}
+            if change.get('point') == row['point'] and change.get('output_sha256') == edit.get('after'):
+                proof = f"全图仅此点变化，RGBA {change['before']} → {change['after']}"
         if audit and kind == 'counts':
             selected = [r for r in observed if r.get('color') in row['colors'] and r.get('corroborated')]
             if (all(sum(r['color'] == c for r in selected) == row['count'] for c in row['colors'])

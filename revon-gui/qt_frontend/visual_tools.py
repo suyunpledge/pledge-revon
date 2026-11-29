@@ -55,6 +55,11 @@ def tools(provider, *, chat=False):
             'Use the same path on follow-up; omit count for unrestricted quantities.',
             obj({'path': {'type': 'string', 'description': 'Existing workspace PNG, JPEG or WebP path.'},
                  'object_layout': OBJECT_LAYOUT}, 'path', 'object_layout'))
+        coordinate = {'type': 'integer', 'minimum': 0, 'description': 'Zero-based pixel coordinate.'}
+        catalog['restore_selection_pixel'] = (
+            'Restore exactly the explicitly requested failed outside-mask pixel from the original into a new PNG. '
+            'The workbench binds the files from the failed receipt and verifies the result. Call once with x and y.',
+            obj({'x': coordinate, 'y': coordinate}, 'x', 'y'))
         catalog['remove_extra_image_object'] = (
             'On explicit request, remove one extra object in a named quadrant of an existing workspace image '
             'on solid or directional backgrounds. When the wood grain turns or a full matching patch is missing, '
@@ -153,6 +158,9 @@ def call(target, args, workspace, folder, cancel, *, chat=False):
         if key == 'verify_selection_pixels':
             from .selection_pixels import verify
             return verify(workspace, args, cancel)
+        if key == 'restore_selection_pixel':
+            from .pixel_restore import restore
+            return restore(workspace, args, cancel)
         if key == 'remove_extra_image_object':
             from .image_removal import remove_extra
             return remove_extra(workspace, args, cancel)
