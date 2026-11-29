@@ -337,6 +337,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
     context_at = len(messages)
     checks = None
     audit = None
+    layout_attempt = None
     verify_hint = ''
     verify_at = 0
 
@@ -419,21 +420,18 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         return acceptance.bind_audit(checks, observed, paths)
 
     def finish(result):
-        nonlocal audit
+        nonlocal audit, layout_attempt
         if not checks:
             return result
         if cancel.is_set():
             raise GenerationCancelled('已停止核验')
         edit = checks.get('edit')
-        if edit and checks.get('pixel_request') and edit.get('pixel_change') and 'survivors' in edit:
-            from .image_removal import _kept_in_place
+        if (edit and edit.get('pixel_change') and 'survivors' in edit and not edit.get('check')
+                and layout_attempt != edit['after'] and not (audit or {}).get('changed_target_sha256')):
+            layout_attempt = edit['after']
             observed = host_read(acceptance.LAYOUT, {'path': edit['target'], 'object_layout': edit['requested']})
-            report = observed.get('object_report') or {}
-            if (observed.get('ok') and observed.get('files') == [edit['target']] and
-                    report.get('selected_sha256') == edit['after'] and report.get('requested') == edit['requested']
-                    and report.get('checks')):
-                edit['check'] = report['checks'][-1]
-                edit['kept'] = bool(edit['survivors']) and _kept_in_place(edit['survivors'], edit['check'])
+            acceptance.bind_layout(edit, observed)
+            audit = None
         if edit and not audit:
             audit = read_edit_audit(edit)
         rows = acceptance.check_rows(checks, audit, file_hashes(checks['baseline']))
@@ -724,6 +722,13 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                                 # Persist intent without an incomplete assistant/tool batch.
                                 checkpoint(copy.deepcopy(messages[:batch_start]))
                             response = invoke(arguments, dispatch_local)
+                            edit = (checks or {}).get('edit')
+                            if (target == ('visual', 'inspect_image_layout') and name == acceptance.LAYOUT
+                                    and edit and edit.get('pixel_change') and 'survivors' in edit
+                                    and arguments.get('path') == edit['target'] and arguments.get('object_layout') == edit['requested']):
+                                layout_attempt = edit['after']
+                                acceptance.bind_layout(edit, response)
+                                audit = None
                             if name == acceptance.RESTORE and target == ('visual', 'restore_selection_pixel') and response.get('ok'):
                                 change = response['pixel_change']
                                 edit = checks['edit']

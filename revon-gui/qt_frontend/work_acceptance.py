@@ -159,6 +159,10 @@ def conditions(text, editing):
     return requirements
 
 
+def read_only_clause(row):
+    return row['kind'] == 'other' and READ_ONLY.fullmatch(row['text']) is not None
+
+
 def open_checks(messages):
     users = [m for m in messages if m.role == 'user']
     if not users:
@@ -200,6 +204,10 @@ def open_checks(messages):
     data.pop('request_frame', None)
     data.pop('last_review', None)
     rows = data.get('requirements', [])
+    # A turn-scoped prohibition is enforced by the actual dispatch allowlist.
+    # A later affirmative request can authorize a new edit.
+    if previous and previous.get('observe_only'):
+        rows = [row for row in rows if not read_only_clause(row)]
     for row in conditions(text, editing):
         if data.get('pixel_request') and row['kind'] == 'other' and re.fullmatch(
                 r'(?:其他|其余|其它)(?:所有)?像素(?:都|全部|均)?(?:保持)?不变', row['text']):
@@ -298,6 +306,22 @@ def record_edit(state, arguments, result):
                      'region': arguments.get('region'), 'group': arguments.get('group')}
 
 
+def bind_layout(edit, result):
+    """Attach a local read-only receipt to the exact repaired file and contract."""
+    from .image_removal import _kept_in_place
+    report = result.get('object_report') or {}
+    checks = report.get('checks') or []
+    if (result.get('ok') and result.get('files') == [edit['target']]
+            and report.get('selected_sha256') == edit['after']
+            and report.get('requested') == edit['requested'] and checks
+            and isinstance(checks[-1].get('observations'), list)):
+        edit['check'] = checks[-1]
+        edit['kept'] = bool(edit['survivors']) and _kept_in_place(edit['survivors'], edit['check'])
+        edit.pop('layout_error', None)
+    elif not edit.get('check') and result.get('error'):
+        edit['layout_error'] = str(result['error'])[:240]
+
+
 def bind_audit(state, result, arguments=None):
     edit = state.get('edit')
     a = result.get('pixel_audit') or {}
@@ -351,6 +375,8 @@ def check_rows(state, audit, files):
     for row in state['requirements']:
         kind = row['kind']
         proof = values.get(kind)
+        if state.get('observe_only') and read_only_clause(row):
+            proof = '本轮工具权限仅允许只读核验'
         if kind == 'pixel' and measured and not stale:
             change = edit.get('pixel_change') or {}
             if change.get('point') == row['point'] and change.get('output_sha256') == edit.get('after'):
@@ -376,6 +402,8 @@ def check_rows(state, audit, files):
                 detail += '，从左上角起的差异坐标：' + points
         elif stale and kind in ('counts', 'positions', 'relation'):
             detail = '原布局回执对应修改前的版本'
+        elif not proof and kind in ('counts', 'positions', 'relation') and edit.get('layout_error'):
+            detail = edit['layout_error']
         status = 'verified' if proof else 'unverified'
         if kind == 'outside' and measured and audit['different']:
             status = 'failed'

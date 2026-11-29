@@ -11,6 +11,47 @@ from .visual_tools import call, tools
 
 
 class PreservationTests(unittest.TestCase):
+    def test_read_only_followup_retries_missing_layout_once_without_replaying_edit(self):
+        box = {'label': 'boat', 'color': 'red', 'bbox_px': [0, 1, 8, 9], 'corroborated': True}
+        request = {'objects': [{'id': 'r', 'color': 'red'}], 'relations': []}
+        state = {'requirements': [{'kind': 'positions', 'text': '保留位置'}], 'editing': True,
+                 'edit': dict(source='a', target='b', mask='m', before='1', after='2', mask_hash='3',
+                              requested=request, pixel_change={'point': [0, 0]}, survivors=[box], check={})}
+        pixels = dict(source='a', target='b', mask='m', source_sha256='1', target_sha256='2',
+                      mask_sha256='3', outside_pixels=10, different_pixels=0)
+        for model_reads, digest in ((False, '2'), (True, '2'), (True, 'wrong'), (True, None)):
+            with self.subTest(model_reads=model_reads, digest=digest):
+                calls = []
+                class Client:
+                    def list_tools(self, **opts): return []
+                    def stream_chat(self, messages, **opts):
+                        if model_reads and not calls:
+                            return CompletionResult('', tool_calls=[{'id': 'read', 'type': 'function', 'function':
+                                {'name': a.LAYOUT, 'arguments': '{}'}}])
+                        return CompletionResult('已完成')
+                def dispatch(target, args, cancel):
+                    calls.append(target[1])
+                    if target[1] == 'verify_selection_pixels':
+                        return {'ok': True, 'pixel_audit': pixels}
+                    self.assertEqual(target[1], 'inspect_image_layout')
+                    if digest is None:
+                        return {'ok': False, 'error': '本地视觉模型推理超时', 'meta': {'execution_state': 'not_started'}}
+                    return {'ok': True, 'files': ['b'], 'object_report': {'selected_sha256': digest,
+                        'requested': request, 'checks': [{'observations': [box]}]}}
+                previous = ChatMessage('user', '修复像素', work_checks=copy.deepcopy(state))
+                latest = ChatMessage('user', '继续补验，只核验，不要改图。')
+                result = run(Client(), [previous, latest], model='test', effort=None, cancel=threading.Event(),
+                             authorize=lambda *_:None, mcp=(tools({}),dispatch), chunk=lambda _:None,
+                             checkpoint=lambda _:None, status=lambda _:None, next_round=lambda:None)
+                self.assertEqual(calls, ['inspect_image_layout', 'verify_selection_pixels'])
+                self.assertEqual(latest.work_checks['last_review'][0]['verified'], digest == '2')
+                readonly = next(r for r in latest.work_checks['last_review'] if r['condition'] == '不要改图')
+                self.assertTrue(readonly['verified'])
+                following = a.open_checks([latest, ChatMessage('user', '继续这个任务')])
+                self.assertNotIn('不要改图', [r['text'] for r in following['requirements']])
+                if digest is None:
+                    self.assertIn('本地视觉模型推理超时', result.text)
+
     def test_file_digest_uses_authorized_baseline_and_final_readback(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)

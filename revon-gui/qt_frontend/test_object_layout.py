@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw
 
 from . import object_layout as scene
 from .object_recognition import observations
+from . import object_recognition as recognition
 from .local_tool_runtime import ToolFailure
 
 
@@ -144,5 +145,21 @@ class ObjectLayoutTests(unittest.TestCase):
     def test_crop_review_disagreement_stays_unconfirmed(self):
         first = [{'label':'boat','color':'red','box':[100,100,450,450]}]
         second = [{'label':'boat','color':'blue','box':[100,100,850,850]}]
-        with patch('qt_frontend.object_recognition._detect', side_effect=[first, second]):
+        with patch('qt_frontend.object_recognition._detect', side_effect=[first, second]) as detect:
             self.assertFalse(observations(self.image,['boat'],'model',self.stop)[0]['corroborated'])
+        self.assertEqual(detect.call_args_list[0].args[-1], detect.call_args_list[1].args[-1])
+
+    def test_local_inference_respects_remaining_budget_on_the_cancellable_socket(self):
+        with patch.object(recognition, 'HTTPConnection') as http, patch.object(recognition, 'cancellable_https') as scoped:
+            scope = scoped.return_value.__enter__.return_value
+            http.return_value.getresponse.side_effect = TimeoutError()
+            for remaining in (12, 600):
+                with patch.object(recognition.time, 'monotonic', return_value=1000):
+                    with self.assertRaisesRegex(ToolFailure, '超时'):
+                        recognition._ollama('chat', {'model': 'local'}, self.stop, deadline=1000 + remaining)
+                scope.connect.assert_called_with(('127.0.0.1', 11434), 5)
+                scope.connect.return_value.settimeout.assert_called_with(min(remaining, recognition.INFERENCE_TIMEOUT))
+            scope.check.assert_called()
+            with self.assertRaisesRegex(ToolFailure, '用完'):
+                recognition._ollama('chat', {'model': 'local'}, self.stop, deadline=0)
+            self.assertEqual(http.return_value.request.call_count, 2)

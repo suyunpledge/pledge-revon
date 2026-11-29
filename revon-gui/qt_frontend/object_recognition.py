@@ -4,6 +4,7 @@ from http.client import HTTPConnection, HTTPException
 from io import BytesIO
 import json
 import os
+import time
 
 from PIL import Image
 from revon._vendor.visfunc.geometry import context_box, iou, pixel_box
@@ -12,14 +13,21 @@ from .local_tool_runtime import ToolFailure
 
 COLORS = ('red', 'blue', 'green', 'yellow', 'orange', 'purple', 'pink', 'brown', 'white', 'gray', 'black', 'other')
 MAX_OBJECTS = 10
+INFERENCE_TIMEOUT = 240
+LAYOUT_BUDGET = 420
 
 
-def _ollama(route, body, cancel):
+def _ollama(route, body, cancel, *, deadline=None):
     # Use a fixed loopback socket. Image observations must never follow a proxy or redirect.
     with cancellable_https(cancel) as scope:
         connection = HTTPConnection('127.0.0.1', 11434)
         try:
-            connection.sock = scope.connect(('127.0.0.1', 11434), 100 if route == 'chat' else 5)
+            connection.sock = scope.connect(('127.0.0.1', 11434), 5)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ToolFailure('本地视觉核验已用完等待时间，可对同一文件继续只读核验。')
+                connection.sock.settimeout(min(INFERENCE_TIMEOUT, remaining))
             payload = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
             connection.request('POST' if payload else 'GET', '/api/' + route, body=payload,
                                headers={'Content-Type': 'application/json'})
@@ -29,7 +37,14 @@ def _ollama(route, body, cancel):
                 data = response.read(512 * 1024 + 1)
                 if len(data) > 512 * 1024:
                     raise ValueError('本地视觉响应过大。')
+                if deadline is not None and time.monotonic() > deadline:
+                    raise TimeoutError('layout deadline')
                 return json.loads(data)
+        except TimeoutError as exc:
+            scope.check()
+            if route == 'chat':
+                raise ToolFailure('本地视觉模型推理超时，尚未取得布局回执。可对这份文件继续只读核验。') from exc
+            raise
         finally:
             connection.close()
 
@@ -53,7 +68,7 @@ def local_vision_model(cancel):
     raise ToolFailure('物体核验需要本机 Ollama 的视觉模型。请启动 Ollama 并安装支持图片输入的模型；可用 REVON_VISFUNC_MODEL 指定。')
 
 
-def _detect(image, labels, model, cancel):
+def _detect(image, labels, model, cancel, deadline):
     view = image.copy()
     view.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
     encoded = BytesIO()
@@ -69,9 +84,9 @@ def _detect(image, labels, model, cancel):
             'required': ['label', 'color', 'box']}
     schema = {'type': 'object', 'properties': {'objects': {'type': 'array', 'items': item}}, 'required': ['objects']}
     reply = _ollama('chat', {'model': model, 'think': False, 'stream': False, 'format': schema,
-                    'options': {'temperature': 0, 'num_predict': 1000, 'num_ctx': 4096},
+                    'options': {'temperature': 0, 'num_predict': 1000, 'num_ctx': 4096, 'num_batch': 128},
                     'messages': [{'role': 'user', 'content': prompt, 'images': [
-                        base64.b64encode(encoded.getvalue()).decode('ascii')]}]}, cancel)
+                        base64.b64encode(encoded.getvalue()).decode('ascii')]}]}, cancel, deadline=deadline)
     if not reply.get('done') or reply.get('done_reason') == 'length':
         raise ValueError('物体读数不完整。')
     rows = json.loads(reply['message']['content'])['objects']
@@ -87,12 +102,13 @@ def _detect(image, labels, model, cancel):
 
 
 def observations(image, labels, model, cancel):
+    deadline = time.monotonic() + LAYOUT_BUDGET
     full = (0, 0, *image.size)
     seen = []
-    for row in _detect(image, labels, model, cancel):
+    for row in _detect(image, labels, model, cancel, deadline):
         box = pixel_box(row['box'], full)
         crop = context_box(box, *image.size)
-        hits = _detect(image.crop(crop), labels, model, cancel)
+        hits = _detect(image.crop(crop), labels, model, cancel, deadline)
         matches = [pixel_box(hit['box'], crop) for hit in hits
                    if (row['label'], row['color']) == (hit['label'], hit['color'])]
         best = max(matches, key=lambda match: iou(box, match), default=None)
