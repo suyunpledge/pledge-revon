@@ -21,6 +21,47 @@ class ProductivityTests(unittest.TestCase):
     def invoke(self, key, args):
         return call(key, args, self.root, self.cancel)
 
+    def test_only_matching_intact_font_index_enters_private_config(self):
+        import hashlib
+        from .chart_fonts import _restore
+
+        cache, private = self.root / 'index', self.root / 'private'
+        private.mkdir()
+        data = b'{"fixture": 1}'
+        digest = hashlib.sha256(data).hexdigest().encode()
+        filename = b'fontlist-v3.11.0.json'
+        for name, inventory, checksum in (
+            (filename, b'old-fonts', digest), (filename, b'fonts', b'bad'),
+            (b'matplotlibrc', b'fonts', digest), (b'../other', b'fonts', digest),
+        ):
+            with self.subTest(name=name, inventory=inventory, checksum=checksum):
+                cache.write_bytes(b'\n'.join((inventory, name, checksum, data)))
+                self.assertIsNone(_restore(cache, b'fonts', private))
+                self.assertEqual(list(private.iterdir()), [])
+        cache.write_bytes(b'\n'.join((b'fonts', filename, digest, data)))
+        self.assertEqual(_restore(cache, b'fonts', private), data)
+        self.assertEqual((private / filename.decode()).read_bytes(), data)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows font inventory')
+    def test_font_inventory_changes_when_a_font_is_replaced(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from .chart_fonts import _font_inventory
+
+        mpl = SimpleNamespace(__version__='test', get_data_path=lambda: self.root)
+        font = self.root / 'fonts/ttf/example.ttf'
+        font.parent.mkdir(parents=True)
+        with patch.dict(os.environ, MPL_IGNORE_SYSTEM_FONTS='1'):
+            empty = _font_inventory(mpl)
+            font.write_bytes(b'first')
+            original = _font_inventory(mpl)
+            self.assertNotEqual(original, empty)
+            self.assertEqual(original, _font_inventory(mpl))
+            font.write_bytes(b'replacement')
+            self.assertNotEqual(original, _font_inventory(mpl))
+            font.unlink()
+            self.assertEqual(empty, _font_inventory(mpl))
+
     @unittest.skipUnless(os.name == 'nt', 'uses Windows file associations')
     def test_office_fallback_respects_registered_handler_and_recovers_stale_choice(self):
         import winreg

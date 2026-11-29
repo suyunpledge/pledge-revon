@@ -39,10 +39,12 @@ def write_chart(args, dest):
     else:
         raise ValueError('未知图表类型。')
 
-    from matplotlib import font_manager, rc_context
-    from matplotlib.backends.backend_agg import FigureCanvasAgg
-    from matplotlib.figure import Figure
+    from .chart_fonts import load_font_manager
     with _RENDER_LOCK:
+        font_manager = load_font_manager()
+        from matplotlib import rc_context
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
         installed = font_manager.get_font_names()
         fonts = [f for f in ('Microsoft YaHei', 'Noto Sans CJK SC', 'PingFang SC', 'DejaVu Sans') if f in installed]
         with rc_context({'font.family': fonts, 'text.usetex': False, 'text.parse_math': False,

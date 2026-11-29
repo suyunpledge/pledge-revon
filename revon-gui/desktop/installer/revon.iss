@@ -68,4 +68,5 @@ Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\Revon\command";
 #include "openwith.iss"
 
 [Run]
+Filename: "{app}\revon-python.exe"; Parameters: "-m qt_frontend.chart_fonts"; StatusMsg: "Indexing installed chart fonts..."; Flags: runhidden runasoriginaluser
 Filename: "{app}\Revon.exe"; Description: "Launch Revon"; Flags: nowait postinstall skipifsilent
