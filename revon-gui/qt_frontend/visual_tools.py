@@ -46,14 +46,15 @@ def tools(provider, *, chat=False):
                  'object_layout': OBJECT_LAYOUT}, 'path', 'object_layout'))
         catalog['remove_extra_image_object'] = (
             'On explicit request, remove one extra object in a named quadrant of an existing workspace image '
-            'on a solid background or a continuous directional texture such as wood grain. The tool samples '
-            'the source image locally and checks pixels outside the edit. Give the counts that should REMAIN in final_layout. '
+            'on solid or directional backgrounds. When the wood grain turns or a full matching patch is missing, '
+            'it redraws only the selection from visible fibers locally and verifies every pixel outside the mask. '
+            'Give the counts that should REMAIN in final_layout. '
             'Identify the extra instance locally with VisFunc, preserve the original and other objects, '
             'recheck the saved PNG and preview the verified correction. No image generation service is used. '
             'If the object cannot be isolated report the limitation; do not regenerate the image.',
             obj({'path': {'type': 'string', 'description': 'Existing workspace image path.'},
                  'destination': {'type': 'string', 'description': 'A new workspace output folder.'},
-                 'group': {'type': 'string', 'description': 'ID of the group with one extra instance.'},
+                 'group': {'type': 'string', 'description': 'Copy the exact id from final_layout.objects for the group with one extra instance.'},
                  'region': {'type': 'string', 'enum': list(REGIONS)},
                  'final_layout': {**OBJECT_LAYOUT, 'description': 'Required result AFTER removing one object. '
                                   'For two red objects reduced to one, the red group has count 1. '

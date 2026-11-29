@@ -54,11 +54,59 @@ class LocalRemovalTests(unittest.TestCase):
         self.assertFalse(self.run_edit(lambda *_: self.detected(self.image))['ok'])
         self.assertEqual(list(self.root.iterdir()), [self.src])
 
+    def test_unique_color_resolves_model_group_but_ambiguous_color_stops(self):
+        spec = self.args['final_layout']
+        spec['objects'][0]['id'] = 'red1'
+        spec['relations'][0]['subject'] = 'red1'
+        spec['objects'].append({'id': 'red2', 'color': 'red', 'label': 'flag', 'count': 1})
+        failed = self.run_edit(self.detected)
+        self.assertFalse(failed['ok'])
+        self.assertIn('group', failed['error'])
+        self.assertFalse((self.root/'edit').exists())
+        spec['objects'].pop()
+        self.assertTrue(self.run_edit(self.detected)['ok'])
+
     def test_single_line_does_not_qualify_as_continuous_texture(self):
         ImageDraw.Draw(self.image).line([(0, 72), (127, 72)], fill='black')
         self.image.save(self.src)
         self.assertFalse(self.run_edit(self.detected)['ok'])
         self.assertFalse((self.root / 'edit').exists())
+
+    def test_pixel_leak_inside_roi_but_outside_selection_is_rejected(self):
+        from . import image_removal
+        erase = image_removal._erase_component
+        def leak(image, roi, *args):
+            raster, fill, selection = erase(image, roi, *args)
+            self.assertEqual(selection.getpixel((0, 0)), 0)
+            raster.putpixel(roi[:2], (0, 0, 0))
+            return raster, fill, selection
+        with patch.object(image_removal, '_erase_component', side_effect=leak):
+            self.assertFalse(self.run_edit(self.detected)['ok'])
+        self.assertEqual(list(self.root.iterdir()), [self.src])
+
+    def test_redraw_without_a_large_donor_and_at_a_grain_turn(self):
+        import numpy as np
+        from .texture_removal import restore_texture
+        y, x = np.mgrid[:320, :320]
+        box = (70, 90, 246, 234)
+        roi = (8, 6, 312, 311)
+        for turn in (False, True):
+            with self.subTest(turn=turn):
+                slope = np.where(turn & (x>154), -.68, .66)
+                grain = np.rint(13*np.sin((y-slope*(x-154))*.32)+4*np.cos(y*.06))
+                wood = Image.fromarray((grain[..., None]+[170, 121, 80]).astype(np.uint8))
+                ImageDraw.Draw(wood).rectangle((70,90,245,233), fill='red')
+                result, report, mask = restore_texture(wood, roi, box, [])
+                self.assertEqual(report['fill_method'], 'masked_grain_redraw')
+                self.assertEqual(report['reason'], 'grain_turn' if turn else 'no_matching_donor')
+                difference = ImageChops.difference(wood, result)
+                difference.paste((0,0,0), roi, mask)
+                self.assertIsNone(difference.getbbox())
+                interior = np.asarray(result.crop((78,101,237,222)), dtype=float)
+                self.assertGreater(interior[...,2].min(), 35)
+                for area, direction in [(interior[:,:58,0], 1), (interior[:,-65:,0], -1 if turn else 1)]:
+                    dy, dx = np.gradient(area)
+                    self.assertLess(direction * np.mean(dx*dy), -1)
 
     def test_directional_background_restored_from_source_only(self):
         import numpy as np

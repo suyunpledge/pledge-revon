@@ -11,10 +11,19 @@ from .local_tool_runtime import ToolFailure, _new_output, workspace_path
 REGIONS = ('top_left', 'top_right', 'bottom_left', 'bottom_right')
 
 
-def _isolated_target(before, layout, group_id, region, size):
-    group = next((g for g in layout['objects'] if g['id'] == group_id), None)
-    if (region not in REGIONS or not group or 'count' not in group or before['status'] != 'mismatch'
-            or before['counts'][group_id] != group['count'] + 1):
+def _removal_group(layout, key):
+    for group in layout['objects']:
+        if group['id'] == key:
+            return group
+    by_color = [g for g in layout['objects'] if g['color'] == key and key != 'any']
+    if len(by_color) == 1:
+        return by_color[0]
+    raise ToolFailure('group 必须匹配 final_layout 中的物体分组 ID，或唯一对应一个分组的颜色。')
+
+
+def _isolated_target(before, group, region, size):
+    if (region not in REGIONS or 'count' not in group or before['status'] != 'mismatch'
+            or before['counts'][group['id']] != group['count'] + 1):
         raise ToolFailure('需要已复核的物体分组、明确的区域和恰好多一个的计数。')
     w, h = size
     left, right = (0, w//2) if region.endswith('left') else (w//2, w)
@@ -53,8 +62,9 @@ def _erase_component(image, roi, target_box, protected):
     if len(matches) != 1:
         raise ToolFailure('像素轮廓与识别框不一致，无法单独移除目标。')
     corrected = image.copy()
-    corrected.paste(tuple(background.tolist()), roi, Image.fromarray((labels == matches[0]).astype('uint8') * 255))
-    return corrected, {'fill_method': 'solid'}
+    selection = Image.fromarray((labels == matches[0]).astype('uint8') * 255)
+    corrected.paste(tuple(background.tolist()), roi, selection)
+    return corrected, {'fill_method': 'solid'}, selection
 
 
 def _kept_in_place(kept, after):
@@ -71,20 +81,24 @@ def _kept_in_place(kept, after):
 def remove_extra(workspace, args, cancel):
     path = workspace_path(workspace, args.get('path'))
     layout = scene.normalize(args.get('final_layout'))
+    group = _removal_group(layout, args.get('group'))
     image, digest = scene.image_snapshot(path, workspace, for_edit=True)
     with _new_output(workspace, args.get('destination')) as (stage, destination):
         model = scene.local_vision_model(cancel)
         before = scene.assessment(image, layout, model, cancel)
-        target, roi, kept = _isolated_target(before, layout, args.get('group'), args.get('region'), image.size)
-        corrected, fill = _erase_component(image, roi, target['bbox_px'], [r['bbox_px'] for r in kept])
+        target, roi, kept = _isolated_target(before, group, args.get('region'), image.size)
+        corrected, fill, selection = _erase_component(image, roi, target['bbox_px'], [r['bbox_px'] for r in kept])
         name = path.stem + '-corrected.png'
         output = stage / name
         corrected.save(output, icc_profile=image.info.get('icc_profile'))
         with Image.open(output) as saved:
-            changed = ImageChops.difference(image, saved).getbbox()
+            difference = ImageChops.difference(image, saved)
+            changed = difference.getbbox()
+            outside = difference.crop(roi)
+            outside.paste((0, 0, 0), (0, 0, *selection.size), selection)
             if (not changed or not (roi[0] <= changed[0] < changed[2] <= roi[2]
                                     and roi[1] <= changed[1] < changed[3] <= roi[3])
-                    or any(scene._overlap(changed, row['bbox_px']) for row in kept)):
+                    or outside.getbbox() or any(scene._overlap(changed, row['bbox_px']) for row in kept)):
                 raise ToolFailure('像素变动未能与保留物体分离。')
             after = scene.assessment(saved, layout, model, cancel)
         if after['status'] != 'verified' or not _kept_in_place(kept, after):
@@ -95,6 +109,8 @@ def remove_extra(workspace, args, cancel):
     report = {'original_file': path.name, 'original_sha256': digest, 'selected_file': name,
               'selected_sha256': selected_digest, 'requested': layout, 'checks': [before, after],
               'verified': True, 'repair': 'local_removal', 'removed_bbox_px': target['bbox_px'],
-              'changed_bbox_px': changed, 'edit_region_px': roi, 'outside_region_unchanged': True, **fill}
+              'changed_bbox_px': changed, 'edit_region_px': roi, 'outside_region_unchanged': True,
+              'outside_selection_unchanged': True, 'selection_pixels': selection.histogram()[255],
+              'selection_mask_sha256': sha256(selection.tobytes()).hexdigest(), **fill}
     return {'ok': True, 'content': f'已保留原图 {path}。' + scene.summary(report, destination),
             'files': [str(destination / name)], 'object_report': report, 'width': image.width, 'height': image.height}

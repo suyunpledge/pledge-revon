@@ -4,6 +4,7 @@ import numpy as np
 from PIL import Image
 
 from revon._vendor.visfunc.geometry import iou
+from .grain_redraw import grain_axis, grain_layout, redraw
 from .local_tool_runtime import ToolFailure
 
 
@@ -33,22 +34,6 @@ def _silhouette(tile, roi, target):
     return cv2.resize((components == matches[0]).astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
 
 
-def _grain(gray, mask):
-    pixels = gray[mask]
-    if pixels.size < 24 or np.ptp(np.percentile(pixels, [10, 90])) < 5:
-        raise ToolFailure('目标附近缺少连续且可匹配的纹理。')
-    dx = cv2.Sobel(gray, cv2.CV_32F, 1, 0)[mask]
-    dy = cv2.Sobel(gray, cv2.CV_32F, 0, 1)[mask]
-    # The principal gradient is perpendicular to the grain. Limit the influence of isolated strong edges.
-    energy = dx*dx + dy*dy
-    weight = np.minimum(1, np.percentile(energy, 80) / np.maximum(1, energy))
-    direction = np.array([np.mean(weight*(dx*dx-dy*dy)), np.mean(weight*2*dx*dy)])
-    strength = np.linalg.norm(direction)
-    if strength < .22 * max(1, np.mean(weight*energy)):
-        raise ToolFailure('无法确认背景纹理方向。')
-    return direction / strength
-
-
 def _donor(image, tile, collar, protected):
     h, w = tile.shape[:2]
     scale = min(1, 480 / max(image.size))
@@ -57,7 +42,7 @@ def _donor(image, tile, collar, protected):
                        interpolation=cv2.INTER_AREA)
     template = cv2.resize(tile, (sw, sh), interpolation=cv2.INTER_AREA)
     ring = cv2.resize(collar, (sw, sh), interpolation=cv2.INTER_AREA) > .85
-    axis = _grain(cv2.cvtColor(template, cv2.COLOR_RGB2GRAY), ring)
+    axis = grain_axis(cv2.cvtColor(template, cv2.COLOR_RGB2GRAY), ring)
     scores = cv2.matchTemplate(frame, template, cv2.TM_SQDIFF, mask=ring.astype(np.uint8))
     # Every pixel of the donor rectangle must clear identified objects and their shadows.
     guards = []
@@ -85,7 +70,7 @@ def _donor(image, tile, collar, protected):
         if not any(x < r and x+w > l and y < b and y+h > t for l,t,r,b in guards):
             patch = frame[sy:sy+sh, sx:sx+sw]
             try:
-                other = _grain(cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY), np.ones((sh, sw), bool))
+                other = grain_axis(cv2.cvtColor(patch, cv2.COLOR_RGB2GRAY), np.ones((sh, sw), bool))
             except ToolFailure:
                 other = np.zeros(2)
             unfamiliar = np.any((patch < low-18) | (patch > high+18), axis=2)
@@ -97,6 +82,8 @@ def _donor(image, tile, collar, protected):
 
 
 def restore_texture(image, roi, target, protected):
+    if any(roi[0] < r and roi[2] > x and roi[1] < b and roi[3] > y for x,y,r,b in protected):
+        raise ToolFailure('选区包含需要保留的物体。')
     tile = np.asarray(image.crop(roi))
     mask = _silhouette(tile, roi, target)
     distance = cv2.distanceTransform(1-mask, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
@@ -113,11 +100,26 @@ def restore_texture(image, roi, target, protected):
     x, y, w, h = cv2.boundingRect((collar | (alpha > 0)).astype(np.uint8))
     crop = np.s_[y:y+h, x:x+w]
     source, ring = tile[crop], collar[crop]
-    donor = _donor(image, source, ring.astype(np.float32), [target, *protected])
-    texture = np.asarray(image.crop(donor)).astype(np.float32)
-    color_offset = np.median(source[ring].astype(np.float32)-texture[ring], axis=0)
+    clean = distance[crop] > 1.65*radius
+    layout = grain_layout(source, clean)
+    donor = None
+    if layout is None or layout[1] is None:
+        try:
+            donor = _donor(image, source, ring.astype(np.float32), [target, *protected])
+        except ToolFailure:
+            if layout is None:
+                raise
+    if donor:
+        texture = np.asarray(image.crop(donor)).astype(np.float32)
+        color_offset = np.median(source[ring].astype(np.float32)-texture[ring], axis=0)
+        texture = np.clip(texture+color_offset, 0, 255)
+        fill = {'fill_method': 'source_texture', 'texture_source_px': donor}
+    else:
+        texture, details = redraw(image, (roi[0]+x, roi[1]+y), clean, alpha[crop] > 0, layout, [target, *protected])
+        fill = {'fill_method': 'masked_grain_redraw', 'reason': 'grain_turn' if layout[1] else 'no_matching_donor',
+                **details}
     weight = alpha[crop][..., None]
-    blended = np.rint(source*(1-weight) + np.clip(texture+color_offset, 0, 255)*weight).astype(np.uint8)
+    blended = np.rint(source*(1-weight) + texture*weight).astype(np.uint8)
     corrected = image.copy()
     corrected.paste(Image.fromarray(blended), (roi[0]+x, roi[1]+y))
-    return corrected, {'fill_method': 'source_texture', 'texture_source_px': donor}
+    return corrected, fill, Image.fromarray((alpha > 0).astype('uint8')*255)
