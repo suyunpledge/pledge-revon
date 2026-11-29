@@ -21,6 +21,24 @@ KEY = 'revon-fixture-media-key'
 
 
 class MediaTests(unittest.TestCase):
+    def test_clarification_ends_turn_before_media_dispatch_and_respects_tool_filter(self):
+        from unittest.mock import Mock
+        from revon_client import CompletionResult
+        from .conversation import MEDIA_CONTEXT
+        from .media_generation import tool_set
+        from .test_turn_budget import Client, drive
+
+        question = '需要方图还是 1920×1080 的横图？'
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                client, dispatch = Client(), Mock()
+                client.stream_chat = Mock(return_value=CompletionResult(question))
+                result, _, _ = drive(client, mcp=(tool_set(), dispatch), tool_filter=lambda _: enabled)
+                prompt = client.stream_chat.call_args.args[0]
+                self.assertEqual(any(m.role == 'system' and MEDIA_CONTEXT in m.content for m in prompt), enabled)
+                self.assertEqual(result.text, question)
+                dispatch.assert_not_called()
+
     def test_exact_seedream_size_uses_decoded_file_and_stops_on_mismatch(self):
         from unittest.mock import Mock, patch
         from revon_client import CompletionResult
@@ -75,6 +93,8 @@ class MediaTests(unittest.TestCase):
     def test_text_constraints_guide_generation_and_check_observed_boxes(self):
         from .generated_image import check_regions, layout_prompt, normalize_regions
         expected = [{'text': 'REVON', 'box': [0, 0, 1000, 500]}]
+        whole_canvas = normalize_regions([{'text': 'REVON'}])
+        self.assertEqual(whole_canvas, [{'text': 'REVON', 'box': [0, 0, 1000, 1000]}])
         self.assertEqual(normalize_regions([{'text': 'REVON', 'area': 'top_half',
                                              'box': [150, 60, 850, 480]}]), expected)
         self.assertIn(json.dumps(expected, ensure_ascii=False), layout_prompt('a poster', expected))
@@ -85,6 +105,7 @@ class MediaTests(unittest.TestCase):
         self.assertEqual(check_regions(read, expected)[0]['status'], 'verified')
         line['bbox_px'] = [100, 175, 600, 260]
         self.assertEqual(check_regions(read, expected)[0]['status'], 'outside')
+        self.assertEqual(check_regions(read, whole_canvas)[0]['status'], 'verified')
         line['low_confidence'] = True
         self.assertEqual(check_regions(read, expected)[0]['status'], 'unconfirmed')
 

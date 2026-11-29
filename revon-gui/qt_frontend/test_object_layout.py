@@ -61,6 +61,29 @@ class ObjectLayoutTests(unittest.TestCase):
         with Image.open(final) as revised:
             self.assertEqual(revised.getpixel((60,45)), self.image.getpixel((60,45)))
 
+    def test_spatial_constraint_without_count_accepts_multiple_boats_without_editing(self):
+        groups = [{k: v for k, v in group.items() if k != 'count'} for group in LAYOUT['objects']]
+        layout = scene.normalize({'objects': groups, 'relations': LAYOUT['relations']})
+        self.assertNotIn('count', layout['objects'][0])
+        rows = [observed('red', LEFT), observed('red', [12, 70, 40, 90]),
+                observed('blue', RIGHT), observed('green', [51, 1, 70, 15])]
+        edit = Mock()
+        with patch.object(scene, 'observations', return_value=rows):
+            final, evidence = scene.verify_output(self.path, layout, 'model', self.stop, edit, lambda _: None)
+        self.assertTrue(evidence['verified'])
+        self.assertEqual(evidence['checks'][0]['counts'], {'r': 2, 'b': 1})
+        self.assertEqual(final, self.path)
+        self.assertNotIn('精确数量', scene.summary(evidence, 'output'))
+        edit.assert_not_called()
+
+        # An explicit blue count still applies even though the red count is open.
+        groups[1]['count'] = 2
+        layout = scene.normalize({'objects': groups, 'relations': LAYOUT['relations']})
+        with patch.object(scene, 'observations', return_value=rows):
+            self.assertEqual(scene.assessment(self.image, layout, 'model', self.stop)['status'], 'mismatch')
+        with patch.object(scene, 'observations', return_value=[observed('blue', LEFT), observed('red', RIGHT)]):
+            self.assertFalse(scene.assessment(self.image, layout, 'model', self.stop)['relations'][0]['satisfied'])
+
     def test_missing_boat_edits_one_crop_and_keeps_original_if_recheck_fails(self):
         candidate = [observed('red', LEFT)]
         def cropped_edit(crop, prompt):

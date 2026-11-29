@@ -12,10 +12,11 @@ AREAS = {'top_half': (0, 0, 1000, 500), 'bottom_half': (0, 500, 1000, 1000),
          'canvas': (0, 0, 1000, 1000)}
 
 TEXT_REGIONS = {'type': 'array', 'maxItems': 8, 'description':
-                'For requested lettering at a particular position, translate the layout into text regions. '
-                'Use the named area requested by the user. Never turn stylistic margins into verification criteria. '
+                'For required literal text omit the area if its position is unspecified (the whole canvas is checked). '
+                'Otherwise use the requested area. '
+                'Keep model-chosen copy, placement and margins in the creative prompt. '
                 'The provider receives these constraints and local VisFunc OCR checks the rendered file.',
-                'items': {'type': 'object', 'required': ['text', 'area'], 'additionalProperties': False,
+                'items': {'type': 'object', 'required': ['text'], 'additionalProperties': False,
                           'properties': {'text': {'type': 'string', 'minLength': 1, 'maxLength': 120},
                                          'area': {'type': 'string', 'enum': [*AREAS, 'custom'],
                                                   'description': 'Use custom only when the user explicitly specifies a bounding box.'},
@@ -32,7 +33,8 @@ def normalize_regions(regions):
         if not isinstance(row, dict) or set(row) - {'text', 'area', 'box'}:
             raise ToolFailure('每个文字区域需要文字和位置。')
         # Older saved tool calls supplied explicit boxes with no area name.
-        text, area = row.get('text'), row.get('area', 'custom')
+        text = row.get('text')
+        area = row.get('area', 'custom' if 'box' in row else 'canvas')
         if not isinstance(area, str) or (area not in AREAS and area != 'custom'):
             raise ToolFailure('请选择有效的文字区域。')
         box = list(AREAS[area]) if area in AREAS else row.get('box')

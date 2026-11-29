@@ -11,14 +11,17 @@ from .object_recognition import COLORS, observations
 
 RELATIONS = ('left_of', 'right_of', 'above', 'below')
 STR = {'type': 'string'}
-OBJECT_LAYOUT = {'type': 'object', 'description': 'Use for requested object counts and relative positions. '
+OBJECT_LAYOUT = {'type': 'object', 'description': 'Seedream only. Use for user-specified count or spatial constraints. '
+                 'Omit for free composition. For position alone, send objects with id, label and optional color only, '
+                 'plus relations. For example, "birds above trees, any number" has no count fields. '
                  'Use one common class label for every color of the same object. IDs link relations. '
-                 'All visible instances of each requested class count, including unexpected colors. '
-                 'Inspection uses local VisFunc full-image detection and independent crops.',
+                 'A relation orders the two groups. If every group of a class has an exact count, '
+                 'all visible instances of that class count, including unexpected colors.',
                  'required': ['objects'], 'additionalProperties': False, 'properties': {
                      'objects': {'type': 'array', 'maxItems': 6, 'items': {'type': 'object',
-                         'required': ['id', 'label', 'count'], 'additionalProperties': False, 'properties': {
-                             'id': STR, 'label': STR, 'count': {'type': 'integer', 'minimum': 1, 'maximum': 8},
+                         'required': ['id', 'label'], 'additionalProperties': False, 'properties': {
+                             'id': STR, 'label': STR, 'count': {'type': 'integer', 'minimum': 1, 'maximum': 8,
+                                 'description': 'Exact requested count. Omit to require presence without limiting quantity.'},
                              'color': {'type': 'string', 'enum': ['any', *COLORS]}}}},
                      'relations': {'type': 'array', 'maxItems': 8, 'items': {'type': 'object',
                          'required': ['subject', 'relation', 'target'], 'additionalProperties': False,
@@ -40,7 +43,8 @@ def normalize(raw):
         color = group.get('color', 'any')
         if (not isinstance(key, str) or not re.fullmatch(r'[\w-]{1,40}', key) or key in ids
                 or not isinstance(label, str) or not 1 <= len(label.strip()) <= 60
-                or redact(label) != label or 'SECRET_REF' in label or type(count) is not int or not 1 <= count <= 8
+                or redact(label) != label or 'SECRET_REF' in label
+                or ('count' in group and (type(count) is not int or not 1 <= count <= 8))
                 or color not in ('any', *COLORS)):
             raise ToolFailure('请检查物体的唯一 ID、类别、颜色和数量。')
         label = label.strip().casefold()
@@ -48,8 +52,11 @@ def normalize(raw):
             raise ToolFailure('同类别的颜色分组不能重叠。')
         ids.add(key)
         categories.add((label, color))
-        items.append({'id': key, 'label': label, 'color': color, 'count': count})
-    if sum(g['count'] for g in items) > 8:
+        item = {'id': key, 'label': label, 'color': color}
+        if count is not None:
+            item['count'] = count
+        items.append(item)
+    if sum(g.get('count', 1) for g in items) > 8:
         raise ToolFailure('一次最多核验 8 个物体。')
     for edge in relations:
         if (not isinstance(edge, dict) or set(edge) != {'subject', 'relation', 'target'}
@@ -61,6 +68,12 @@ def normalize(raw):
 
 def _matches(group, obj):
     return obj['label'] == group['label'] and group['color'] in ('any', obj['color'])
+
+
+def _unexpected_objects(groups, rows):
+    open_labels = {group['label'] for group in groups if 'count' not in group}
+    return [row for row in rows if row['label'] not in open_labels
+            and not any(_matches(group, row) for group in groups)]
 
 
 def _ordered(a, relation, b):
@@ -84,8 +97,9 @@ def assessment(image, layout, model, cancel):
         checks.append({**edge, 'satisfied': bool(left and right and all(
             _ordered(a, edge['relation'], b) for a in left for b in right))})
     complete = all(r['corroborated'] for r in rows) and bool(rows)
-    verified = (complete and sum(counts.values()) == len(rows)
-                and all(counts[g['id']] == g['count'] for g in layout['objects'])
+    verified = (complete and not _unexpected_objects(layout['objects'], rows)
+                and all(counts[g['id']] == g['count'] if 'count' in g else counts[g['id']] > 0
+                        for g in layout['objects'])
                 and all(e['satisfied'] for e in checks))
     return {'status': 'verified' if verified else ('mismatch' if complete else 'unconfirmed'),
             'model': model, 'observations': rows, 'counts': counts, 'relations': checks}
@@ -125,7 +139,7 @@ def repair(image, layout, report, edit_crop):
     if report['status'] != 'mismatch':
         return None, 'insufficient_evidence'
     # Two correctly identified colors in reversed order can be corrected without inference.
-    if len(items) == len(rows) == 2 and len(layout['relations']) == 1 and all(counts[g['id']] == g['count'] == 1 for g in items):
+    if len(items) == len(rows) == 2 and len(layout['relations']) == 1 and all(counts[g['id']] == g.get('count', 1) == 1 for g in items):
         edge = layout['relations'][0]
         groups = {g['id']: g for g in items}
         a, b = [next(r for r in rows if _matches(groups[edge[k]], r)) for k in ('subject','target')]
@@ -133,11 +147,12 @@ def repair(image, layout, report, edit_crop):
             changed = _paint_colors(image, [(a,b['color']), (b,a['color'])])
             if changed is not None:
                 return changed, 'local_recolor'
-    missing = [g for g in items for _ in range(max(0, g['count'] - counts[g['id']]))]
-    extras = [r for r in rows if not any(_matches(g, r) for g in items)]
+    missing = [g for g in items for _ in range(max(0, g.get('count', 1) - counts[g['id']]))]
+    extras = _unexpected_objects(items, rows)
     for g in items:
-        matches = [r for r in rows if _matches(g, r)]
-        extras.extend(matches[g['count']:])
+        if 'count' in g:
+            matches = [r for r in rows if _matches(g, r)]
+            extras.extend(matches[g['count']:])
     w, h = image.size
     if len(extras) == 1 and len(missing) <= 1:
         row = extras[0]
@@ -216,6 +231,10 @@ def summary(report, destination):
     check = (checks[-1] if selected != report['original_file'] else checks[0]) if checks else {}
     positions = '、'.join(f"{obj['color']} {obj['label']} {obj['bbox_px']}"
                          for obj in check.get('observations', []) if obj['corroborated'])
-    outcome = '物体数量与空间关系已通过核验' if report['verified'] else '物体数量或空间关系未通过核验'
+    requested = report['requested']
+    checks_requested = ['精确数量' if all('count' in g for g in requested['objects']) else '指定物体']
+    if requested.get('relations'):
+        checks_requested.append('空间关系')
+    outcome = '与'.join(checks_requested) + ('已通过核验' if report['verified'] else '未通过核验')
     total = sum(bool(obj['corroborated']) for obj in check.get('observations', []))
     return f"{outcome}。已复核 {total} 个可见物体：{positions or '无可靠位置'}。文件 {destination}/{selected}。"

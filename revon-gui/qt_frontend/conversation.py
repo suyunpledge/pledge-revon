@@ -96,11 +96,19 @@ WORK_CONTEXT = ('当前已切换至 Work，继续处理同一条用户消息。W
                 '直接调用列表中的匹配工具。读取项目文件时优先使用已提供的 keystone_read_range 或 '
                 'keystone_read_file。可用 keystone_tool_search 查找本轮提供的工具及其准确名称。')
 TOOL_CONTEXT = ('需要工具时，通过本轮提供的函数接口调用最匹配的工具。'
+                '沿用用户在对话里已给出的要求。对未指定或交给你决定的参数，按用途选择合理默认值。'
+                '只有要求冲突、缺少关键素材，或选择会明显改变交付物或费用且无法合理推断时，'
+                '才就关键取舍问一个具体问题，等用户回答再执行相关操作。用户明确要求先询问时也先等答复。'
                 '删除本机文件时使用 Work 的 keystone_delete_file。若删除被拒绝，保留原文件并向用户说明原因。'
                 '处理应用或连接器中的删除请求时优先移入回收站；只能永久删除时，先确认已保存可恢复的副本。'
                 '收到工具结果后按用户要求回答，若还缺信息就继续调用所需工具。'
                 '已经有成功的文件回执时，沿用该附件并继续剩余步骤。'
                 '单行读取结果的行号在元数据中，引用原文时保留内容本身。')
+MEDIA_CONTEXT = ('生成图片或视频前，把用户原话中的硬性要求和你自行补充的创作细节分开。'
+                 '先核对各项要求是否兼容（例如宽高比要与像素宽高相符）。有冲突就直接回复一个让用户二选一的问题，'
+                 '本轮不调用生成工具。要求兼容则直接生成。VisFunc 只核验用户指定的约束。'
+                 '例如用户只要求 A 在 B 上方，objects 中仅填 id、label 和指定的颜色，省略 count；'
+                 '即使你决定画一个 A，也只写进 prompt。')
 
 
 def tool_label(name):
@@ -410,7 +418,10 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         if cancel.is_set():
             raise GenerationCancelled('已停止生成')
         guidance = (CHAT_CONTEXT if tools_enabled else '当前处于 Chat 模式，请直接回复。') if chat_mode else ''
+        media_available = any(row['function']['name'] in ('keystone_generate_image', 'keystone_generate_video')
+                              for row in tools or ())
         context = '\n'.join(part for part in (system_context, guidance, TOOL_CONTEXT if tools else '',
+                            MEDIA_CONTEXT if media_available else '',
                             TODO_GUIDANCE if on_todos and tools else '') if part)
         current = execution_messages()
         if context:

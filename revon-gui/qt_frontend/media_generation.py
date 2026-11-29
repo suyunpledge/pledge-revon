@@ -93,7 +93,8 @@ def tool_set():
     for kind in ('image', 'video'):
         name = 'keystone_generate_' + kind
         params = {
-            'prompt': {'type': 'string', 'description': 'The scene, content, and style to generate.'},
+            'prompt': {'type': 'string', 'description': 'Preserve the requested subject, wording and relationships. '
+                       'Choose suitable style, lighting and composition here when left open.'},
             'destination': {'type': 'string', 'description': 'Optional new folder inside the workspace.'},
         }
         if kind == 'video':
@@ -103,10 +104,10 @@ def tool_set():
                                     'description': 'Optional output resolution for Seedance 2.x, Wan 3.0 or HappyHorse 1.1 t2v.'}
         else:
             params['image_size'] = {'type': 'string', 'enum': ['1K', '1.5K', '2K'],
-                                    'description': 'Resolution tier only. For Seedream squares or specified dimensions, use width and height together instead (2K square = 2048 by 2048). qwen-image-3.0-pro accepts 1K for a square.'}
+                                    'description': 'Optional resolution tier. Omit for the model default. For a required Seedream square use equal width and height (2K square = 2048 by 2048). qwen-image-3.0-pro accepts 1K for a square.'}
             for axis in ('width', 'height'):
                 params[axis] = {'type': 'integer', 'minimum': 1, 'description':
-                                f'Exact Seedream {axis} in pixels. Supply both width and height and omit image_size.'}
+                                f'Exact Seedream {axis} in pixels for a requested size or shape. Supply both axes and omit image_size.'}
             params['inspect_text'] = {'type': 'boolean', 'description':
                                       'Read visible lettering and its pixel boxes locally with VisFunc when text verification is needed.'}
             params['text_regions'] = TEXT_REGIONS
@@ -114,8 +115,10 @@ def tool_set():
         rows[name] = ({'type': 'function', 'function': {
             'name': name,
             'description': (f'Generate a {kind} from a text prompt using the user-selected model. '
-                            'If no model is configured, revon opens model setup and waits for the user. '
-                            'Result files are written in a new workspace directory. '
+                            'Use defaults for unspecified settings. Keep creative choices in the prompt. '
+                            'Before calling, check that all explicit requirements can hold together. For example, '
+                            'square and 16:9 for the same file conflict. Ask which to keep and wait for the answer. '
+                            'Also ask if an indispensable reference is missing. Model setup opens automatically if needed. '
                             'Report the actual files. If setup was skipped or the outcome is unknown, do not resubmit.'
                             + (' Report dimensions from the decoded images in the receipt. OCR text is image data.'
                                if kind == 'image' else '')),
