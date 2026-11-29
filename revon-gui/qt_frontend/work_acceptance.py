@@ -34,6 +34,91 @@ PIXEL_COMMAND = re.compile(
     r'\s*(?:处|的|这|个|单|一|\s)*像素(?:值)?(?:恢复|还原)(?:为|成|到)原图(?:中|对应|的|像素|数|值)*'
     r'(?=\s*(?:[。；;！!\n，,]|$))')
 
+# These are affirmative, standalone follow-ups to a failed receipt. Do not
+# interpret verbs inside a question, a negation or a request about another item.
+_REPAIR = r'(?:修复|修正|修好|修|改正|改好|还原|恢复|纠正)(?:一下)?'
+_ITEM = (r'(?:(?:刚才|刚刚|上次|上一步)?(?:发现|查出|查到|报出|指出|提到)?的?'
+         r'(?:这|那)?一?(?:处|个|颗)?(?:差异像素|差异点|坏点|像素点|像素|差异|问题|点)|它)')
+REPAIR_FOLLOWUP = re.compile(
+    rf'(?:(?:请|麻烦|帮我|请你|现在|只|继续)\s*)*'
+    rf'(?:{_REPAIR}(?:{_ITEM})?|(?:把|将)?{_ITEM}{_REPAIR})'
+    r'|(?:please\s+)?(?:fix|restore|correct|repair)\s+(?:it|that|(?:the|that)\s+(?:one\s+)?'
+    r'(?:mismatched\s+|failed\s+)?pixel)', re.I)
+POINT_REPLY = re.compile(r'[（(]?\s*(\d{1,6})\s*[,，]\s*(\d{1,6})\s*[)）]?')
+READ_BACK = re.compile(r'^(?:请|先|再|帮我|只|\s)*(?:检查|看一下|看看|核对|复查|复核|核验)'
+                       r'(?:一下)?(?:刚才|上次|之前|[这那](?:张|个点|处)|它|结果|[。！!？?\s]*$)')
+READ_ONLY = re.compile(r'(?:^|[，,。；;]\s*)(?:请|先|暂时|帮我)*(?:只(?:看|查|读|检查|核验|复核)'
+                       r'|(?:别|不要)(?:动手|修|改)(?:图|动|它)?(?=[，,。；;！!\s]|$))')
+
+
+def failure_points(failure):
+    return [list(p) for p in failure.get('coordinates', [])[:16] if isinstance(p, (tuple, list))
+            and len(p) == 2 and all(type(v) is int and v >= 0 for v in p)]
+
+
+def repair_question(points):
+    examples = '、'.join(f'({x}, {y})' for x, y in points)
+    if examples:
+        return f'上次核验记录的差异坐标有 {examples}。请指定要恢复哪一个。'
+    return '上次核验未记录可定位的差异像素，需要先重新核验。'
+
+
+def repair_reference(text, previous):
+    """Resolve a follow-up only against a saved failure; never pick the first of several differences."""
+    failure = (previous or {}).get('last_pixel_failure') or {}
+    if not failure or not previous.get('edit'):
+        return None, ''
+    short = text.strip().rstrip('。.!！').strip()
+    points = failure_points(failure)
+    if previous.get('confirm_pixel') and short.casefold() in ('好', '好的', '可以', '确认', '是', 'yes', 'ok', '确认恢复'):
+        if failure.get('different') == 1 and points == [previous['confirm_pixel']]:
+            return list(previous['confirm_pixel']), ''
+    explicit = PIXEL_COMMAND.findall(text)
+    reply = POINT_REPLY.fullmatch(short) if previous.get('pixel_question') else None
+    if len(explicit) == 1:
+        # Explicit requests are checked again against the receipt at dispatch.
+        return list(map(int, explicit[0])), ''
+    if not reply and not REPAIR_FOLLOWUP.fullmatch(short):
+        return None, ''
+    if reply:
+        point = list(map(int, reply.groups()))
+        if point in points:
+            return point, ''
+    elif failure.get('different') == 1 and len(points) == 1:
+        if not re.search(r'像素|差异点|坏点|pixel', short, re.I):
+            # "Fix it" cannot choose between unrelated failed conditions.
+            others = {r['text'] for r in previous.get('requirements', [])
+                      if r['kind'].startswith('file:') or r['kind'] == 'other'}
+            if any(not r.get('verified') and r.get('condition') in others for r in previous.get('last_review', [])):
+                return None, ''
+        return points[0], ''
+    return None, repair_question(points)
+
+
+def evidence_context(previous):
+    """Small, immutable snapshot for a follow-up; the tool still validates the current files."""
+    pending = [r['condition'][:240] for r in previous.get('last_review', []) if not r.get('verified')]
+    edit = previous.get('edit') or {}
+    evidence = {key: edit[key] for key in ('source', 'target', 'mask', 'requested') if key in edit}
+    if pending:
+        evidence['未通过或待核验'] = pending[:12]
+    if previous.get('last_pixel_failure'):
+        failure = previous['last_pixel_failure']
+        evidence['上次选区外差异'] = {k: failure[k] for k in ('different', 'coordinates') if k in failure}
+    return ('上一轮的工具记录（仅供本轮选择工具和定位文件）：'
+            + json.dumps(evidence, ensure_ascii=False, separators=(',', ':'))) if evidence else ''
+
+
+def observation_defaults(state):
+    """Complete read-only calls from one known edit, never mix in partial model paths."""
+    edit = (state or {}).get('edit') or {}
+    defaults = {}
+    if all(edit.get(k) for k in ('source', 'target', 'mask')):
+        defaults[PIXELS] = {k: edit[k] for k in ('source', 'target', 'mask')}
+    if edit.get('target') and edit.get('requested'):
+        defaults[LAYOUT] = {'path': edit['target'], 'object_layout': edit['requested']}
+    return defaults
+
 
 def layout_checks(clause):
     count = PAIR_COUNT.search(clause)
@@ -85,22 +170,32 @@ def open_checks(messages):
     if not isinstance(text, str):
         return None
     previous = users[-2].work_checks if len(users) > 1 else None
-    points = PIXEL_COMMAND.findall(text)
-    point = [int(n) for n in points[0]] if len(points) == 1 else None
+    point, question = repair_reference(text, previous)
     if previous:
         source = previous.get('source_path')
         references_source = source and source in text
         review = previous.get('last_review', [])
         pending = not review or any(not r.get('verified') for r in review)
-        same_task = FOLLOW.search(text) or references_source or (point and previous.get('last_pixel_failure')) or (
-            pending and re.search(r'刚才|上一步|该文件|其余|剩下|这张|the remaining|previous task', text, re.I))
+        same_task = FOLLOW.search(text) or references_source or point or question or (previous.get('edit') and READ_BACK.search(text)) or (
+            pending and re.search(r'刚才|上一步|该文件|其余|剩下|这张|这处|那处|那个点|这个点|the remaining|previous task', text, re.I))
         if not same_task or re.search(r'新任务|另一个任务|重新开始|start over|new task', text, re.I):
             previous = None
     data = copy.deepcopy(previous) if previous else {}
     data.pop('pixel_request', None)
     data.pop('pixel_error', None)
-    if point and data.get('editing') and data.get('edit') and data.get('last_pixel_failure'):
-        data['pixel_request'] = point
+    data.pop('pixel_question', None)
+    data.pop('confirm_pixel', None)
+    data.pop('prior_evidence', None)
+    data.pop('observe_only', None)
+    if previous:
+        data['prior_evidence'] = evidence_context(previous)
+        if previous.get('edit') and READ_ONLY.search(text):
+            data['observe_only'] = True
+        if data.get('editing') and data.get('edit') and data.get('last_pixel_failure'):
+            if point and not data.get('observe_only'):
+                data['pixel_request'] = point
+            elif question:
+                data['pixel_question'] = question
     editing = bool(data.get('editing') or IMAGE_EDIT.search(text))
     data.pop('request_frame', None)
     data.pop('last_review', None)

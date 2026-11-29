@@ -8,16 +8,17 @@ from .selection_pixels import comparison_paths, read_selection, save_selection, 
 
 def bound_arguments(state, supplied):
     step = state.get('pixel_request') or []
-    point = [supplied.get('x'), supplied.get('y')]
+    point = [supplied.get('x'), supplied.get('y')] if supplied else step
     failure = state.get('last_pixel_failure') or {}
-    if (set(supplied) != {'x', 'y'} or not all(type(n) is int for n in point) or point != step
+    if ((supplied and set(supplied) != {'x', 'y'}) or len(point) != 2
+            or not all(type(n) is int for n in point) or point != step
             or not any(list(pair) == point for pair in failure.get('coordinates', []))):
         raise ValueError('坐标必须同时对应用户指令和上次失败回执。')
     edit = state['edit']
     digest = failure.get('changed_target_sha256', edit['after'])
     x, y = point
     folder = Path(edit['target']).parent / f'pixel-{x}-{y}-{digest[:12]}'
-    return {**supplied, **{key: edit[key] for key in ('source', 'target', 'mask')},
+    return {'x': x, 'y': y, **{key: edit[key] for key in ('source', 'target', 'mask')},
             'source_sha256': edit['before'], 'target_sha256': digest, 'mask_sha256': edit['mask_hash'],
             'destination': str(folder)}
 

@@ -58,8 +58,9 @@ def tools(provider, *, chat=False):
         coordinate = {'type': 'integer', 'minimum': 0, 'description': 'Zero-based pixel coordinate.'}
         catalog['restore_selection_pixel'] = (
             'Restore exactly the explicitly requested failed outside-mask pixel from the original into a new PNG. '
-            'The workbench binds the files from the failed receipt and verifies the result. Call once with x and y.',
-            obj({'x': coordinate, 'y': coordinate}, 'x', 'y'))
+            'The workbench binds the files and selected coordinate from the failed receipt. '
+            'Call once with {} for the resolved point, or supply both x and y for an explicit coordinate.',
+            obj({'x': coordinate, 'y': coordinate}))
         catalog['remove_extra_image_object'] = (
             'On explicit request, remove one extra object in a named quadrant of an existing workspace image '
             'on solid or directional backgrounds. When the wood grain turns or a full matching patch is missing, '

@@ -100,6 +100,8 @@ WORK_CONTEXT = ('当前已切换至 Work，继续处理同一条用户消息。W
                 '直接调用列表中的匹配工具。读取项目文件时优先使用已提供的 keystone_read_range 或 '
                 'keystone_read_file。可用 keystone_tool_search 查找本轮提供的工具及其准确名称。')
 TOOL_CONTEXT = ('需要工具时，通过本轮提供的函数接口调用最匹配的工具。'
+                '用户给出目标即可。先从当前会话的工具回执找到文件、对象和版本；仍缺信息时，'
+                '先用可用的只读工具查看，再决定下一步。工具名、路径或可读回的参数无需用户重述。'
                 '沿用用户在对话里已给出的要求。对未指定或交给你决定的参数，按用途选择合理默认值。'
                 '只有要求冲突、缺少关键素材，或选择会明显改变交付物或费用且无法合理推断时，'
                 '才就关键取舍问一个具体问题，等用户回答再执行相关操作。用户明确要求先询问时也先等答复。'
@@ -205,7 +207,8 @@ def desktop_discovery(response, arguments, tools):
     lines = []
     for name in found:
         required = functions[name].get('parameters', {}).get('required', [])
-        lines.append(name + (' · 必填参数 ' + ', '.join(required) if required else ''))
+        purpose = functions[name].get('description', '').split('. ', 1)[0][:160]
+        lines.append(name + (' · ' + purpose if purpose else '') + (' · 必填参数 ' + ', '.join(required) if required else ''))
     meta = dict(response.get('meta') or {})
     for field in ('activated', 'artifact', 'model_view'):
         meta.pop(field, None)
@@ -371,7 +374,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         if state:
             if 'request_frame' not in state:
                 user_index = max(i for i, m in enumerate(messages) if m.role == 'user')
-                state['request_frame'] = {'offset': context_at - user_index, 'text': str(redact(turn_context))}
+                frame = '\n'.join(filter(None, (turn_context, state.pop('prior_evidence', ''))))
+                state['request_frame'] = {'offset': context_at - user_index, 'text': str(redact(frame))}
             baseline = state.setdefault('baseline', {})
             paths = [r['kind'][5:] for r in state['requirements'] if r['kind'].startswith('file:')]
             baseline.update(file_hashes(dict.fromkeys(p for p in paths if p not in baseline)))
@@ -383,8 +387,31 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
 
     def model_tools():
         restricted = bool(checks and checks.get('pixel_request'))
-        return [row for row in tools or () if
-                (row['function']['name'] == acceptance.RESTORE) == restricted] or None
+        defaults = acceptance.observation_defaults(checks)
+        offered = []
+        for row in tools or ():
+            fn = row['function']
+            name = fn['name']
+            visual = mcp_tools.get(name, (None, None))[1] == ('visual', name.removeprefix('keystone_'))
+            if checks and checks.get('observe_only') and mcp_tools.get(name, (None, None))[1] not in acceptance.READ_ONLY_OBSERVERS:
+                continue
+            if restricted and (not visual or name not in {acceptance.RESTORE, acceptance.PIXELS, acceptance.LAYOUT, acceptance.DIGEST}):
+                continue
+            if name == acceptance.RESTORE and (not visual or not (restricted or checks and checks.get('last_pixel_failure'))):
+                continue
+            if name == acceptance.RESTORE and not restricted:
+                fn = {**fn, 'description': 'Propose restoring a pixel from the previous failed check when the current request refers to that defect. The workbench asks which point or confirms the intended edit before writing.'}
+                row = {**row, 'function': fn}
+            if visual and name in defaults:
+                fn = {**fn, 'parameters': {**fn['parameters'], 'required': []},
+                      'description': fn['description'] + ' Call with {} to inspect the current edit using its saved paths and constraints, or supply the normal arguments for a different file.'}
+                row = {**row, 'function': fn}
+            offered.append(row)
+        return offered or None
+
+    # A receipt can change between calls. Freeze the offered schemas for the
+    # turn; resolve current file paths at dispatch, just before authorization.
+    offered_tools = model_tools()
 
     def read_edit_audit(edit):
         paths = {k: edit[k] for k in ('source', 'target', 'mask')}
@@ -424,11 +451,13 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         result.responses_replay = []
         return result
 
+    if checks and checks.get('pixel_question'):
+        return CompletionResult(checks['pixel_question'])
     if checks and checks.get('pixel_request'):
         edit = checks['edit']
         if (edit.get('pixel_change') or {}).get('point') == checks['pixel_request'] and not checks.get('last_pixel_failure'):
             return finish(CompletionResult(''))
-        if not model_tools():
+        if not any(row['function']['name'] == acceptance.RESTORE for row in offered_tools or ()):
             checks['pixel_error'] = '当前权限或工具设置未开放单像素恢复。'
             return finish(CompletionResult(''))
 
@@ -528,7 +557,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                 if office_followup and not chat_mode and attempt == 0 and retries_left:
                     callbacks['retryable_office_round'] = True
                 result = client.stream_chat(current, model=model, reasoning_effort=effort, temperature=temperature,
-                                            on_chunk=emit, cancel_event=cancel, tools=model_tools(), **callbacks)
+                                            on_chunk=emit, cancel_event=cancel, tools=offered_tools, **callbacks)
                 if on_usage:
                     on_usage(getattr(result, 'usage', None))
                 recovered_stream = attempt > 0
@@ -569,7 +598,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         if not result.tool_calls:
             if checks and checks.get('pixel_request') and not verify_hint and turn + 1 < max_turns:
                 verify_at = len(execution_messages())
-                verify_hint = '本轮尚无单像素恢复回执。请仅调用单像素恢复工具，坐标使用用户指定的值。'
+                verify_hint = '本轮尚无恢复回执。可使用已保存的差异点完成用户要求的修复。'
                 continue
             if (checks and not verify_hint and not checks.get('edit') and turn + 1 < max_turns
                     and (checks['editing'] or any(r['kind'] == 'other' for r in checks['requirements']))):
@@ -582,12 +611,27 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         if authorize is None and enter_work is None and on_todos is None:
             raise GatewayError('当前连接没有工具执行权限。')
         calls = prepare_calls(result.tool_calls, model=getattr(result, 'model', '') or model)
-        available = {row['function']['name'] for row in model_tools() or []}
+        available = {row['function']['name'] for row in offered_tools or []}
         for call in calls:
             function = call['function']
             name = function['name']
             if name not in available and f'keystone_{name}' in available:
                 function['name'] = f'keystone_{name}'
+        if (checks and not checks.get('pixel_request') and acceptance.RESTORE in available
+                and any(c['function']['name'] == acceptance.RESTORE for c in calls)):
+            # The model can discover a repair from evidence even when the wording
+            # is unfamiliar. A proposal cannot grant itself a coordinate or write.
+            failure = checks['last_pixel_failure']
+            points = acceptance.failure_points(failure)
+            if failure.get('different') == 1 and len(points) == 1:
+                x, y = points[0]
+                checks['confirm_pixel'] = [x, y]
+                question = f'上次核验发现修正版的 ({x}, {y}) 与原图不同。要只恢复这一点并重新核验吗？'
+            else:
+                question = acceptance.repair_question(points)
+            checks['pixel_question'] = question
+            checkpoint(copy.deepcopy(messages))
+            return CompletionResult(question)
         batch_start = len(messages)
         messages.append(ChatMessage('assistant', result.text, tool_calls=calls,
                                     reasoning_content=result.reasoning_content,
@@ -643,6 +687,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                         if name == acceptance.RESTORE:
                             from .pixel_restore import bound_arguments
                             arguments = bound_arguments(checks, arguments)
+                        elif not arguments and target in acceptance.READ_ONLY_OBSERVERS:
+                            arguments = acceptance.observation_defaults(checks).get(name, arguments)
                         desktop_grant = authorize(name, arguments, cancel)
                     if cancel.is_set():
                         raise GenerationCancelled('已停止工具调用')
@@ -711,7 +757,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                             meta.update({k: desktop_grant[k] for k in ('desktop_profile', 'desktop_role')
                                          if k in desktop_grant})
                         if name == 'keystone_tool_search' and response.get('ok'):
-                            response = desktop_discovery(response, arguments, model_tools())
+                            response = desktop_discovery(response, arguments, offered_tools)
             if name == 'keystone_fetch_url' and response.get('meta', {}).get('may_need_browser'):
                 from revon.web_backends import browser_reader
                 reader = browser_reader(row['function']['name'] for row in tools)
@@ -759,6 +805,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             mcp_tools, call_mcp = mcp or ({}, None)
             tools = schemas(mcp_tools, chat_mode)
             checks = begin_checks()
+            offered_tools = model_tools()
         status('工具已返回，正在生成回复…')
     limit_error = GatewayError(f'已达 {max_turns} 轮工具调用上限。已有执行记录已保存。')
     if cancel.is_set():
