@@ -41,6 +41,14 @@ class LocalRemovalTests(unittest.TestCase):
         self.assertTrue(result['ok'], result)
         self.assertEqual(len(outputs('keystone_remove_extra_image_object', result)), 1)
         path, = result['files']
+        mask_path = Path(result['object_report']['mask_path'])
+        with Image.open(mask_path) as mask:
+            self.assertEqual(mask.size, self.image.size)
+            self.assertEqual(mask.getpixel(self.boxes['lower'][:2]), 255)
+            self.assertEqual(mask.getpixel(self.boxes['upper'][:2]), 0)
+        checked = visual_tools.call(('visual', 'verify_selection_pixels'),
+                                    {'source': self.src.name, 'target': path}, self.root, None, Event())
+        self.assertTrue(checked['pixel_audit']['matches'])
         with Image.open(path) as corrected:
             self.assertEqual(ImageChops.difference(self.image, corrected).getbbox(), self.boxes['lower'])
         self.assertEqual(result['object_report']['checks'][-1]['counts'], {'red': 1, 'blue': 1})

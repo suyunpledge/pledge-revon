@@ -1161,7 +1161,7 @@ class ChatController(QObject):
         if kind == 'receipt':
             from .output_preview import outputs
             files = outputs(*value)
-            if value[0] == 'keystone_remove_extra_image_object':
+            if value[0] in ('keystone_remove_extra_image_object', 'keystone_verify_selection_pixels'):
                 # The first preview is visible. Keep the reviewed original as a secondary file.
                 self._output_files[:0] = files
             else:

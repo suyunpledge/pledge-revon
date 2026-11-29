@@ -38,6 +38,15 @@ def tools(provider, *, chat=False):
     if not chat:
         from .image_removal import REGIONS
         from .object_layout import OBJECT_LAYOUT
+        catalog['verify_selection_pixels'] = (
+            'Read-only pixel audit of an existing candidate against its original using the saved actual selection. '
+            'Use directly for independent verification; no script or image generation is needed. Returns the exact '
+            'outside-mask difference count, up to 16 zero-based (x,y) coordinates and previews the candidate.',
+            obj({'source': {'type': 'string', 'description': 'Original workspace image path.'},
+                 'target': {'type': 'string', 'description': 'Candidate workspace image path (corrected file or copy).'},
+                 'mask': {'type': 'string', 'description': 'Saved .selection.png path. Omit for the original '
+                          'corrected filename; for a renamed copy use the original correction’s mask_path.'}},
+                'source', 'target'))
         catalog['inspect_image_layout'] = (
             'Check object counts and spatial relations in an EXISTING workspace image using local VisFunc. '
             'Read-only: show the original in the sidebar and report observed counts and mismatches. '
@@ -134,6 +143,9 @@ def call(target, args, workspace, folder, cancel, *, chat=False):
             return {'ok': True, 'content': '图片已提供给模型。', '_visual_observation': image}
         if chat:
             raise ValueError('请进入 Work 后读取办公文件。')
+        if key == 'verify_selection_pixels':
+            from .selection_pixels import verify
+            return verify(workspace, args, cancel)
         if key == 'remove_extra_image_object':
             from .image_removal import remove_extra
             return remove_extra(workspace, args, cancel)

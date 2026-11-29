@@ -106,14 +106,17 @@ def assessment(image, layout, model, cancel):
             'model': model, 'observations': rows, 'counts': counts, 'relations': checks}
 
 
-def image_snapshot(path, workspace, *, for_edit=False):
+def image_snapshot(path, workspace, *, for_edit=False, exact_rgba=False):
     raw = read_public_bytes(path, limit=24 * 1024 * 1024, root=workspace)
     with Image.open(BytesIO(raw), formats=('PNG', 'JPEG', 'WEBP')) as source:
         if source.width * source.height > 16 * 1024 * 1024 or getattr(source, 'is_animated', False):
             raise ToolFailure('请提供不超过 16 兆像素的静态图片。')
         if for_edit and (source.mode != 'RGB' or 'transparency' in source.info or source.getexif().get(274, 1) != 1):
             raise ToolFailure('定点移除需要按原始方向存储的不透明 RGB 图片。')
-        image = source.convert('RGB')
+        if exact_rgba and (source.getexif().get(274, 1) != 1 or source.mode not in ('1', 'L', 'LA', 'P', 'RGB', 'RGBA')
+                           or (source.format == 'PNG' and raw[24] > 8)):
+            raise ToolFailure('逐像素核验支持原始方向存储、每通道最多 8 位的图片。')
+        image = source.convert('RGBA' if exact_rgba else 'RGB')
     return image, sha256(raw).hexdigest()
 
 

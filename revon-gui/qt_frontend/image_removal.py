@@ -5,6 +5,7 @@ from PIL import Image, ImageChops
 from revon._vendor.visfunc.geometry import iou
 from revon.secrets import read_public_bytes
 from . import object_layout as scene
+from .selection_pixels import compare_pixels, read_selection, save_selection, sidecar
 from .local_tool_runtime import ToolFailure, _new_output, workspace_path
 
 
@@ -91,14 +92,18 @@ def remove_extra(workspace, args, cancel):
         name = path.stem + '-corrected.png'
         output = stage / name
         corrected.save(output, icc_profile=image.info.get('icc_profile'))
+        mask_path = sidecar(output)
+        expected_mask_hash = save_selection(mask_path, selection, roi, image.size, digest)
+        stored_mask, mask_hash = read_selection(mask_path, stage, image.size, digest)
+        if mask_hash != expected_mask_hash:
+            raise ToolFailure('落盘后的掩膜与实际选区不符。')
         with Image.open(output) as saved:
             difference = ImageChops.difference(image, saved)
             changed = difference.getbbox()
-            outside = difference.crop(roi)
-            outside.paste((0, 0, 0), (0, 0, *selection.size), selection)
+            audit = compare_pixels(image, saved, stored_mask, cancel)
             if (not changed or not (roi[0] <= changed[0] < changed[2] <= roi[2]
                                     and roi[1] <= changed[1] < changed[3] <= roi[3])
-                    or outside.getbbox() or any(scene._overlap(changed, row['bbox_px']) for row in kept)):
+                    or not audit['matches'] or any(scene._overlap(changed, row['bbox_px']) for row in kept)):
                 raise ToolFailure('像素变动未能与保留物体分离。')
             after = scene.assessment(saved, layout, model, cancel)
         if after['status'] != 'verified' or not _kept_in_place(kept, after):
@@ -111,6 +116,8 @@ def remove_extra(workspace, args, cancel):
               'verified': True, 'repair': 'local_removal', 'removed_bbox_px': target['bbox_px'],
               'changed_bbox_px': changed, 'edit_region_px': roi, 'outside_region_unchanged': True,
               'outside_selection_unchanged': True, 'selection_pixels': selection.histogram()[255],
+              'mask_path': str(destination / mask_path.name), 'aligned_mask_sha256': mask_hash,
               'selection_mask_sha256': sha256(selection.tobytes()).hexdigest(), **fill}
-    return {'ok': True, 'content': f'已保留原图 {path}。' + scene.summary(report, destination),
+    return {'ok': True, 'content': f'已保留原图 {path}。' + scene.summary(report, destination)
+            + f' 实际选区已保存到 {destination / mask_path.name}，可用 verify_selection_pixels 直接复核。',
             'files': [str(destination / name)], 'object_report': report, 'width': image.width, 'height': image.height}
