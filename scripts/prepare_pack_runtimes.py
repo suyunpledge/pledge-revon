@@ -1,17 +1,16 @@
-"""Stage the pinned Windows x64 plugin interpreters at build time (no system PATH lookup)."""
+"""Prepare the locked Windows x64 desktop build host or private plugin runtimes."""
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import shutil
+import tarfile
 import tempfile
 import urllib.request
 import zipfile
 
 
-PYTHON = ("https://www.python.org/ftp/python/3.14.10/python-3.14.10-embed-amd64.zip",
-          "90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159")
-NODE = ("https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip",
-        "e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f")
+LOCK = Path(__file__).resolve().parents[1] / "revon-gui/desktop/installer/runtimes.lock.json"
 
 
 def archive(cache, url, digest):
@@ -29,23 +28,64 @@ def archive(cache, url, digest):
     return target
 
 
+def build_host(dest, cache, release):
+    # This interpreter is for PyInstaller. Only its frozen runtime ships.
+    target = dest / ("cpython-" + release["sha256"][:16])
+    if not (target / "python.exe").is_file():
+        dest.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=dest) as staging:
+            with tarfile.open(archive(cache, release["build_archive"], release["sha256"])) as src:
+                src.extractall(staging, filter="data")
+            (Path(staging) / "python").rename(target)
+    return target / "python.exe"
+
+
 def prepare(dest, cache):
-    # Python's default ._pth restricts imports to the embedded standard library.
-    for name, release in (("python", PYTHON), ("node", NODE)):
-        target = dest / name
-        target.mkdir(parents=True, exist_ok=True)
-        with zipfile.ZipFile(archive(cache, *release)) as z:
-            if name == "python":
-                z.extractall(target)
-            else:
-                for leaf in ("node.exe", "LICENSE"):
-                    with z.open("node-v24.22.3-win-x64/" + leaf) as src, (target / leaf).open("wb") as out:
-                        shutil.copyfileobj(src, out)
+    lock = json.loads(LOCK.read_text(encoding="utf-8"))
+    py, node, ts = (lock[key]["version"] for key in ("python", "node", "typescript"))
+    py_url = f"https://www.python.org/ftp/python/{py}/python-{py}-embed-amd64.zip"
+    node_dir = f"node-v{node}-win-x64"
+    node_url = f"https://nodejs.org/dist/v{node}/{node_dir}.zip"
+    ts_url = f"https://registry.npmjs.org/typescript/-/typescript-{ts}.tgz"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as stage:
+        tmp = Path(stage)
+        new = tmp / "runtimes"
+        new.mkdir()
+        # Keep the embedded ._pth, standard library, and upstream license files.
+        with zipfile.ZipFile(archive(cache, py_url, lock["python"]["sha256"])) as src:
+            src.extractall(new / "python")
+        (new / "node").mkdir()
+        with zipfile.ZipFile(archive(cache, node_url, lock["node"]["sha256"])) as src:
+            for leaf in ("node.exe", "LICENSE"):
+                with src.open(f"{node_dir}/{leaf}") as data, (new / "node" / leaf).open("wb") as out:
+                    shutil.copyfileobj(data, out)
+        with tarfile.open(archive(cache, ts_url, lock["typescript"]["sha256"])) as src:
+            src.extractall(tmp, filter="data")
+        (tmp / "package").rename(new / "typescript")
+        (new / "tsc.cmd").write_bytes(b'@"%~dp0node\\node.exe" "%~dp0typescript\\bin\\tsc" %*\r\n')
+        shutil.copyfile(LOCK, new / "versions.json")
+        old = tmp / "previous"
+        if dest.exists():
+            if set(p.name for p in dest.iterdir()) - set(p.name for p in new.iterdir()):
+                raise ValueError(f"Not a private runtime staging directory: {dest}")
+            dest.rename(old)
+        try:
+            new.rename(dest)
+        except OSError:
+            if old.exists():
+                old.rename(dest)
+            raise
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--cache", type=Path, required=True)
+    parser.add_argument("--build-host", action="store_true", help="Stage the pinned CPython for freezing the desktop")
     args = parser.parse_args()
-    prepare(args.destination, args.cache)
+    if args.build_host:
+        lock = json.loads(LOCK.read_text(encoding="utf-8"))
+        print(build_host(args.destination, args.cache, lock["desktop_python"]))
+    else:
+        prepare(args.destination, args.cache)

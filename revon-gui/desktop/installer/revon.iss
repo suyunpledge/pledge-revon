@@ -18,6 +18,9 @@ DefaultDirName={localappdata}\Programs\Revon
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+#if Ver >= EncodeVer(7, 0, 0)
+SetupArchitecture=x64
+#endif
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutputDir}
@@ -45,6 +48,8 @@ Source: "{#DistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs cr
 [InstallDelete]
 ; Source files removed in a newer version must not linger in app\.
 Type: filesandordirs; Name: "{app}\app"
+; Replace private runtimes as a unit, including obsolete Python DLLs and TS libraries.
+Type: filesandordirs; Name: "{app}\runtimes"
 
 [Icons]
 Name: "{autoprograms}\Revon"; Filename: "{app}\Revon.exe"; WorkingDir: "{app}"

@@ -1,0 +1,25 @@
+{
+  "platform": "win-x64",
+  "desktop_python": {
+    "version": "3.12.16",
+    "build_archive": "https://github.com/astral-sh/python-build-standalone/releases/download/20261124/cpython-3.12.16%2B20261124-x86_64-pc-windows-msvc-install_only.tar.gz",
+    "sha256": "8152ff5b6c6c044ddbbaa3531dda59cb9ce5bd6cb670d4c9ac2e3ab91afa8778"
+  },
+  "python": {
+    "version": "3.14.10",
+    "sha256": "90905e64a840557d8c1bc4f5b74db3d7ee85e3ffb217611cac1c7813acea4159"
+  },
+  "node": {
+    "version": "24.22.3",
+    "sha256": "e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f"
+  },
+  "typescript": {
+    "version": "5.9.3",
+    "sha256": "10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3"
+  },
+  "native_preview": {
+    "standard": "C++17",
+    "abi": 2,
+    "sha256": "a7d72c2489fc90ecda30bed1d03504f060c987139bc72b7b7c3ccec9ce228298"
+  }
+}

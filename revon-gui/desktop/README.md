@@ -134,7 +134,11 @@ python run_offline_checks.py test_ui_ergonomics
 
 ## Windows 基础安装包与能力包
 
-Windows x64 安装包自带 Qt 主程序、预编译的 3D 预览 DLL，以及插件专用的 Python 和 Node.js。打开插件市场，对「AI 文本语种识别」或「Markdown 标题目录」点击「安装并授权本工作区」，就可以在当前工作区对话中调用。首次启用需下载该包锁定的依赖，之后可离线使用。撤销工作区授权会立即停止接受新调用。
+Windows x64 安装包自带桌面 CPython 3.12.16、插件 CPython 3.14.10、Node.js 24.22.3 LTS 和 TypeScript 5.9.3。桌面使用与 Qt、OCR 兼容的解释器。安装目录下的 `runtimes\tsc.cmd` 使用同包的 Node.js，可以离线编译项目或用 `--noEmit` 检查类型。3D 预览使用预编译的 C++17 x64 DLL（ABI v2），保留 Python 回退。运行这些组件无需修改系统 PATH 或安装编译工具。
+
+各组件的版本和校验值随包保存在 `runtimes\versions.json`。维护者在 `installer/runtimes.lock.json` 更新锁定值；运行 `installer/build-installer.ps1` 时会准备对应的桌面构建环境，发包前会实际编译并执行一个 TypeScript 程序、检查类型错误，并对比原生与 Python 渲染结果。
+
+打开插件市场，对「AI 文本语种识别」或「Markdown 标题目录」点击「安装并授权本工作区」，就可以在当前工作区对话中调用。首次启用需下载该包锁定的依赖，之后可离线使用。撤销工作区授权会立即停止接受新调用。
 
 能力包在独立子进程运行，依赖存于 revon 数据目录的 `pack-environments/<插件 ID>/<版本摘要>`。Python 包和 npm 包都要通过归档和解包内容校验。离线部署时可将同版本的 wheel 和 tgz 放进安装目录下的 `offline-packs`；文件名和 SHA-256 见 `revon-gui/pack_runtime.py`。本地第三方 Python 插件仍需单独确认信任。
 
