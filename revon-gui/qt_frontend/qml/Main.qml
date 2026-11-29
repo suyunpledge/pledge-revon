@@ -1524,6 +1524,11 @@ ApplicationWindow {
         width: workbench.browserExpanded ? window.width - window.sideWidth : window.browserPanelWidth
         height: parent.height; z: workbench.browserExpanded ? 5 : 0
         visible: workbench.browserVisible
+        Loader {
+            anchors.fill: parent
+            active: browserPanel.visible && workbench.sideTool === "preview"
+            sourceComponent: OutputPreview { material: window.material }
+        }
         Loader { anchors.fill: parent; visible: workbench.sideTool === "browser"; active: workbench.browserLoaded; asynchronous: true; sourceComponent: Component { BrowserPane { material: window.material } } }
         Item {
             objectName: "officeSideHeader"

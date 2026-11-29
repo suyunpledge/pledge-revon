@@ -58,6 +58,7 @@ class WorkbenchController(QObject):
     pageUpdated = Signal(str)
     workspaceQueryResult = Signal('QVariantMap')
     officeDocumentRequested = Signal(str)
+    previewChanged = Signal()
     formReset = Signal(str)
     formValues = Signal(str, 'QVariantMap')
     historyRequested = Signal('QVariantList')
@@ -86,6 +87,7 @@ class WorkbenchController(QObject):
         self._navigation = False
         self._browser_visible, self._browser_loaded = False, False
         self._side_tool = 'browser'      # the side panel shows the browser or Office
+        self._preview_files = []
         self._browser_expanded = False
         self._before_files = 'chat'
         self._browser_url, self._browser_width = 'about:blank', 420.0
@@ -188,6 +190,7 @@ class WorkbenchController(QObject):
     browserExpanded = Property(bool, lambda s: s._browser_expanded, notify=browserChanged)
     browserLoaded = Property(bool, lambda s: s._browser_loaded, notify=browserChanged)
     sideTool = Property(str, lambda s: s._side_tool, notify=browserChanged)
+    previewFiles = Property('QVariantList', lambda s: s._preview_files, notify=previewChanged)
     browserUrl = Property(str, lambda s: s._browser_url, notify=browserChanged)
     browserWidth = Property(float, lambda s: s._browser_width, notify=browserChanged)
     terminalText = Property(str, lambda s: s._terminals[s._terminal_id]['log'] + s._terminals[s._terminal_id]['screen'], notify=terminalChanged)
@@ -620,6 +623,11 @@ class WorkbenchController(QObject):
             workspace = row.get('workspace', self._workspace)
             if workspace != self._workspace:
                 self._workspace = workspace
+                self._preview_files = []
+                if self._side_tool == 'preview':
+                    self._side_tool, self._browser_visible = 'browser', False
+                    self.browserChanged.emit()
+                self.previewChanged.emit()
                 self._terminals.clear()
                 self._terminal_output = ''
                 self._add_terminal()
@@ -785,12 +793,26 @@ class WorkbenchController(QObject):
     @Slot(str)
     def showSideTool(self, name):
         """Open the side panel on the browser or Office (same slot, one at a time)."""
-        if name not in ('browser', 'office'):
+        if name not in ('browser', 'office', 'preview') or (name == 'preview' and not self._preview_files):
             return
         self._side_tool = name
         self._browser_visible = True
         self._browser_loaded = self._browser_loaded or name == 'browser'
         self.browserChanged.emit()
+
+    def showChatOutputs(self, root, candidates):
+        if self._page == 'chat':
+            self._show_outputs(root, candidates)
+
+    def _show_outputs(self, root, candidates):
+        from .output_preview import resolve_outputs
+        if root != self._workspace:
+            return
+        files = resolve_outputs(root, candidates)
+        if files:
+            self._preview_files = files
+            self.previewChanged.emit()
+            self.showSideTool('preview')
 
     @Slot(str)
     def toggleSideTool(self, name):

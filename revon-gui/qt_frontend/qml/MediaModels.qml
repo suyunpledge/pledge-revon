@@ -43,13 +43,13 @@ Popup {
         asDefault = row ? row.selected : !stored.length
         provider.currentIndex = row ? Math.max(0, available.findIndex(v => v.id === row.protocol)) : 0
         urlField.text = row ? row.url : (currentPreset ? currentPreset.url : "")
-        modelField.text = row ? row.model : ""
+        modelField.text = row ? row.model : (currentPreset ? currentPreset.example : "")
         keyField.clear()
     }
     function loadProvider() {
         service.clearNotice()
         urlField.text = currentPreset ? currentPreset.url : ""
-        modelField.clear()
+        modelField.text = currentPreset ? currentPreset.example : ""
         keyField.clear()
     }
 

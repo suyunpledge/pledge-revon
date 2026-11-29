@@ -93,6 +93,8 @@ def main(argv=None):
     controller.work_environment = lambda: (f'系统 {platform.system()}，工作区 {workbench.workspace}，'
         f'桌面权限 {workbench.permission}。工具调用还须通过当前角色和执行端的权限检查。')
     controller.tool_authorizer = tool_authorizer
+    controller.workspace_path = lambda: workbench.workspace
+    controller.outputsProduced.connect(workbench.showChatOutputs)
     controller.tool_filter = lambda: partial(tool_available, workbench.permission)
 
     from . import visual_tools

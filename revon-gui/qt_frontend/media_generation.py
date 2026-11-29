@@ -1,11 +1,12 @@
 """Provider-specific text-to-image and text-to-video APIs used by Work chat."""
 import base64
+from contextlib import contextmanager
 import json
 from http.client import HTTPException
 from pathlib import Path
 import re
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit, urlencode
 from urllib.request import Request
 import uuid
@@ -18,15 +19,23 @@ from .local_tool_runtime import MIB, ToolFailure, _check, _new_output, workspace
 
 OPENROUTER_BASE = BY_KEY['openrouter'].plans[0].base_url
 QINIU_BASE = BY_KEY['qiniu'].plans[0].base_url
+ARK_PLAN_BASE = 'https://ark.cn-beijing.volces.com/api/plan/v3'
+QWEN_PLAN_BASE = 'https://token-plan.maas.qianwenaiapi.com/api/v1'
+PLAN_PROTOCOLS = {'seedream-plan': 'seedream', 'seedance-plan': 'seedance',
+                  'qwen-plan-image': 'wan-image', 'qwen-plan-video': 'wan-video'}
 PRESETS = {
     'openai-images': ('image', 'GPT Image / OpenAI 兼容', 'https://api.openai.com/v1', 'gpt-image-1.5'),
     'seedream': ('image', '火山方舟 · Seedream', 'https://ark.cn-beijing.volces.com/api/v3',
                  'doubao-seedream-5-0-flash-260915'),
+    'seedream-plan': ('image', '火山 Agent Plan · Seedream', ARK_PLAN_BASE, 'doubao-seedream-5.0-flash'),
     'flux': ('image', 'Black Forest Labs · FLUX', 'https://api.bfl.ai/v1', 'flux-2-pro-preview'),
     'wan-image': ('image', '阿里云百炼 · Wan 图片', 'https://dashscope.aliyuncs.com/api/v1', 'wan2.7-image'),
+    'qwen-plan-image': ('image', '千问 Token Plan · 图片', QWEN_PLAN_BASE, 'qwen-image-3.0-pro'),
     'seedance': ('video', '火山方舟 · Seedance', 'https://ark.cn-beijing.volces.com/api/v3',
                  'doubao-seedance-2-0-260128'),
+    'seedance-plan': ('video', '火山 Agent Plan · Seedance', ARK_PLAN_BASE, 'doubao-seedance-2.0-fast'),
     'wan-video': ('video', '阿里云百炼 · Wan 视频', 'https://dashscope.aliyuncs.com/api/v1', 'wan2.7-t2v'),
+    'qwen-plan-video': ('video', '千问 Token Plan · 视频', QWEN_PLAN_BASE, 'wan3.0-video'),
     'openrouter-image': ('image', 'OpenRouter · 图片', OPENROUTER_BASE, 'bytedance-seed/seedream-4.5'),
     'openrouter-video': ('video', 'OpenRouter · 视频', OPENROUTER_BASE, 'google/veo-3.1'),
     'qiniu-image': ('image', '七牛云 · 可灵图片', QINIU_BASE, 'kling-v2'),
@@ -66,24 +75,36 @@ def api_base(value, protocol, model):
         raise ValueError("请将 API 密钥填在密钥字段。")
     if url.scheme != 'https' and url.hostname not in LOOPBACK:
         raise ValueError('外部模型接口需使用 HTTPS。')
-    path = ('/' + model) if protocol == 'flux' else ROUTES[protocol]
-    return value[:-len(path)] if value.endswith(path) else value
+    path = ('/' + model) if protocol == 'flux' else ROUTES[PLAN_PROTOCOLS.get(protocol, protocol)]
+    base = value[:-len(path)] if value.endswith(path) else value
+    if protocol in PLAN_PROTOCOLS and base != PRESETS[protocol][2]:
+        raise ValueError('请选择对应的套餐专属接口 ' + PRESETS[protocol][2])
+    return base
 
 
 def tool_set():
     rows = {}
     for kind in ('image', 'video'):
         name = 'keystone_generate_' + kind
+        params = {
+            'prompt': {'type': 'string', 'description': 'The scene, content, and style to generate.'},
+            'destination': {'type': 'string', 'description': 'Optional new folder inside the workspace.'},
+        }
+        if kind == 'video':
+            params['duration'] = {'type': 'integer', 'minimum': 2, 'maximum': 30,
+                                  'description': 'Optional seconds: Wan 3.0 2–30, HappyHorse 1.1 t2v 3–15, Seedance 2.0 4–15, 2.5 4–30.'}
+            params['resolution'] = {'type': 'string', 'enum': ['480p', '720p'],
+                                    'description': 'Optional output resolution for Seedance 2.x, Wan 3.0 or HappyHorse 1.1 t2v.'}
+        else:
+            params['image_size'] = {'type': 'string', 'enum': ['1K', '1.5K', '2K'],
+                                    'description': 'Optional size for Seedream 5.0 Flash or Pro; qwen-image-3.0-pro accepts 1K for a 1024×1024 square.'}
         rows[name] = ({'type': 'function', 'function': {
             'name': name,
             'description': (f'Generate a {kind} from a text prompt using the user-selected model. '
                             'If no model is configured, revon opens model setup and waits for the user. '
                             'Result files are written in a new workspace directory. '
                             'Report the actual files. If setup was skipped or the outcome is unknown, do not resubmit.'),
-            'parameters': {'type': 'object', 'properties': {
-                'prompt': {'type': 'string', 'description': 'The scene, content, and style to generate.'},
-                'destination': {'type': 'string', 'description': 'Optional new folder inside the workspace.'},
-            }, 'required': ['prompt'], 'additionalProperties': False},
+            'parameters': {'type': 'object', 'properties': params, 'required': ['prompt'], 'additionalProperties': False},
         }}, ('media', kind))
     return rows
 
@@ -110,6 +131,26 @@ def _list(value):
     return value if isinstance(value, list) else []
 
 
+def _error_text(error):
+    error = _dict(error)
+    return str(redact(' · '.join(str(error[k]) for k in ('code', 'message')
+                                 if isinstance(error.get(k), str) and error[k])))[:600]
+
+
+def _rejection_detail(exc):
+    # open_response has already read and closed the HTTP error body on cancel-aware calls.
+    try:
+        raw = getattr(exc, '_keystone_detail', '') or exc.read(8192).decode('utf-8', 'replace')
+    except (OSError, ValueError, HTTPException):
+        return ''
+    try:
+        detail = _dict(json.loads(raw))
+    except ValueError:
+        # The transport caps diagnostics; the provider's JSON can end mid-message.
+        return str(redact(raw))[:500] if raw.lstrip().startswith('{') else ''
+    return _error_text(detail.get('error') or detail)
+
+
 def _encoding(header, kind):
     if kind == 'video':
         return '.mp4' if header[4:8] == b'ftyp' else '.webm' if header.startswith(b'\x1a\x45\xdf\xa3') else ''
@@ -126,17 +167,30 @@ def _encoding(header, kind):
 
 class MediaGeneration:
     def __init__(self, profile, key, cancel, status):
-        self.protocol = profile['protocol']
+        self.protocol = PLAN_PROTOCOLS.get(profile['protocol'], profile['protocol'])
         self.base = profile['url']
         self.model = profile['model']
         self.kind = PRESETS[self.protocol][0]
         self.cancel, self.status = cancel, status
         self.job_id = ''
         self.submitted = False
+        self.timings = {'submission_attempts': 0}
         self.deadline = time.monotonic() + 900
         self.headers = {'Accept': 'application/json'}
         if key:
             self.headers.update({'x-key': key} if self.protocol == 'flux' else {'Authorization': 'Bearer ' + key})
+
+    @contextmanager
+    def _timed(self, phase):
+        start = time.monotonic()
+        try:
+            yield
+        except Exception:
+            self.timings.setdefault('failed_phase', phase)
+            raise
+        finally:
+            field = phase + '_ms'
+            self.timings[field] = self.timings.get(field, 0) + round((time.monotonic() - start) * 1000)
 
     def _json(self, url, body=None, *, headers=None):
         _check(self.cancel, self.deadline)
@@ -148,7 +202,13 @@ class MediaGeneration:
         try:
             limit = (48 if body is not None else 2) * MIB
             data = bytearray()
-            with open_response(req, timeout=140 if body is not None else 20, cancel_event=self.cancel) as response:
+            timeout = 20 if body is None else (360 if self.protocol == 'seedream' else 140)
+            started = time.monotonic()
+            if body is not None:
+                self.timings['submission_attempts'] += 1
+            with open_response(req, timeout=timeout, cancel_event=self.cancel) as response:
+                if body is not None:
+                    self.timings['response_headers_ms'] = round((time.monotonic() - started) * 1000)
                 while chunk := response.read(min(MIB, limit - len(data) + 1)):
                     _check(self.cancel, self.deadline)
                     data.extend(chunk)
@@ -158,48 +218,95 @@ class MediaGeneration:
             if not isinstance(obj, dict):
                 raise ValueError('Expected an object')
         except HTTPError as exc:
-            if body is not None and exc.code in {400, 401, 403, 404, 413, 422, 429}:
+            if body is not None and exc.code in {400, 401, 402, 403, 404, 413, 422, 429}:
                 self.submitted = False
                 try:
-                    detail = json.loads(exc.read(8192))
-                    error = detail.get('error') or detail
-                    message = error.get('message', '') if isinstance(error, dict) else ''
-                    message = str(redact(str(message)))[:600]
-                except (OSError, ValueError, HTTPException):
-                    message = ''
+                    message = _rejection_detail(exc)
                 finally:
                     exc.close()
+                if self.base == ARK_PLAN_BASE and self.protocol == 'seedance' and message.startswith('UnsupportedModel'):
+                    message = '请核对套餐中的模型 ID 和视频生成权益。个人版 Seedance 需要 Large 或 Max。' + message
+                elif message.startswith('AccessDenied.Unpurchased'):
+                    message = '当前凭据没有此模型的调用权益。' + message
                 raise ToolFailure(f'厂商拒绝请求（HTTP {exc.code}）。' + (message or '请检查模型、密钥或配额。')) from None
             raise
         return obj
 
-    def _submit(self, prompt):
+    def _submit(self, prompt, video_options, image_size):
         _check(self.cancel, self.deadline)
         p = self.protocol
         route = '/' + self.model if p == 'flux' else ROUTES[p]
         body = {'model': self.model, 'prompt': prompt}
         headers = None
+        if image_size is not None:
+            if p == 'wan-image' and self.model == 'qwen-image-3.0-pro':
+                if image_size != '1K':
+                    raise ToolFailure('当前千问图片工具支持指定 1K 方图，也可省略尺寸由模型选择。')
+            elif p == 'seedream' and image_size in ('1K', '1.5K', '2K'):
+                if image_size != '2K' and self.model.startswith(
+                        ('doubao-seedream-4', 'doubao-seedream-5-0-lite', 'doubao-seedream-5.0-lite')):
+                    raise ToolFailure('此模型不支持所选图片尺寸，请使用 2K。')
+            else:
+                raise ToolFailure('当前模型不支持所选图片尺寸。')
+        if video_options:
+            if p == 'seedance':
+                minimum = 4
+                limit = 30 if self.model.startswith(('doubao-seedance-2.5', 'doubao-seedance-2-5')) else 15
+            elif p == 'wan-video' and self.model in {'happyhorse-1.1-t2v', 'wan3.0-video'}:
+                minimum, limit = (2, 30) if self.model == 'wan3.0-video' else (3, 15)
+            else:
+                raise ToolFailure('当前模型未支持指定时长或分辨率。')
+            if 'duration' in video_options:
+                seconds = video_options['duration']
+                if type(seconds) is not int or not minimum <= seconds <= limit:
+                    raise ToolFailure(f'视频时长应为 {minimum} 至 {limit} 秒的整数。')
+            if 'resolution' in video_options and video_options['resolution'] not in ('480p', '720p'):
+                raise ToolFailure('视频分辨率应为 480p 或 720p。')
         if p == 'openai-images':
             body['n'] = 1
         elif p == 'seedream':
-            body.update(size='2K', response_format='b64_json')
+            default_size = '1K' if self.base == ARK_PLAN_BASE and self.model == PRESETS['seedream-plan'][3] else '2K'
+            body.update(size=image_size or default_size, response_format='url')
             if self.model.startswith(('doubao-seedream-4-', 'doubao-seedream-5-0-lite-', 'doubao-seedream-5-0-260')):
                 body['sequential_image_generation'] = 'disabled'
         elif p == 'seedance':
-            body = {'model': self.model, 'content': [{'type': 'text', 'text': prompt}]}
+            body = {'model': self.model, 'content': [{'type': 'text', 'text': prompt}], **video_options}
         elif p == 'wan-video':
             body = {'model': self.model, 'input': {'prompt': prompt}}
+            if video_options:
+                body['parameters'] = dict(video_options)
+                if 'resolution' in video_options:
+                    body['parameters']['resolution'] = video_options['resolution'].upper()
             headers = {'X-DashScope-Async': 'enable'}
         elif p == 'wan-image':
             body = {'model': self.model, 'input': {'messages': [
                 {'role': 'user', 'content': [{'text': prompt}]},
             ]}}
+            if image_size is not None:
+                body['parameters'] = {'size': '1024*1024'}
         elif p == 'flux':
             body = {'prompt': prompt, 'width': 1024, 'height': 1024}
         elif p == 'qiniu-video' and self.model == 'kling-video-o1':
             body['mode'] = 'pro'
         self.submitted = True
         return self._json(self.base + route, body, headers=headers)
+
+    def _video_status(self, url):
+        # Only retry a status GET for a task that already has an ID.
+        for attempt in range(3):
+            try:
+                return self._json(url)
+            except HTTPError as exc:
+                if exc.code not in {502, 503, 504} or attempt == 2:
+                    raise
+                exc.close()
+            except (URLError, ConnectionError, TimeoutError) as exc:
+                cause = exc.reason if isinstance(exc, URLError) else exc
+                if not isinstance(cause, (ConnectionError, TimeoutError)) or attempt == 2:
+                    raise
+            self.status('查询暂时中断，正在重新查询同一个视频任务…')
+            self.cancel.wait(2 ** attempt)
+            _check(self.cancel, self.deadline)
 
     def _wait(self, reply):
         p = self.protocol
@@ -227,8 +334,9 @@ class MediaGeneration:
                                          and origin[1] in BFL_HOSTS and source[1] in BFL_HOSTS):
                 raise ValueError('Polling domain mismatch')
         self.status('正在等待厂商完成生成…')
+        previous_state = None
         while True:
-            result = self._json(url)
+            result = self._video_status(url) if p in {'seedance', 'wan-video'} else self._json(url)
             row = _dict(result.get('output')) if p == 'wan-video' else result
             state = str(row.get('task_status') or row.get('status') or '').lower()
             if state in {'ready', 'succeeded', 'succeed', 'completed'}:
@@ -248,10 +356,14 @@ class MediaGeneration:
                 return [{'url': _dict(row.get('result')).get('sample')}]
             if state in {'failed', 'error', 'canceled', 'cancelled', 'expired', 'moderated',
                          'request moderated', 'content moderated', 'task not found', 'unknown'}:
-                raise ToolFailure('厂商未能完成生成，请查看平台任务记录。', 'completed', job_id=raw_id)
+                detail = _error_text(row.get('error') or row)
+                raise ToolFailure('厂商未能完成生成。' + (detail or '请查看平台任务记录。'), 'completed', job_id=raw_id)
             if state not in {'pending', 'running', 'queued', 'submitted', 'processing',
                              'inprogress', 'in progress', 'in_progress'}:
                 raise ValueError('Unknown status')
+            if p in {'seedance', 'wan-video'} and state != previous_state:
+                self.status('视频正在排队…' if state in {'pending', 'queued', 'submitted'} else '正在生成视频…')
+                previous_state = state
             self.cancel.wait(2 if p == 'flux' else 8)
 
     def _assets(self, reply):
@@ -291,7 +403,7 @@ class MediaGeneration:
             # Signed asset URLs are fetched without the provider key.
             request = Request(url)
         _check(self.cancel, self.deadline)
-        with open_response(request, timeout=30, cancel_event=self.cancel) as stream:
+        with self._timed('download'), open_response(request, timeout=30, cancel_event=self.cancel) as stream:
             expected = stream.headers.get('Content-Length')
             expected = int(expected) if expected is not None else None
             if expected is not None and not 0 < expected <= max_bytes:
@@ -314,24 +426,36 @@ class MediaGeneration:
                 raise ValueError('Incomplete media download')
         return path.name
 
-    def run(self, workspace, prompt, destination):
+    def run(self, workspace, prompt, destination, *, duration=None, resolution=None, image_size=None):
         try:
             with _new_output(workspace, destination) as (stage, folder):
-                self.status('正在向生成模型提交…')
-                reply = self._submit(prompt)
-                assets = self._assets(reply)
+                self.status('正在等待 Seedream 返回图片…' if self.protocol == 'seedream' else '正在向生成模型提交…')
+                options = {k: v for k, v in (('duration', duration), ('resolution', resolution)) if v is not None}
+                with self._timed('submit'):
+                    reply = self._submit(prompt, options, image_size)
+                with self._timed('resolve_assets'):
+                    assets = self._assets(reply)
                 if not 1 <= len(assets) <= 4:
                     raise ValueError('Missing or excessive media')
-                self.status('正在保存生成结果…')
-                files = [self._save(_dict(asset), stage, idx) for idx, asset in enumerate(assets, 1)]
+                if self.protocol == 'seedream' and len(assets) == 1 and _dict(assets[0]).get('error'):
+                    raise ToolFailure('Seedream 未生成图片。' + _error_text(assets[0]['error']), 'completed')
+                self.status('正在下载并保存生成结果…')
+                with self._timed('save'):
+                    files = [self._save(_dict(asset), stage, idx) for idx, asset in enumerate(assets, 1)]
                 _check(self.cancel, self.deadline)
         except (ToolFailure, OSError, ValueError, TypeError, HTTPException, RequestCancelled) as exc:
             if isinstance(exc, ToolFailure) and (exc.state == 'completed' or not self.submitted):
                 raise
             if self.submitted:
-                raise ToolFailure('生成请求可能已提交，请检查厂商任务记录后再决定是否重新生成。',
+                reason = exc.reason if isinstance(exc, URLError) else exc
+                note = ''
+                if isinstance(reason, TimeoutError):
+                    phase = self.timings.get('failed_phase')
+                    note = {'download': '下载生成文件超时。', 'resolve_assets': '查询生成任务超时。',
+                            'submit': '等待厂商响应超时。'}.get(phase, '')
+                raise ToolFailure(note + '生成请求可能已提交，请检查厂商任务记录后再决定是否重新生成。',
                                   'unknown', **({'job_id': self.job_id} if self.job_id else {})) from None
             raise ToolFailure('未提交生成请求，请检查接口配置。') from None
         return {'ok': True, 'kind': self.kind, 'model': self.model,
                 'files': [str(Path(folder) / name) for name in files],
-                'meta': {'execution_state': 'completed'}}
+                'meta': {'execution_state': 'completed', 'media_timing': self.timings}}

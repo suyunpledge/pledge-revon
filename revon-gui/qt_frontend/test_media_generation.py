@@ -8,7 +8,7 @@ import threading
 import unittest
 from urllib.parse import urlsplit
 
-from .media_generation import MediaGeneration, PRESETS, ToolFailure
+from .media_generation import ARK_PLAN_BASE, QWEN_PLAN_BASE, MediaGeneration, PRESETS, ToolFailure, api_base
 from .media_models import MediaModels, _credential
 import secret_store
 
@@ -21,6 +21,98 @@ KEY = 'revon-fixture-media-key'
 
 
 class MediaTests(unittest.TestCase):
+    def test_plan_presets_keep_their_own_native_endpoint(self):
+        for preset, base, route in (
+                ('seedream-plan', ARK_PLAN_BASE, '/images/generations'),
+                ('seedance-plan', ARK_PLAN_BASE, '/contents/generations/tasks'),
+                ('qwen-plan-image', QWEN_PLAN_BASE, '/services/aigc/multimodal-generation/generation'),
+                ('qwen-plan-video', QWEN_PLAN_BASE, '/services/aigc/video-generation/video-synthesis')):
+            with self.subTest(preset=preset):
+                model = PRESETS[preset][3]
+                self.assertEqual(api_base(base + route, preset, model), base)
+                with self.assertRaises(ValueError):
+                    api_base('https://dashscope.aliyuncs.com/api/v1', preset, model)
+
+    def test_seedream_fetches_one_image_and_reports_provider_rejection(self):
+        from unittest.mock import patch
+        import io
+        from urllib.error import HTTPError
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = MediaGeneration({'url': ARK_PLAN_BASE, 'protocol': 'seedream-plan',
+                                       'model': PRESETS['seedream-plan'][3]}, KEY, threading.Event(), lambda _: None)
+            with patch.object(runtime, '_json', return_value={'data': [{'b64_json': base64.b64encode(PNG).decode()}]}) as post:
+                result = runtime.run(Path(directory), 'boat', 'image', image_size='1K')
+                self.assertEqual(Path(result['files'][0]).read_bytes(), PNG)
+                self.assertEqual(post.call_args.args[1]['size'], '1K')
+                self.assertEqual(post.call_args.args[1]['response_format'], 'url')
+                post.assert_called_once()
+                runtime.run(Path(directory), 'boat', 'default')
+                self.assertEqual(post.call_args.args[1]['size'], '1K')
+            rejection = HTTPError(ARK_PLAN_BASE, 403, 'Forbidden', {}, io.BytesIO())
+            rejection._keystone_detail = json.dumps({'error': {'code': 'AccessDenied.Unpurchased',
+                                                                'message': 'Model unavailable'}})
+            rejection.close()
+            with patch('qt_frontend.media_generation.open_response', side_effect=rejection):
+                with self.assertRaisesRegex(ToolFailure, '调用权益.*AccessDenied.Unpurchased') as failure:
+                    runtime.run(Path(directory), 'boat', 'declined')
+            self.assertEqual(failure.exception.state, 'not_started')
+            self.assertFalse((Path(directory) / 'declined').exists())
+
+    def test_submission_failure_does_not_retry_billable_post(self):
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = MediaGeneration({'url': QWEN_PLAN_BASE, 'protocol': 'qwen-plan-video',
+                                       'model': 'wan3.0-video'}, KEY, threading.Event(), lambda _: None)
+            with (patch.object(runtime, '_json', side_effect=HTTPError(QWEN_PLAN_BASE, 502, '', {}, None)) as post,
+                  self.assertRaises(ToolFailure) as failure):
+                runtime.run(Path(directory), 'boat', 'video')
+            self.assertEqual(failure.exception.state, 'unknown')
+            post.assert_called_once()
+            self.assertFalse((Path(directory) / 'video').exists())
+
+    def test_qwen_plan_image_uses_native_request_and_extracts_the_asset(self):
+        from unittest.mock import patch
+        runtime = MediaGeneration({'protocol': 'qwen-plan-image', 'url': QWEN_PLAN_BASE,
+                                   'model': 'qwen-image-3.0-pro'}, KEY, threading.Event(), lambda _: None)
+        asset = 'https://example.org/generated.png'
+        reply = {'output': {'choices': [{'message': {'content': [{'image': asset}]}}]}}
+        with patch.object(runtime, '_json', return_value=reply) as post:
+            self.assertEqual(runtime._assets(runtime._submit('boat', {}, '1K')), [{'url': asset}])
+        url, body = post.call_args.args
+        self.assertEqual(url, QWEN_PLAN_BASE + '/services/aigc/multimodal-generation/generation')
+        self.assertEqual(body['parameters'], {'size': '1024*1024'})
+        self.assertEqual(body['input']['messages'][0]['content'], [{'text': 'boat'}])
+
+    def test_video_poll_retry_keeps_one_submission_and_model_specific_parameters(self):
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+        for preset, model, seconds in (('seedance-plan', 'doubao-seedance-2.0-fast', 4),
+                                       ('qwen-plan-video', 'happyhorse-1.1-t2v', 3),
+                                       ('qwen-plan-video', 'wan3.0-video', 2)):
+            base = PRESETS[preset][2]
+            ark = preset == 'seedance-plan'
+            received = {'id': 'clip'} if ark else {'output': {'task_id': 'clip'}}
+            done = ({'status': 'succeeded', 'content': {'video_url': 'https://example.org/clip'}}
+                    if ark else {'output': {'task_status': 'SUCCEEDED', 'video_url': 'https://example.org/clip'}})
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as directory:
+                runtime = MediaGeneration({'protocol': preset, 'url': base, 'model': model}, KEY,
+                                          threading.Event(), lambda _: None)
+                with (patch.object(runtime, '_json', side_effect=[received, HTTPError(base, 503, '', {}, None), done]) as api,
+                      patch.object(runtime.cancel, 'wait', return_value=False),
+                      patch.object(runtime, '_save', return_value='clip.mp4')):
+                    runtime.run(Path(directory), 'boat', 'output', duration=seconds, resolution='480p')
+                post, first, retry = api.call_args_list
+                body = post.args[1]
+                params = body if ark else body['parameters']
+                self.assertEqual(params['duration'], seconds)
+                self.assertEqual(params['resolution'], '480p' if ark else '480P')
+                self.assertEqual(first, retry)
+                self.assertEqual(first.args, (base + ('/contents/generations/tasks/clip' if ark else '/tasks/clip'),))
+                with patch.object(runtime, '_json') as api, self.assertRaises(ToolFailure):
+                    runtime.run(Path(directory), 'boat', 'invalid', duration=False)
+                api.assert_not_called()
+
     def test_independent_defaults_custom_endpoint_and_secret_binding(self):
         with tempfile.TemporaryDirectory() as directory:
             service = MediaModels(directory)
@@ -130,6 +222,11 @@ class MediaTests(unittest.TestCase):
                                                   KEY, threading.Event(), lambda _: None)
                         result = runtime.run(Path(directory), 'A paper boat on a lake', protocol)
                         self.assertTrue(result['ok'])
+                        timing = result['meta']['media_timing']
+                        self.assertEqual(timing['submission_attempts'], 1)
+                        self.assertLessEqual(timing['response_headers_ms'], timing['submit_ms'])
+                        if protocol == 'seedream':
+                            self.assertLessEqual(timing['download_ms'], timing['save_ms'])
                         route, bearer, flux_key, async_header, body = calls[0]
                         self.assertEqual(route, post)
                         self.assertEqual(bearer, None if protocol == 'flux' else 'Bearer ' + KEY)

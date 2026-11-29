@@ -209,6 +209,7 @@ class MediaModels(QObject):
         self.statusChanged.emit()
 
     def call(self, kind, workspace, args, cancel):
+        runtime = None
         try:
             if self.demo or self._shutdown.is_set():
                 raise ToolFailure('预览模式不会提交生成请求。')
@@ -222,9 +223,15 @@ class MediaModels(QObject):
                 row, key = self._profile(kind, selected)
                 if row is None:
                     raise ToolFailure('模型配置不可用，请在模型配置页检查。')
-            return MediaGeneration(row, key, cancel, self._progress.emit).run(workspace, prompt, destination)
+            runtime = MediaGeneration(row, key, cancel, self._progress.emit)
+            return runtime.run(
+                workspace, prompt, destination, duration=args.get('duration'), resolution=args.get('resolution'),
+                image_size=args.get('image_size'))
         except ToolFailure as exc:
-            return {'ok': False, 'error': str(exc), **exc.details, 'meta': {'execution_state': exc.state}}
+            meta = {'execution_state': exc.state}
+            if runtime is not None:
+                meta['media_timing'] = runtime.timings
+            return {'ok': False, 'error': str(exc), **exc.details, 'meta': meta}
         except (OSError, ValueError):
             return {'ok': False, 'error': '模型配置不可读，请在模型配置页检查。',
                     'meta': {'execution_state': 'not_started'}}

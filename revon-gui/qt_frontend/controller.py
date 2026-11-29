@@ -91,7 +91,8 @@ def _office_document(name, response):
 # switches away keeps these in a _BackgroundRun; its worker events are applied
 # by temporarily swapping them back in (see ChatController._as_run).
 _RUN_FIELDS = ('_sid', '_title', '_history', '_busy', '_cancel', '_generation', '_reply', '_reply_index',
-               '_pending_chunks', '_turn_start', '_client', '_status', '_error', '_messages', '_changes')
+               '_pending_chunks', '_turn_start', '_client', '_status', '_error', '_messages', '_changes',
+               '_output_files', '_output_workspace')
 
 
 class _BackgroundRun:
@@ -110,6 +111,7 @@ class ChatController(QObject):
     modelRequested = Signal(str)
     chartPreviewRequested = Signal(QUrl, str)
     officeDocumentProduced = Signal(str)
+    outputsProduced = Signal(str, list)
     commandRequested = Signal(str, str)
     _workerEvent = Signal(str, object)
 
@@ -120,6 +122,8 @@ class ChatController(QObject):
         self.factory = client_factory
         self.work_context = None
         self.work_environment = None
+        self.workspace_path = None
+        self._output_files, self._output_workspace = [], ''
         self.active_provider = None
         self._code_highlighters = {}
         self._prefs = {} if demo else self.store.preferences()
@@ -865,6 +869,8 @@ class ChatController(QObject):
         return rows
 
     def _start_generation(self, *, resuming=False):
+        self._output_files = []
+        self._output_workspace = self.workspace_path() if self.workspace_path else ''
         self._changes.begin()
         self._generation_seq += 1
         self._generation = generation = self._generation_seq
@@ -1153,6 +1159,8 @@ class ChatController(QObject):
             self.streamAdvanced.emit()
             return
         if kind == 'receipt':
+            from .output_preview import outputs
+            self._output_files.extend(outputs(*value))
             self._changes.record(*value)
             office_id = _office_document(*value)
             if office_id and not self._detached:
@@ -1210,6 +1218,8 @@ class ChatController(QObject):
             self._messages.update(self._reply_index, changeKey=key, changeInfo=self._changes.card(key))
         self._busy = False
         self._status = "已停止" if kind == "cancelled" else "发送失败" if kind == "failed" else "就绪"
+        if kind == 'done' and self._output_files and not self._detached:
+            self.outputsProduced.emit(self._output_workspace, self._output_files)
         if not self._detached:
             self._refresh_sessions()
         self._error = value if kind == "failed" else ""
