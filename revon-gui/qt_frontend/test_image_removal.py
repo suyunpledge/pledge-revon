@@ -54,8 +54,38 @@ class LocalRemovalTests(unittest.TestCase):
         self.assertFalse(self.run_edit(lambda *_: self.detected(self.image))['ok'])
         self.assertEqual(list(self.root.iterdir()), [self.src])
 
-    def test_textured_boundary_is_not_filled(self):
+    def test_single_line_does_not_qualify_as_continuous_texture(self):
         ImageDraw.Draw(self.image).line([(0, 72), (127, 72)], fill='black')
         self.image.save(self.src)
         self.assertFalse(self.run_edit(self.detected)['ok'])
         self.assertFalse((self.root / 'edit').exists())
+
+    def test_directional_background_restored_from_source_only(self):
+        import numpy as np
+        y, x = np.mgrid[:128, :128]
+        grain = np.rint(8*np.sin(y*1.1) + 3*np.sin(y*.3+x*.08)).astype(int)
+        wood = Image.fromarray((grain[..., None]+[172, 123, 76]).astype(np.uint8))
+        paint = ImageDraw.Draw(wood)
+        for key, (l, t, r, b) in self.boxes.items():
+            paint.rectangle((l, t, r-1, b-1), fill='blue' if key == 'blue' else 'red')
+        wood.save(self.src)
+        def detected(image, *_):
+            return [row for row in self.detected(self.image) if image.getpixel(tuple(row['bbox_px'][:2]))
+                    in ((255, 0, 0), (0, 0, 255))]
+        result = self.run_edit(detected)
+        self.assertTrue(result['ok'], result)
+        report = result['object_report']
+        self.assertEqual(report['fill_method'], 'source_texture')
+        donor = report['texture_source_px']
+        self.assertTrue(all(not scene._overlap(donor, box) for box in self.boxes.values()))
+        with Image.open(result['files'][0]) as edited:
+            diff = ImageChops.difference(wood, edited)
+            diff.paste((0, 0, 0), report['edit_region_px'])
+            self.assertIsNone(diff.getbbox())
+            restored = np.asarray(edited.crop(self.boxes['lower']), dtype=float)
+            self.assertGreater(restored.std(axis=(0, 1)).min(), 3)
+            self.assertGreater(np.abs(np.diff(restored, axis=0)).mean(), 3*np.abs(np.diff(restored, axis=1)).mean())
+        from .local_tool_runtime import ToolFailure
+        from .texture_removal import restore_texture
+        with self.assertRaises(ToolFailure):
+            restore_texture(wood, report['edit_region_px'], self.boxes['lower'], [(0, 0, *wood.size)])

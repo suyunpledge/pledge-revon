@@ -1,4 +1,4 @@
-"""Remove one identified extra object from an isolated flat background."""
+"""Locally remove one corroborated extra object and verify the saved raster."""
 from hashlib import sha256
 
 from PIL import Image, ImageChops
@@ -35,14 +35,15 @@ def _isolated_target(before, layout, group_id, region, size):
     return target, roi, keep
 
 
-def _erase_component(image, roi, target_box):
+def _erase_component(image, roi, target_box, protected):
     import cv2
     import numpy as np
     pixels = np.asarray(image.crop(roi))
     background = pixels[0, 0]
     mask = np.any(pixels != background, axis=2).astype('uint8')
     if mask[0].any() or mask[-1].any() or mask[:, 0].any() or mask[:, -1].any():
-        raise ToolFailure('目标周围没有闭合的纯色背景，无法可靠地局部移除。')
+        from .texture_removal import restore_texture
+        return restore_texture(image, roi, target_box, protected)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
     matches = []
     for component, (x, y, w, h, _) in enumerate(stats[1:].tolist(), 1):
@@ -53,7 +54,7 @@ def _erase_component(image, roi, target_box):
         raise ToolFailure('像素轮廓与识别框不一致，无法单独移除目标。')
     corrected = image.copy()
     corrected.paste(tuple(background.tolist()), roi, Image.fromarray((labels == matches[0]).astype('uint8') * 255))
-    return corrected
+    return corrected, {'fill_method': 'solid'}
 
 
 def _kept_in_place(kept, after):
@@ -75,13 +76,15 @@ def remove_extra(workspace, args, cancel):
         model = scene.local_vision_model(cancel)
         before = scene.assessment(image, layout, model, cancel)
         target, roi, kept = _isolated_target(before, layout, args.get('group'), args.get('region'), image.size)
-        corrected = _erase_component(image, roi, target['bbox_px'])
+        corrected, fill = _erase_component(image, roi, target['bbox_px'], [r['bbox_px'] for r in kept])
         name = path.stem + '-corrected.png'
         output = stage / name
         corrected.save(output, icc_profile=image.info.get('icc_profile'))
         with Image.open(output) as saved:
             changed = ImageChops.difference(image, saved).getbbox()
-            if not changed or any(scene._overlap(changed, row['bbox_px']) for row in kept):
+            if (not changed or not (roi[0] <= changed[0] < changed[2] <= roi[2]
+                                    and roi[1] <= changed[1] < changed[3] <= roi[3])
+                    or any(scene._overlap(changed, row['bbox_px']) for row in kept)):
                 raise ToolFailure('像素变动未能与保留物体分离。')
             after = scene.assessment(saved, layout, model, cancel)
         if after['status'] != 'verified' or not _kept_in_place(kept, after):
@@ -92,6 +95,6 @@ def remove_extra(workspace, args, cancel):
     report = {'original_file': path.name, 'original_sha256': digest, 'selected_file': name,
               'selected_sha256': selected_digest, 'requested': layout, 'checks': [before, after],
               'verified': True, 'repair': 'local_removal', 'removed_bbox_px': target['bbox_px'],
-              'changed_bbox_px': changed, 'edit_region_px': roi}
+              'changed_bbox_px': changed, 'edit_region_px': roi, 'outside_region_unchanged': True, **fill}
     return {'ok': True, 'content': f'已保留原图 {path}。' + scene.summary(report, destination),
             'files': [str(destination / name)], 'object_report': report, 'width': image.width, 'height': image.height}

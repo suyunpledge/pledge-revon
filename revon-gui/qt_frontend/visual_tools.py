@@ -46,7 +46,8 @@ def tools(provider, *, chat=False):
                  'object_layout': OBJECT_LAYOUT}, 'path', 'object_layout'))
         catalog['remove_extra_image_object'] = (
             'On explicit request, remove one extra object in a named quadrant of an existing workspace image '
-            'on a flat background. Give the counts that should REMAIN after the edit in final_layout. '
+            'on a solid background or a continuous directional texture such as wood grain. The tool samples '
+            'the source image locally and checks pixels outside the edit. Give the counts that should REMAIN in final_layout. '
             'Identify the extra instance locally with VisFunc, preserve the original and other objects, '
             'recheck the saved PNG and preview the verified correction. No image generation service is used. '
             'If the object cannot be isolated report the limitation; do not regenerate the image.',
