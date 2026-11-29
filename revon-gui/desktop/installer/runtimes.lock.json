@@ -17,6 +17,11 @@
     "version": "5.9.3",
     "sha256": "10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3"
   },
+  "native_line_diff": {
+    "standard": "C++17",
+    "abi": 1,
+    "sha256": "1e7c4765b6ece6bb432bc1eb4853d5a93ae971bb958fe84f5d177b278d846592"
+  },
   "native_preview": {
     "standard": "C++17",
     "abi": 2,

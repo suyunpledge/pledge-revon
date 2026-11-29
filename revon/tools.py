@@ -1187,7 +1187,7 @@ def build_builtin_registry(
         schema={"path": {"type": "string", "description": "Optional: only this file (relative to the workspace)."}},
     )
     def review_changes(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        import difflib
+        from .line_diff import LineDiff
 
         registry = ctx.extras.get("registry")
         originals = dict(getattr(registry, "_originals", {}) or {})
@@ -1218,9 +1218,8 @@ def build_builtin_registry(
             before_text = "" if before is None else ctx.secret_scope.protect_text(
                 before, code=is_code_path(path))
             # splitlines + lineterm=""：CRLF 文件的 diff 也以 \n 输出，不夹带 \r。
-            diff = "\n".join(difflib.unified_diff(before_text.splitlines(), after.splitlines(),
-                                                  fromfile=f"a/{shown}" if before is not None else "/dev/null",
-                                                  tofile=f"b/{shown}", lineterm=""))
+            matcher = LineDiff(before_text.splitlines(), after.splitlines())
+            diff = "\n".join(matcher.unified_lines(f"a/{shown}" if before is not None else "/dev/null", f"b/{shown}"))
             blocks.append(diff)
         if not changed:
             return ToolResult(ok=True, content="(no changes in this session)", meta={"files": 0})

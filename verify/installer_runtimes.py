@@ -44,6 +44,13 @@ def verify():
             raise AssertionError("TypeScript compiler accepted a type error")
 
     native = versions["native_preview"]
+    from difflib import SequenceMatcher
+    from revon import line_diff
+    diff_library = Path(line_diff.__file__).with_name("line-diff-win-x64.dll")
+    assert hashlib.sha256(diff_library.read_bytes()).hexdigest() == versions["native_line_diff"]["sha256"]
+    before = [str(i) for i in range(512)]
+    after = before[:20] + ["changed"] + before[21:]
+    assert line_diff._native_blocks(before, after) == SequenceMatcher(None, before, after).get_matching_blocks()
     library = Path(native_preview.__file__).with_name("preview-win-x64.dll")
     assert hashlib.sha256(library.read_bytes()).hexdigest() == native["sha256"]
     dll = ctypes.CDLL(str(library))

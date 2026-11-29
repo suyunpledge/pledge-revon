@@ -6,7 +6,6 @@ repository dirt. Raw bytes stay on the host; public previews are redacted.
 """
 from contextlib import ExitStack
 import base64
-import difflib
 import hashlib
 import json
 import os
@@ -213,11 +212,12 @@ class ChangeReviewStore:
                      for raw in (before, after)]
             if any('\0' in text for text in texts):
                 raise ValueError('binary')
-            lines = list(difflib.unified_diff(texts[0].splitlines(), texts[1].splitlines(),
-                fromfile='a/' + path.name if before is not None else '/dev/null',
-                tofile='b/' + path.name if after is not None else '/dev/null', lineterm=''))
+            from .line_diff import LineDiff
+            matcher = LineDiff(texts[0].splitlines(), texts[1].splitlines())
+            lines = matcher.unified_lines('a/' + path.name if before is not None else '/dev/null',
+                                         'b/' + path.name if after is not None else '/dev/null')
             # Count from opcodes so content beginning with +++/--- is counted.
-            ops = difflib.SequenceMatcher(None, texts[0].splitlines(), texts[1].splitlines()).get_opcodes()
+            ops = matcher.get_opcodes()
             added = sum(j2-j1 for tag, i1, i2, j1, j2 in ops if tag in ('insert', 'replace'))
             removed = sum(i2-i1 for tag, i1, i2, j1, j2 in ops if tag in ('delete', 'replace'))
             preview = str(redact('\n'.join(lines)))
