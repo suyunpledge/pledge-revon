@@ -28,6 +28,7 @@ TOOL_LABELS = {
     'fetch_url': '读取网页正文', 'tool_search': '查找可用工具',
     '7zip_extract': '7-Zip 解压', 'comfyui_run': 'ComfyUI',
     'generate_image': '生成图片', 'generate_video': '生成视频',
+    'inspect_image_layout': '核验原图布局',
     'office_list': '列出办公文件', 'office_read': '读取办公内容', 'office_create': '新建办公文件',
     'office_apply': '提交办公编辑', 'office_export': '导出办公文件',
     'view_image': '查看图片', 'office_render': '渲染办公页面', 'read_pdf': '阅读 PDF',

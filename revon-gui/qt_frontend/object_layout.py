@@ -1,17 +1,18 @@
 """Object count and spatial contracts for one generated image."""
 from hashlib import sha256
 from http.client import HTTPException
+from io import BytesIO
 import re
 
 from PIL import Image
 from revon.http_transport import RequestCancelled
-from revon.secrets import redact
+from revon.secrets import read_public_bytes, redact
 from .local_tool_runtime import ToolFailure
-from .object_recognition import COLORS, observations
+from .object_recognition import COLORS, local_vision_model, observations
 
 RELATIONS = ('left_of', 'right_of', 'above', 'below')
 STR = {'type': 'string'}
-OBJECT_LAYOUT = {'type': 'object', 'description': 'Seedream only. Use for user-specified count or spatial constraints. '
+OBJECT_LAYOUT = {'type': 'object', 'description': 'Use for user-specified count or spatial constraints. '
                  'Omit for free composition. For position alone, send objects with id, label and optional color only, '
                  'plus relations. For example, "birds above trees, any number" has no count fields. '
                  'Use one common class label for every color of the same object. IDs link relations. '
@@ -103,6 +104,27 @@ def assessment(image, layout, model, cancel):
                 and all(e['satisfied'] for e in checks))
     return {'status': 'verified' if verified else ('mismatch' if complete else 'unconfirmed'),
             'model': model, 'observations': rows, 'counts': counts, 'relations': checks}
+
+
+def inspect_existing(path, workspace, constraints, cancel):
+    layout = normalize(constraints)
+    raw = read_public_bytes(path, limit=24 * 1024 * 1024, root=workspace)
+    with Image.open(BytesIO(raw), formats=('PNG', 'JPEG', 'WEBP')) as source:
+        if source.width * source.height > 16 * 1024 * 1024 or getattr(source, 'is_animated', False):
+            raise ToolFailure('请提供不超过 16 兆像素的静态图片。')
+        image = source.convert('RGB')
+    try:
+        check = assessment(image, layout, local_vision_model(cancel), cancel)
+    except RequestCancelled:
+        raise
+    except (HTTPException, OSError, ValueError, KeyError, TypeError) as exc:
+        raise ToolFailure('本地视觉识别未完成，未取得可核验的结果。') from exc
+    digest = sha256(raw).hexdigest()
+    report = {'original_file': path.name, 'selected_file': path.name,
+              'original_sha256': digest, 'selected_sha256': digest, 'requested': layout,
+              'checks': [check], 'repair': 'none', 'verified': check['status'] == 'verified'}
+    return {'ok': True, 'content': summary(report, path.parent),
+            'object_report': report, 'files': [str(path)], 'width': image.width, 'height': image.height}
 
 
 def _paint_colors(image, assignments):
@@ -237,4 +259,14 @@ def summary(report, destination):
         checks_requested.append('空间关系')
     outcome = '与'.join(checks_requested) + ('已通过核验' if report['verified'] else '未通过核验')
     total = sum(bool(obj['corroborated']) for obj in check.get('observations', []))
-    return f"{outcome}。已复核 {total} 个可见物体：{positions or '无可靠位置'}。文件 {destination}/{selected}。"
+    differences = []
+    if check.get('status') == 'mismatch':
+        for group in requested['objects']:
+            if 'count' in group:
+                actual = check['counts'][group['id']]
+                delta = actual - group['count']
+                if delta:
+                    differences.append(f"{group['color']} {group['label']} 要求 {group['count']}，实测 {actual}，"
+                                       f"{'多' if delta > 0 else '少'} {abs(delta)}")
+    details = '。'.join(differences)
+    return f"{outcome}。{details + '。' if details else ''}已复核 {total} 个可见物体：{positions or '无可靠位置'}。文件 {destination}/{selected}。"

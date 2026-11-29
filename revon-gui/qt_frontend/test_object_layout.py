@@ -61,6 +61,29 @@ class ObjectLayoutTests(unittest.TestCase):
         with Image.open(final) as revised:
             self.assertEqual(revised.getpixel((60,45)), self.image.getpixel((60,45)))
 
+    def test_review_of_existing_image_never_repairs_even_on_confirmed_count_mismatch(self):
+        from .output_preview import outputs
+        from .visual_tools import call, tools
+        name = 'keystone_inspect_image_layout'
+        self.assertIn(name, tools({}))
+        self.assertNotIn(name, tools({}, chat=True))
+        rows = [observed('red', LEFT), observed('red', [12, 70, 40, 90]), observed('blue', RIGHT)]
+        open_counts = [{k: v for k, v in g.items() if k != 'count'} for g in LAYOUT['objects']]
+        original = self.path.read_bytes()
+        for groups, verified in ((open_counts, True), (LAYOUT['objects'], False)):
+            args = {'path': self.path.name, 'object_layout': {'objects': groups, 'relations': LAYOUT['relations']}}
+            with patch.object(scene, 'observations', return_value=rows), patch.object(scene, 'local_vision_model', return_value='local'), patch.object(scene, 'repair') as repair:
+                result = call(('visual', 'inspect_image_layout'), args, self.path.parent, None, self.stop)
+            report = result['object_report']
+            self.assertEqual(report['verified'], verified)
+            self.assertTrue(report['checks'][0]['relations'][0]['satisfied'])
+            self.assertEqual('多 1' in result['content'], not verified)
+            self.assertEqual(len(outputs(name, result)), 1)
+            self.assertEqual(result['files'], [str(self.path.resolve())])
+            self.assertEqual(self.path.read_bytes(), original)
+            self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+            repair.assert_not_called()
+
     def test_spatial_constraint_without_count_accepts_multiple_boats_without_editing(self):
         groups = [{k: v for k, v in group.items() if k != 'count'} for group in LAYOUT['objects']]
         layout = scene.normalize({'objects': groups, 'relations': LAYOUT['relations']})

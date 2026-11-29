@@ -36,6 +36,13 @@ def tools(provider, *, chat=False):
             catalog['office_render'] = ('Render a saved native Office document page or slide to a PNG attachment and inspect it.',
                 obj({'id': {'type': 'string', 'description': 'Document or presentation ID from office_list.'}, 'page': PAGE}, 'id'))
     if not chat:
+        from .object_layout import OBJECT_LAYOUT
+        catalog['inspect_image_layout'] = (
+            'Check object counts and spatial relations in an EXISTING workspace image using local VisFunc. '
+            'Read-only: show the original in the sidebar and report observed counts and mismatches. '
+            'Use the same path on follow-up; omit count for unrestricted quantities.',
+            obj({'path': {'type': 'string', 'description': 'Existing workspace PNG, JPEG or WebP path.'},
+                 'object_layout': OBJECT_LAYOUT}, 'path', 'object_layout'))
         catalog['read_pdf'] = ('Read embedded text of one workspace PDF page; returns page count.',
                                obj({'path': PATH, 'page': PAGE}, 'path'))
     return {'keystone_' + key: ({'type': 'function', 'function': {'name': 'keystone_' + key,
@@ -110,6 +117,9 @@ def call(target, args, workspace, folder, cancel, *, chat=False):
             return {'ok': True, 'content': '图片已提供给模型。', '_visual_observation': image}
         if chat:
             raise ValueError('请进入 Work 后读取办公文件。')
+        if key == 'inspect_image_layout':
+            from .object_layout import inspect_existing
+            return inspect_existing(workspace_path(workspace, args.get('path')), workspace, args.get('object_layout'), cancel)
         if key == 'read_pdf':
             return pdf_text(workspace_path(workspace, args.get('path')), page, workspace)
         if key != 'office_render':

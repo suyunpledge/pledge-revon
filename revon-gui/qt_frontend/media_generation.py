@@ -111,7 +111,7 @@ def tool_set():
             params['inspect_text'] = {'type': 'boolean', 'description':
                                       'Read visible lettering and its pixel boxes locally with VisFunc when text verification is needed.'}
             params['text_regions'] = TEXT_REGIONS
-            params['object_layout'] = scene.OBJECT_LAYOUT
+            params['object_layout'] = {**scene.OBJECT_LAYOUT, 'description': 'Seedream only. ' + scene.OBJECT_LAYOUT['description']}
         rows[name] = ({'type': 'function', 'function': {
             'name': name,
             'description': (f'Generate a {kind} from a text prompt using the user-selected model. '

@@ -10,7 +10,7 @@ MEDIA_TYPES = {'.jpg': 'image', '.jpeg': 'image', '.png': 'image', '.gif': 'imag
 
 
 def outputs(name, result):
-    if name not in {'keystone_generate_image', 'keystone_generate_video'} or result.get('ok') is not True:
+    if name not in {'keystone_generate_image', 'keystone_generate_video', 'keystone_inspect_image_layout'} or result.get('ok') is not True:
         return []
     return [path for path in result.get('files', []) if isinstance(path, str)]
 
