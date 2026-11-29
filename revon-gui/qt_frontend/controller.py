@@ -663,7 +663,15 @@ class ChatController(QObject):
         try:
             if self._client is None:
                 self._client = self.factory(self._gateway)
-            item = read_attachment(url.toLocalFile(), secret_scope=self._client.secret_scope)
+            path = Path(url.toLocalFile())
+            if self._conversation_mode == 'work' and path.suffix.lower() == '.png':
+                from .work_png import select
+                item = select(path)
+                held = sum(len(a.get('bytes', b'')) for a in self._attachments if a['path'] != item['path'])
+                if held + len(item['bytes']) > 48 * 1024 * 1024:
+                    raise ValueError('本轮 PNG 附件合计最多 48 MiB。')
+            else:
+                item = read_attachment(path, secret_scope=self._client.secret_scope)
             self._attachments = [a for a in self._attachments if a["path"] != item["path"]] + [item]
             self._error = ""
         except (OSError, ValueError) as exc:
@@ -693,16 +701,21 @@ class ChatController(QObject):
             return
         self._client = self._client or self.factory(self._gateway)
         try:
-            prompt = compose_prompt(text, self._attachments, secret_scope=self._client.secret_scope)
+            from .work_png import publish
+            from .local_tool_runtime import ToolFailure
+            if self._conversation_mode != 'work' and any(a.get('work_png') for a in self._attachments):
+                raise ValueError('请切回 Work 模式发送 PNG 附件。')
+            inputs, work_pngs = publish(self.store.folder, self._attachments)
+            prompt = compose_prompt(text, inputs, secret_scope=self._client.secret_scope)
             planning = self._planning.take_level(text)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, ToolFailure) as exc:
             self._error = str(exc)
             self.changed.emit()
             return
         if not self._history:
             self._title = text.splitlines()[0][:36]
         self._history.append(ChatMessage("user", prompt, user_text=text, requested_planning=planning,
-                            attachment_names=tuple(Path(a["path"]).name for a in self._attachments)))
+                            attachment_names=tuple(Path(a["path"]).name for a in self._attachments), work_pngs=work_pngs))
         self._messages.append({"roleName": "user", "textContent": text, "state": "complete",
                                "historyIndex": len(self._history) - 1})
         self._draft, self._attachments = "", []
@@ -775,7 +788,7 @@ class ChatController(QObject):
                     if len(prompt) > MAX_CONTEXT_CHARS:
                         raise ValueError('修改后的消息和原附件合计过长。')
                 history.append(ChatMessage('user', prompt, user_text=text, requested_planning=self._planning.take_level(text),
-                                           attachment_names=old.attachment_names))
+                                           attachment_names=old.attachment_names, work_pngs=old.work_pngs))
             except (OSError, ValueError) as exc:
                 self._error = str(redact(str(exc)))
                 self.changed.emit()

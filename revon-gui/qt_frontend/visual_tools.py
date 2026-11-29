@@ -50,10 +50,11 @@ def tools(provider, *, chat=False):
                           'corrected filename; for a renamed copy use the original correction’s mask_path.'}},
                 'source', 'target'))
         catalog['inspect_image_layout'] = (
-            'Check object counts and spatial relations in an EXISTING workspace image using local VisFunc. '
+            'Observe objects, colors, counts and positions in an existing workspace image or uploaded Work PNG using local VisFunc. '
+            'For open questions, omit target counts and read the observed boxes and colors. '
             'Read-only: show the original in the sidebar and report observed counts and mismatches. '
             'Use the same path on follow-up; omit count for unrestricted quantities.',
-            obj({'path': {'type': 'string', 'description': 'Existing workspace PNG, JPEG or WebP path.'},
+            obj({'path': {'type': 'string', 'description': 'Uploaded PNG reference from this conversation or existing workspace image path.'},
                  'object_layout': OBJECT_LAYOUT}, 'path', 'object_layout'))
         coordinate = {'type': 'integer', 'minimum': 0, 'description': 'Zero-based pixel coordinate.'}
         catalog['restore_selection_pixel'] = (
@@ -127,7 +128,7 @@ def pdf_text(path, number, workspace):
     return {'ok': True, 'content': redact(content[:16000]), 'meta': {'page': number, 'pages': count, 'truncated': len(content) > 16000}}
 
 
-def call(target, args, workspace, folder, cancel, *, chat=False):
+def call(target, args, workspace, folder, cancel, *, chat=False, uploads=None):
     key = target[1]
     try:
         if cancel.is_set():
@@ -167,7 +168,15 @@ def call(target, args, workspace, folder, cancel, *, chat=False):
             return remove_extra(workspace, args, cancel)
         if key == 'inspect_image_layout':
             from .object_layout import inspect_existing
-            return inspect_existing(workspace_path(workspace, args.get('path')), workspace, args.get('object_layout'), cancel)
+            from .work_png import REFERENCE as PNG_REFERENCE, snapshot_path
+            ref = args.get('path')
+            if isinstance(ref, str) and PNG_REFERENCE.fullmatch(ref):
+                if ref not in (uploads or {}):
+                    raise ValueError('只能核验当前对话中已发送的 PNG 附件。')
+                return inspect_existing(snapshot_path(folder, ref), folder, args.get('object_layout'), cancel,
+                                        expected=PNG_REFERENCE.fullmatch(ref)[1], filename=Path(uploads[ref]).name,
+                                        reference=ref)
+            return inspect_existing(workspace_path(workspace, ref), workspace, args.get('object_layout'), cancel)
         if key == 'read_pdf':
             return pdf_text(workspace_path(workspace, args.get('path')), page, workspace)
         if key != 'office_render':

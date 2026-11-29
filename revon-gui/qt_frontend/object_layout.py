@@ -120,20 +120,22 @@ def image_snapshot(path, workspace, *, for_edit=False, exact_rgba=False):
     return image, sha256(raw).hexdigest()
 
 
-def inspect_existing(path, workspace, constraints, cancel):
+def inspect_existing(path, workspace, constraints, cancel, *, expected=None, filename=None, reference=None):
     layout = normalize(constraints)
     image, digest = image_snapshot(path, workspace)
+    if expected is not None and digest != expected:
+        raise ToolFailure('上传的 PNG 快照已改变，请重新添加。')
     try:
         check = assessment(image, layout, local_vision_model(cancel), cancel)
     except RequestCancelled:
         raise
     except (HTTPException, OSError, ValueError, KeyError, TypeError) as exc:
         raise ToolFailure('本地视觉识别未完成，未取得可核验的结果。') from exc
-    report = {'original_file': path.name, 'selected_file': path.name,
+    report = {'original_file': filename or path.name, 'selected_file': filename or path.name,
               'original_sha256': digest, 'selected_sha256': digest, 'requested': layout,
               'checks': [check], 'repair': 'none', 'verified': check['status'] == 'verified'}
-    return {'ok': True, 'content': summary(report, path.parent),
-            'object_report': report, 'files': [str(path)], 'width': image.width, 'height': image.height}
+    return {'ok': True, 'content': summary(report, path.parent, reference=reference),
+            'object_report': report, 'files': [reference or str(path)], 'width': image.width, 'height': image.height}
 
 
 def _paint_colors(image, assignments):
@@ -256,7 +258,7 @@ def verify_output(path, layout, model, cancel, edit_crop, status):
     return selected, evidence
 
 
-def summary(report, destination):
+def summary(report, destination, *, reference=None):
     selected = report['selected_file']
     checks = report['checks']
     check = (checks[-1] if selected != report['original_file'] else checks[0]) if checks else {}
@@ -278,4 +280,5 @@ def summary(report, destination):
                     differences.append(f"{group['color']} {group['label']} 要求 {group['count']}，实测 {actual}，"
                                        f"{'多' if delta > 0 else '少'} {abs(delta)}")
     details = '。'.join(differences)
-    return f"{outcome}。{details + '。' if details else ''}已复核 {total} 个可见物体：{positions or '无可靠位置'}。文件 {destination}/{selected}。"
+    source = f'{selected}（{reference}）' if reference else f'{destination}/{selected}'
+    return f"{outcome}。{details + '。' if details else ''}已复核 {total} 个可见物体：{positions or '无可靠位置'}。文件 {source}。"

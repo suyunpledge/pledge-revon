@@ -800,15 +800,15 @@ class WorkbenchController(QObject):
         self._browser_loaded = self._browser_loaded or name == 'browser'
         self.browserChanged.emit()
 
-    def showChatOutputs(self, root, candidates):
+    def showChatOutputs(self, root, candidates, *, uploads=None, folder=None):
         if self._page == 'chat':
-            self._show_outputs(root, candidates)
+            self._show_outputs(root, candidates, uploads=uploads, folder=folder)
 
-    def _show_outputs(self, root, candidates):
+    def _show_outputs(self, root, candidates, *, uploads=None, folder=None):
         from .output_preview import resolve_outputs
         if root != self._workspace:
             return
-        files = resolve_outputs(root, candidates)
+        files = resolve_outputs(root, candidates, uploads=uploads, folder=folder)
         if files:
             self._preview_files = files
             self.previewChanged.emit()

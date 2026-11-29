@@ -669,6 +669,29 @@ ApplicationWindow {
             tint: "#143e4654"
         }
         HoverHandler { id: composerHover }
+        DropArea {
+            id: pngDrop
+            objectName: "workPngDrop"
+            anchors.fill: parent
+            z: 9
+            enabled: controller.conversationMode === "work" && !controller.busy
+            function isPng(url) { return /^file:.*\.png$/i.test(String(url)) }
+            onEntered: drag => { drag.accepted = drag.hasUrls && drag.urls.some(isPng) }
+            onDropped: drop => {
+                const files = drop.urls.filter(isPng)
+                if (!files.length) return
+                for (const url of files) controller.addAttachment(url)
+                drop.accept(Qt.CopyAction)
+            }
+            Rectangle {
+                anchors.fill: parent
+                visible: pngDrop.containsDrag
+                radius: 16
+                color: Theme.overlayCard
+                border.color: Theme.accent
+                Text { anchors.centerIn: parent; text: "松开以添加 PNG 原图"; color: Theme.textPrimary }
+            }
+        }
         MouseArea { anchors.fill: parent; onClicked: editor.forceActiveFocus(); cursorShape: Qt.IBeamCursor }
         Column {
             id: composerColumn
@@ -1327,7 +1350,7 @@ ApplicationWindow {
             GlassButton { material: window.material; text: "保存"; width: parent.width; onClicked: {controller.renameSession(renameField.text); renamePopup.close()} }
         }
     }
-    FileDialog { id: files; title: "添加文本附件"; nameFilters: ["文本与代码 (*.txt *.md *.py *.js *.ts *.json *.qml *.css *.html)", "所有文件 (*)"]; onAccepted: controller.addAttachment(selectedFile) }
+    FileDialog { id: files; title: "添加附件"; nameFilters: controller.conversationMode === "work" ? ["PNG、文本与代码 (*.png *.txt *.md *.py *.js *.ts *.json *.qml *.css *.html)", "所有文件 (*)"] : ["文本与代码 (*.txt *.md *.py *.js *.ts *.json *.qml *.css *.html)", "所有文件 (*)"]; onAccepted: controller.addAttachment(selectedFile) }
     Column {
         visible: !window.codingVisible; x: 18; y: 82; width: window.sideWidth - 36; spacing: 9
         Item {

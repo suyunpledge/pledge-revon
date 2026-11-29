@@ -46,6 +46,7 @@ class ChatMessage:
     requested_planning: str | None = None
     turn_usage: dict | None = None
     work_checks: dict | None = None  # Host-side acceptance receipts; never serialized onto the wire.
+    work_pngs: dict | None = None  # Local attachment references and source names.
 
     def to_dict(self, secret_scope=None) -> dict:
         d: dict = {"role": self.role, "content": self.content}
@@ -61,6 +62,8 @@ class ChatMessage:
 
     def to_session_dict(self) -> dict:
         data = self.to_dict()
+        if self.role == 'user' and self.work_pngs:
+            data['work_pngs'] = redact(self.work_pngs)
         if self.role == "user" and self.work_checks:
             data["work_checks"] = redact(self.work_checks)
         if self.role == "user" and self.turn_usage:
@@ -107,6 +110,8 @@ class ChatMessage:
                    tool_call_id=str(data.get("tool_call_id") or ""),
                    reasoning_content=str(data.get("reasoning_content") or ""),
                    user_text=text, attachment_names=names,
+                   work_pngs={k: v for k, v in data['work_pngs'].items() if isinstance(v, str)}
+                       if data['role'] == 'user' and isinstance(data.get('work_pngs'), dict) else None,
                    todos=saved_todos, task_plan=plan,
                    work_checks=data.get("work_checks") if data["role"] == "user" and
                        isinstance(data.get("work_checks"), dict) and isinstance(data["work_checks"].get("requirements"), list) else None,

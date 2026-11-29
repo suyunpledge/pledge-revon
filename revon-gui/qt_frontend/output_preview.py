@@ -16,15 +16,21 @@ def outputs(name, result):
     return [path for path in result.get('files', []) if isinstance(path, str)]
 
 
-def resolve_outputs(root, candidates):
+def resolve_outputs(root, candidates, *, uploads=None, folder=None):
     files = {}
     for candidate in candidates:
         try:
-            path = workspace_path(root, candidate)
+            if candidate in (uploads or {}):
+                from .work_png import preview
+                path = preview(folder, root, candidate, uploads[candidate])
+                name = Path(uploads[candidate]).name
+            else:
+                path = workspace_path(root, candidate)
+                name = path.name
             kind = MEDIA_TYPES.get(path.suffix.lower())
             if kind and path.is_file():
                 assert_public_path(path)
-                files[path] = {'name': path.name, 'url': QUrl.fromLocalFile(str(path)).toString(), 'kind': kind}
+                files[path] = {'name': name, 'url': QUrl.fromLocalFile(str(path)).toString(), 'kind': kind}
         except (ToolFailure, ValueError, OSError):
             continue
     return list(files.values())

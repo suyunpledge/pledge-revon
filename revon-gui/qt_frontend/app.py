@@ -94,7 +94,9 @@ def main(argv=None):
         f'桌面权限 {workbench.permission}。工具调用还须通过当前角色和执行端的权限检查。')
     controller.tool_authorizer = tool_authorizer
     controller.workspace_path = lambda: workbench.workspace
-    controller.outputsProduced.connect(workbench.showChatOutputs)
+    from .work_png import session_refs
+    controller.outputsProduced.connect(lambda root, files: workbench.showChatOutputs(
+        root, files, uploads=session_refs(controller._history), folder=controller.store.folder))
     controller.tool_filter = lambda: partial(tool_available, workbench.permission)
 
     from . import visual_tools
@@ -112,6 +114,7 @@ def main(argv=None):
 
     def mcp_tools():
         workspace = workbench.workspace
+        uploads = session_refs(controller._history)
         tools = {} if workbench.permission == 'sandbox' else workbench.mcp.chat_tools(workspace)
         if workbench.permission != 'sandbox':
             tools.update(workbench.service_tools())
@@ -127,7 +130,7 @@ def main(argv=None):
 
         def dispatch(target, arguments, cancel):
             if isinstance(target, tuple) and target[0] == 'visual':
-                return visual_tools.call(target, arguments, workspace, controller.store.folder, cancel)
+                return visual_tools.call(target, arguments, workspace, controller.store.folder, cancel, uploads=uploads)
             if target == ('project_check',):
                 return execute(args.home, workspace, workbench.permission, workbench.approve, arguments, cancel)
             if isinstance(target, str):
