@@ -38,6 +38,8 @@ def tools(provider, *, chat=False):
     if not chat:
         from .image_removal import REGIONS
         from .object_layout import OBJECT_LAYOUT
+        catalog['file_fingerprint'] = ('Read the SHA-256 of a public workspace file for a before/after preservation check.',
+                                       obj({'path': PATH}, 'path'))
         catalog['verify_selection_pixels'] = (
             'Read-only pixel audit of an existing candidate against its original using the saved actual selection. '
             'Use directly for independent verification; no script or image generation is needed. Returns the exact '
@@ -143,6 +145,11 @@ def call(target, args, workspace, folder, cancel, *, chat=False):
             return {'ok': True, 'content': '图片已提供给模型。', '_visual_observation': image}
         if chat:
             raise ValueError('请进入 Work 后读取办公文件。')
+        if key == 'file_fingerprint':
+            from hashlib import sha256
+            path = workspace_path(workspace, args.get('path'))
+            digest = sha256(read_public_bytes(path, root=workspace, limit=32 * 1024 * 1024)).hexdigest()
+            return {'ok': True, 'content': digest, 'sha256': digest, 'path': str(path)}
         if key == 'verify_selection_pixels':
             from .selection_pixels import verify
             return verify(workspace, args, cancel)

@@ -45,6 +45,7 @@ class ChatMessage:
     interrupted: bool = False
     requested_planning: str | None = None
     turn_usage: dict | None = None
+    work_checks: dict | None = None  # Host-side acceptance receipts; never serialized onto the wire.
 
     def to_dict(self, secret_scope=None) -> dict:
         d: dict = {"role": self.role, "content": self.content}
@@ -60,6 +61,8 @@ class ChatMessage:
 
     def to_session_dict(self) -> dict:
         data = self.to_dict()
+        if self.role == "user" and self.work_checks:
+            data["work_checks"] = redact(self.work_checks)
         if self.role == "user" and self.turn_usage:
             data["turn_usage"] = self.turn_usage
         if self.role == "user" and self.requested_planning is not None:
@@ -105,6 +108,8 @@ class ChatMessage:
                    reasoning_content=str(data.get("reasoning_content") or ""),
                    user_text=text, attachment_names=names,
                    todos=saved_todos, task_plan=plan,
+                   work_checks=data.get("work_checks") if data["role"] == "user" and
+                       isinstance(data.get("work_checks"), dict) and isinstance(data["work_checks"].get("requirements"), list) else None,
                    turn_usage=data.get("turn_usage") if data["role"] == "user" and isinstance(data.get("turn_usage"), dict) else None,
                    requested_planning=data.get('requested_planning') if data['role'] == 'user'
                        and data.get('requested_planning') in ('none', 'low', 'medium', 'high') else None,

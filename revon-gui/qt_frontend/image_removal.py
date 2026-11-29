@@ -111,7 +111,8 @@ def remove_extra(workspace, args, cancel):
         selected_digest = sha256(output.read_bytes()).hexdigest()
         if sha256(read_public_bytes(path, limit=24 * 1024 * 1024, root=workspace)).hexdigest() != digest or cancel.is_set():
             raise ToolFailure('操作已取消或原图已发生变化。')
-    report = {'original_file': path.name, 'original_sha256': digest, 'selected_file': name,
+    report = {'original_file': path.name, 'original_path': str(path), 'kept_in_place': True,
+              'original_sha256': digest, 'selected_file': name,
               'selected_sha256': selected_digest, 'requested': layout, 'checks': [before, after],
               'verified': True, 'repair': 'local_removal', 'removed_bbox_px': target['bbox_px'],
               'changed_bbox_px': changed, 'edit_region_px': roi, 'outside_region_unchanged': True,

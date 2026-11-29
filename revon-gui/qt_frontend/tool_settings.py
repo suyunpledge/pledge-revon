@@ -13,7 +13,7 @@ _GROUPS = {
     '文本': ('text_transform',),
     '搜索': ('public_search', 'web_search', 'fetch_url'),
     '媒体': ('generate_image', 'generate_video', 'comfyui_run', 'view_image', 'inspect_image_layout', 'verify_selection_pixels', 'remove_extra_image_object'),
-    '文件与代码': ('read_file', 'read_range', 'file_outline', 'list_dir', 'grep', 'find_files', 'write_file',
+    '文件与代码': ('read_file', 'read_range', 'file_outline', 'file_fingerprint', 'list_dir', 'grep', 'find_files', 'write_file',
                   'edit_file', 'edit_config', 'apply_patch', 'delete_file', 'file_stats', 'file_export',
                   'run_check', '7zip_extract', 'review_changes', 'git_status', 'git_log', 'git_add', 'git_commit'),
 }

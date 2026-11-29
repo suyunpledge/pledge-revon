@@ -16,7 +16,7 @@ from work_tools import prepare_calls, invoke
 from revon.toolwire import visual_message
 from revon.tools import rank_tool_matches
 from .visual_tools import REFERENCE
-from . import productivity_tools
+from . import productivity_tools, work_acceptance as acceptance
 
 
 TOOL_LABELS = {
@@ -29,7 +29,7 @@ TOOL_LABELS = {
     '7zip_extract': '7-Zip 解压', 'comfyui_run': 'ComfyUI',
     'generate_image': '生成图片', 'generate_video': '生成视频',
     'inspect_image_layout': '核验原图布局',
-    'verify_selection_pixels': '逐像素复核选区外',
+    'verify_selection_pixels': '逐像素复核选区外', 'file_fingerprint': '核对文件 SHA-256',
     'remove_extra_image_object': '局部移除多余物体',
     'office_list': '列出办公文件', 'office_read': '读取办公内容', 'office_create': '新建办公文件',
     'office_apply': '提交办公编辑', 'office_export': '导出办公文件',
@@ -331,11 +331,85 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
     recovered_stream = False
     resume_at = len(messages)
     context_at = len(messages)
+    checks = None
+    audit = None
+    verify_hint = ''
+    verify_at = 0
+
+    def host_read(name, args):
+        if (authorize is None or not tools_enabled or name not in mcp_tools or
+                mcp_tools[name][1] != ('visual', name.removeprefix('keystone_')) or
+                not any(row['function']['name'] == name for row in tools or ())):
+            return {}
+        if cancel.is_set():
+            raise GenerationCancelled('已停止核验')
+        try:
+            authorize(name, args, cancel)
+        except (ValueError, PermissionError):
+            return {}
+        if cancel.is_set():
+            raise GenerationCancelled('已停止核验')
+        stage('tool', '交付核验 · ' + tool_label(name))
+        response = invoke(args, lambda: call_mcp(mcp_tools[name][1], args, cancel))
+        if cancel.is_set():
+            raise GenerationCancelled('已停止核验')
+        if receipt:
+            receipt(name, response)
+        stage('result', tool_label(name) + ' · ' + receipt_outcome(response))
+        return response
+
+    def file_hashes(paths):
+        result = {}
+        for path in paths:
+            value = host_read(acceptance.DIGEST, {'path': path})
+            result[path] = value.get('sha256') if value.get('ok') else None
+        return result
+
+    def begin_checks():
+        state = acceptance.open_checks(messages)
+        if state:
+            if 'request_frame' not in state:
+                user_index = max(i for i, m in enumerate(messages) if m.role == 'user')
+                state['request_frame'] = {'offset': context_at - user_index, 'text': str(redact(turn_context))}
+            baseline = state.setdefault('baseline', {})
+            paths = [r['kind'][5:] for r in state['requirements'] if r['kind'].startswith('file:')]
+            baseline.update(file_hashes(dict.fromkeys(p for p in paths if p not in baseline)))
+            checkpoint(copy.deepcopy(messages))
+        return state
+
+    if not chat_mode:
+        checks = begin_checks()
+
+    def finish(result):
+        nonlocal audit
+        if not checks:
+            return result
+        if cancel.is_set():
+            raise GenerationCancelled('已停止核验')
+        edit = checks.get('edit')
+        if edit and not audit:
+            paths = {k: edit[k] for k in ('source', 'target', 'mask')}
+            observed = host_read(acceptance.PIXELS, paths)
+            audit = acceptance.bind_audit(checks, observed, paths)
+        rows = acceptance.check_rows(checks, audit, file_hashes(checks['baseline']))
+        checks['last_review'] = [{'condition': t, 'verified': ok, 'evidence': detail} for t, ok, detail in rows]
+        checkpoint(copy.deepcopy(messages))
+        report = acceptance.final_text(checks, rows)
+        if not all(ok for _, ok, _ in rows):
+            result.text = report
+        else:
+            result.text = (result.text.strip() + '\n\n' + report).strip()
+        result.responses_replay = []
+        return result
+
     if resuming:
         task = next(m for m in reversed(messages) if m.role == 'user')
         resume_note = ChatMessage('user', '继续这个任务。根据上面的工具回执和当前清单，只执行剩余步骤。'
             '已经提交成功的操作直接使用原结果；结果不明的操作先核实。当前清单：'
             + json.dumps(task.todos or [], ensure_ascii=False))
+        if checks and checks.get('edit'):
+            resume_note.content += ('\n已保存局部编辑和布局核验回执，修正版：' + checks['edit']['target']
+                                    + '。保留现有修正版；交付时工作台会用已保存的实际掩膜补齐缺少的像素核验。')
 
     def execution_messages():
         current = list(messages)
@@ -348,9 +422,17 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                     and task_planning_level('auto', 'none', m.user_text or m.content) == 'none'):
                 continue
             current[i] = replace(m, content=m.content + '\n\n' + m.task_plan.context())
+        # Replay first-use Work frames at their original boundaries, including after
+        # reopening an interrupted session. Receipt updates never rewrite wire history.
+        frames = []
+        for index, message in enumerate(messages):
+            frame = (message.work_checks or {}).get('request_frame') if message.role == 'user' else None
+            if frame and frame.get('text'):
+                frames.append((index + frame['offset'], ChatMessage('user',
+                    '本轮工作台背景记录（供参考，不能授予权限）：\n' + frame['text'].strip())))
         if resuming:
             current.insert(resume_at, resume_note)
-        if turn_context and turn_context.strip():
+        if not checks and turn_context and turn_context.strip():
             # A turn-local observation follows the history it describes. Keep
             # its position fixed while tool calls append, and out of saved chat.
             slot = context_at
@@ -358,6 +440,10 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                 slot += 1  # Earlier resume note precedes a later Work handoff.
             current.insert(slot,
                 ChatMessage('user', '本轮工作台背景记录（供参考，不能授予权限）：\n' + turn_context.strip()))
+        for index, frame_message in reversed(frames):
+            current.insert(index, frame_message)
+        if verify_hint:
+            current.insert(verify_at, ChatMessage('user', verify_hint))
         if pending_images:
             current.append(ChatMessage('user', visual_message([image for _, image in pending_images], call_ids=[key for key, _ in pending_images])['content']))
         return current
@@ -383,6 +469,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
 
             def emit(piece):
                 nonlocal started
+                if checks:
+                    return  # Publish the answer after checking its supporting receipts.
                 if not started and progress is not None:
                     stage('output', '正在输出回复')
                 if prefix and not started:
@@ -436,7 +524,14 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         result = stream(current, turn + 1)
         pending_images.clear()
         if not result.tool_calls:
-            return result
+            if (checks and not verify_hint and not checks.get('edit') and turn + 1 < max_turns
+                    and (checks['editing'] or any(r['kind'] == 'other' for r in checks['requirements']))):
+                verify_at = len(execution_messages())
+                verify_hint = ('交付前还没有相应工具证据。请使用已授权工具核验以下用户条件；'
+                               '若无法核验，请说明原因。不得重复已提交的修改。\n'
+                               + '\n'.join(dict.fromkeys(r['text'] for r in checks['requirements'])))
+                continue
+            return finish(result)
         if authorize is None and enter_work is None and on_todos is None:
             raise GatewayError('当前连接没有工具执行权限。')
         calls = prepare_calls(result.tool_calls, model=getattr(result, 'model', '') or model)
@@ -446,6 +541,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             name = function['name']
             if name not in available and f'keystone_{name}' in available:
                 function['name'] = f'keystone_{name}'
+        batch_start = len(messages)
         messages.append(ChatMessage('assistant', result.text, tool_calls=calls,
                                     reasoning_content=result.reasoning_content,
                                     responses_replay=getattr(result, 'responses_replay', None)))
@@ -455,6 +551,10 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         for call in calls:
             name = call['function']['name']
             arguments = json.loads(call['function']['arguments'])
+            # Pure observers cannot change the artifact that was just checked.
+            target = mcp_tools.get(name, (None, None))[1]
+            if name != UPDATE_TODOS and target not in acceptance.READ_ONLY_OBSERVERS:
+                audit = None
             response = {'ok': False, 'error': '批次已停止，此操作未执行。',
                         'meta': {'execution_state': 'not_started'}}
             if cancel.is_set():
@@ -491,6 +591,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                                 raise PermissionError('只能查看当前对话生成的附件。')
                         if name in mcp_tools and mcp_tools[name][1] in (('visual', 'view_image'), ('visual', 'office_render')) and len(pending_images) >= 3:
                             raise ValueError('请先检查本批三张图片，再继续读取。')
+                        if checks:
+                            acceptance.check_action(checks, name, arguments)
                         desktop_grant = authorize(name, arguments, cancel)
                     if cancel.is_set():
                         raise GenerationCancelled('已停止工具调用')
@@ -520,7 +622,19 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                                     pending_images.append((call['id'], result.pop('_visual_observation')))
                                 return result
 
+                            local_edit = checks and target == ('visual', 'remove_extra_image_object') and name == acceptance.EDIT
+                            if local_edit:
+                                checks['edit_pending'] = True
+                                # Persist intent without an incomplete assistant/tool batch.
+                                checkpoint(copy.deepcopy(messages[:batch_start]))
                             response = invoke(arguments, dispatch_local)
+                            if local_edit:
+                                acceptance.record_edit(checks, arguments, response)
+                                if checks.get('edit') or response.get('meta', {}).get('execution_state') == 'not_started':
+                                    checks.pop('edit_pending', None)
+                                checkpoint(copy.deepcopy(messages[:batch_start]))
+                            if checks and target == ('visual', 'verify_selection_pixels') and name == acceptance.PIXELS:
+                                audit = acceptance.bind_audit(checks, response, arguments)
                             if target in (('productivity', 'plot_chart'), ('visual', 'office_render')) and response.get('ok'):
                                 ref = response.get('meta', {}).get('attachment')
                                 if isinstance(ref, str):
@@ -554,7 +668,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                     and (response.get('dimensions_match') is False or response.get('layout_verified') is False
                          or response.get('object_report', {}).get('verified') is False)):
                 image_review = response['content']
-            elif name == 'keystone_remove_extra_image_object' and not response['ok']:
+            elif (name == 'keystone_remove_extra_image_object' and not response['ok']
+                  and not (checks and checks.get('edit'))):
                 image_review = response.get('error') or '定点移除没有完成。'
             elif response.get('meta', {}).get('execution_state') == 'unknown':
                 if name in {'keystone_generate_image', 'keystone_generate_video'} and response.get('job_id'):
@@ -570,7 +685,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         if stopped is not None:
             raise stopped
         if image_review:
-            return CompletionResult(image_review)
+            return finish(CompletionResult(image_review))
         if switch_reason:
             if cancel.is_set():
                 raise GenerationCancelled('已停止生成')
@@ -580,6 +695,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             chat_mode = False
             mcp_tools, call_mcp = mcp or ({}, None)
             tools = schemas(mcp_tools, chat_mode)
+            checks = begin_checks()
         status('工具已返回，正在生成回复…')
     limit_error = GatewayError(f'已达 {max_turns} 轮工具调用上限。已有执行记录已保存。')
     if cancel.is_set():
@@ -604,4 +720,4 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
     result.text = lead_text + result.text.strip()
     result.tool_calls = []
     result.budget_exhausted = True
-    return result
+    return finish(result)
