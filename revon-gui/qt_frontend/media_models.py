@@ -227,7 +227,8 @@ class MediaModels(QObject):
             return runtime.run(
                 workspace, prompt, destination, duration=args.get('duration'), resolution=args.get('resolution'),
                 image_size=args.get('image_size'), width=args.get('width'), height=args.get('height'),
-                inspect_text=args.get('inspect_text', False), text_regions=args.get('text_regions'))
+                inspect_text=args.get('inspect_text', False), text_regions=args.get('text_regions'),
+                object_layout=args.get('object_layout'))
         except ToolFailure as exc:
             meta = {'execution_state': exc.state}
             if runtime is not None:

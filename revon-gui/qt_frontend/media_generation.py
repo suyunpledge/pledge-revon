@@ -3,8 +3,11 @@ import base64
 from contextlib import contextmanager
 import json
 from http.client import HTTPException
+from io import BytesIO
+from math import sqrt
 from pathlib import Path
 import re
+from tempfile import TemporaryDirectory
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin, urlsplit, urlencode
@@ -16,6 +19,8 @@ from revon.secrets import redact
 from revon.web_backends import check_public
 from provider_catalog import BY_KEY
 from .generated_image import TEXT_REGIONS, inspect_image, layout_prompt, normalize_regions
+from . import object_layout as scene
+from .object_recognition import local_vision_model
 from .local_tool_runtime import MIB, ToolFailure, _check, _new_output, workspace_path
 
 OPENROUTER_BASE = BY_KEY['openrouter'].plans[0].base_url
@@ -105,6 +110,7 @@ def tool_set():
             params['inspect_text'] = {'type': 'boolean', 'description':
                                       'Read visible lettering and its pixel boxes locally with VisFunc when text verification is needed.'}
             params['text_regions'] = TEXT_REGIONS
+            params['object_layout'] = scene.OBJECT_LAYOUT
         rows[name] = ({'type': 'function', 'function': {
             'name': name,
             'description': (f'Generate a {kind} from a text prompt using the user-selected model. '
@@ -201,7 +207,7 @@ class MediaGeneration:
             field = phase + '_ms'
             self.timings[field] = self.timings.get(field, 0) + round((time.monotonic() - start) * 1000)
 
-    def _json(self, url, body=None, *, headers=None):
+    def _json(self, url, body=None, *, headers=None, crop_edit=False):
         _check(self.cancel, self.deadline)
         values = {**self.headers, **(headers or {})}
         if body is not None:
@@ -214,10 +220,12 @@ class MediaGeneration:
             timeout = 20 if body is None else (360 if self.protocol == 'seedream' else 140)
             started = time.monotonic()
             if body is not None:
-                self.timings['submission_attempts'] += 1
+                key = 'crop_edit_submissions' if crop_edit else 'submission_attempts'
+                self.timings[key] = self.timings.get(key, 0) + 1
             with open_response(req, timeout=timeout, cancel_event=self.cancel) as response:
                 if body is not None:
-                    self.timings['response_headers_ms'] = round((time.monotonic() - started) * 1000)
+                    key = 'crop_edit_headers_ms' if crop_edit else 'response_headers_ms'
+                    self.timings[key] = round((time.monotonic() - started) * 1000)
                 while chunk := response.read(min(MIB, limit - len(data) + 1)):
                     _check(self.cancel, self.deadline)
                     data.extend(chunk)
@@ -228,7 +236,8 @@ class MediaGeneration:
                 raise ValueError('Expected an object')
         except HTTPError as exc:
             if body is not None and exc.code in {400, 401, 402, 403, 404, 413, 422, 429}:
-                self.submitted = False
+                if not crop_edit:
+                    self.submitted = False
                 try:
                     message = _rejection_detail(exc)
                 finally:
@@ -451,10 +460,43 @@ class MediaGeneration:
                 raise ValueError('Incomplete media download')
         return path.name
 
+    def _edit_crop(self, crop, instruction):
+        """Send only an isolated crop to Seedream, keeping the source file immutable."""
+        from PIL import Image
+        ratio = crop.width / crop.height
+        if not 1/16 <= ratio <= 16:
+            raise ValueError('修正区域比例不受支持。')
+        # Use 2K-equivalent area for compatibility with the Seedream family.
+        w = max(16, round(2048 * sqrt(ratio) / 16) * 16)
+        h = max(16, round(2048 / sqrt(ratio) / 16) * 16)
+        stream = BytesIO()
+        crop.convert('RGB').save(stream, 'JPEG', quality=94)
+        body = {'model': self.model, 'prompt': instruction,
+                'image': 'data:image/jpeg;base64,' + base64.b64encode(stream.getvalue()).decode('ascii'),
+                'size': f'{w}x{h}', 'response_format': 'url'}
+        with self._timed('crop_edit'):
+            reply = self._json(self.base + ROUTES['seedream'], body, crop_edit=True)
+            assets = self._assets(reply)
+            if len(assets) != 1:
+                raise ValueError('局部编辑未返回唯一结果。')
+            with TemporaryDirectory() as temporary:
+                folder = Path(temporary)
+                file = self._save(_dict(assets[0]), folder, 1)
+                with Image.open(folder / file) as image:
+                    if image.size != (w, h):
+                        raise ValueError('局部编辑返回了不同的尺寸。')
+                    return image.convert('RGB')
+
     def run(self, workspace, prompt, destination, *, duration=None, resolution=None, image_size=None,
-            width=None, height=None, inspect_text=False, text_regions=None):
+            width=None, height=None, inspect_text=False, text_regions=None, object_layout=None):
         if type(inspect_text) is not bool:
             raise ToolFailure('inspect_text 必须为布尔值。')
+        if object_layout is not None:
+            if self.protocol != 'seedream':
+                raise ToolFailure('物体布局生成与局部修正目前支持 Seedream。')
+            object_layout = scene.normalize(object_layout)
+            recognizer = local_vision_model(self.cancel)
+            prompt += '\nObject counts and spatial layout: ' + json.dumps(object_layout, ensure_ascii=False)
         if text_regions is not None and text_regions != []:
             if self.kind != 'image':
                 raise ToolFailure('文字区域只适用于静态图像。')
@@ -478,6 +520,14 @@ class MediaGeneration:
                     files = [self._save(_dict(asset), stage, idx) for idx, asset in enumerate(assets, 1)]
                 if self.kind == 'image':
                     self.status('正在核验生成图片…')
+                    object_report = None
+                    if object_layout is not None:
+                        if len(files) != 1:
+                            raise ToolFailure('物体布局请求返回了多张图片，无法核验单张结果。', 'completed')
+                        with self._timed('object_check'):
+                            selected, object_report = scene.verify_output(stage / files[0], object_layout, recognizer,
+                                self.cancel, self._edit_crop, self.status)
+                        files = [selected.name]
                     with self._timed('inspect'):
                         images = [inspect_image(stage / file, inspect_text=inspect_text, regions=text_regions) for file in files]
                     actual = '、'.join(f"{row['file']}（{row['width']} × {row['height']}）" for row in images)
@@ -503,6 +553,9 @@ class MediaGeneration:
                                     elif check['status'] == 'unconfirmed':
                                         notes.append(f"未能可靠识别“{check['text']}”")
                             image_result['content'] += '。' + '；'.join(notes) + f'。原图位于 {destination}。'
+                    if object_report is not None:
+                        image_result['object_report'] = object_report
+                        image_result['content'] += '。' + scene.summary(object_report, destination)
                 _check(self.cancel, self.deadline)
         except (ToolFailure, OSError, ValueError, TypeError, HTTPException, RequestCancelled) as exc:
             if isinstance(exc, ToolFailure) and (exc.state == 'completed' or not self.submitted):

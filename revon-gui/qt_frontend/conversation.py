@@ -493,9 +493,10 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                         stage('tool', '正在执行 · ' + tool_label(name))
                         target = mcp_tools[name][1]
                         create_key = None
-                        if name == 'keystone_office_create' and target[0] == 'office':
+                        checked_image = target == ('media', 'image') and arguments.get('object_layout') is not None
+                        if checked_image or (name == 'keystone_office_create' and target[0] == 'office'):
                             create_key = (target, json.dumps(arguments, sort_keys=True, ensure_ascii=False))
-                        if recovered_stream and create_key in completed_creates:
+                        if (checked_image or recovered_stream) and create_key in completed_creates:
                             response = completed_creates[create_key]
                         else:
                             def dispatch_local():
@@ -535,7 +536,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             if progress is not None:
                 stage('result', tool_label(name) + ' · ' + receipt_outcome(response))
             if (name == 'keystone_generate_image' and name in mcp_tools and mcp_tools[name][1] == ('media', 'image')
-                    and (response.get('dimensions_match') is False or response.get('layout_verified') is False)):
+                    and (response.get('dimensions_match') is False or response.get('layout_verified') is False
+                         or response.get('object_report', {}).get('verified') is False)):
                 image_review = response['content']
             elif response.get('meta', {}).get('execution_state') == 'unknown':
                 if name in {'keystone_generate_image', 'keystone_generate_video'} and response.get('job_id'):
