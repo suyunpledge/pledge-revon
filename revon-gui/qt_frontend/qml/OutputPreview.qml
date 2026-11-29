@@ -24,6 +24,12 @@ Rectangle {
     RowLayout {
         id: header; x: 12; y: 58; width: parent.width - 24; height: 36
         Text { Layout.fillWidth: true; elide: Text.ElideMiddle; text: pane.file.name; color: Theme.textPrimary; font.pixelSize: 14 }
+        Text {
+            objectName: "previewPixelSize"
+            visible: pane.file.kind === "image" && image.status === Image.Ready
+            text: visible ? image.sourceSize.width + " × " + image.sourceSize.height : ""
+            color: Theme.textMuted
+        }
         GlassButton { visible: pane.files.length > 1; enabled: pane.index > 0; material: pane.material; glyph: "chevron-left"; tip: "上一个文件"; onClicked: pane.index-- }
         Text { visible: pane.files.length > 1; text: (pane.index + 1) + " / " + pane.files.length; color: Theme.textMuted }
         GlassButton { visible: pane.files.length > 1; enabled: pane.index + 1 < pane.files.length; material: pane.material; glyph: "chevron-right"; tip: "下一个文件"; onClicked: pane.index++ }

@@ -21,6 +21,73 @@ KEY = 'revon-fixture-media-key'
 
 
 class MediaTests(unittest.TestCase):
+    def test_exact_seedream_size_uses_decoded_file_and_stops_on_mismatch(self):
+        from unittest.mock import Mock, patch
+        from revon_client import CompletionResult
+        from .media_generation import tool_set
+        from .test_turn_budget import Client, drive
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = MediaGeneration({'protocol': 'seedream-plan', 'url': ARK_PLAN_BASE,
+                                       'model': PRESETS['seedream-plan'][3]}, KEY, threading.Event(), lambda _: None)
+            args = {'prompt': 'a square', 'width': 2048, 'height': 2048}
+            # Even the provider's size field can disagree with the bytes it sends.
+            asset = {'size': '2048x2048', 'b64_json': base64.b64encode(PNG).decode()}
+            with patch.object(runtime, '_json', return_value={'data': [asset]}) as post:
+                response = runtime.run(directory, args['prompt'], 'image', width=2048, height=2048, image_size='2K')
+            self.assertEqual(post.call_args.args[1]['size'], '2048x2048')
+            post.assert_called_once()
+            self.assertFalse(response['dimensions_match'])
+            self.assertEqual(response['images'], [{'file': 'image-1.png', 'width': 1, 'height': 1}])
+            self.assertEqual(Path(response['files'][0]).read_bytes(), PNG)
+            client, dispatch = Client(), Mock(return_value=response)
+            client.stream_chat = Mock(return_value=CompletionResult('', tool_calls=[
+                {'id': key, 'type': 'function', 'function': {'name': 'keystone_generate_image',
+                 'arguments': json.dumps(args)}} for key in ['first', 'duplicate']]))
+            final, _, _ = drive(client, mcp=(tool_set(), dispatch))
+            self.assertEqual(final.text, response['content'])
+            self.assertIn('1 × 1', final.text)
+            dispatch.assert_called_once()
+            client.stream_chat.assert_called_once()
+
+    def test_invalid_pixel_requests_do_not_submit(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = MediaGeneration({'protocol': 'seedream-plan', 'url': ARK_PLAN_BASE,
+                                       'model': PRESETS['seedream-plan'][3]}, KEY, threading.Event(), lambda _: None)
+            for options in ({'width': 2048}, {'height': True, 'width': 2048}, {'width': 0, 'height': 1024},
+                            {'width': 32768, 'height': 64}, {'width': 512, 'height': 512},
+                            {'width': 4096, 'height': 4096}, {'width': 2048, 'height': 2048, 'image_size': '1K'}):
+                with self.subTest(options=options), patch.object(runtime, '_json') as post, self.assertRaises(ToolFailure):
+                    runtime.run(directory, 'boat', 'output', **options)
+                post.assert_not_called()
+
+    def test_optional_visfunc_failure_preserves_verified_image(self):
+        from unittest.mock import patch
+        from .generated_image import inspect_image
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'fixture.png'
+            path.write_bytes(PNG)
+            with patch('qt_frontend.generated_image._text_reader', side_effect=ImportError) as reader:
+                self.assertEqual(inspect_image(path)['height'], 1)
+                reader.assert_not_called()
+                self.assertEqual(inspect_image(path, inspect_text=True)['ocr']['status'], 'unavailable')
+
+    def test_text_constraints_guide_generation_and_check_observed_boxes(self):
+        from .generated_image import check_regions, layout_prompt, normalize_regions
+        expected = [{'text': 'REVON', 'box': [0, 0, 1000, 500]}]
+        self.assertEqual(normalize_regions([{'text': 'REVON', 'area': 'top_half',
+                                             'box': [150, 60, 850, 480]}]), expected)
+        self.assertIn(json.dumps(expected, ensure_ascii=False), layout_prompt('a poster', expected))
+        with self.assertRaises(ToolFailure):
+            normalize_regions([{'text': 'REVON', 'box': [0, 600, 1000, 500]}])
+        line = {'text': 'REVON', 'bbox_px': [100, 25, 600, 90], 'score': .98, 'low_confidence': False}
+        read = {'size_px': [800, 400], 'lines': [line]}
+        self.assertEqual(check_regions(read, expected)[0]['status'], 'verified')
+        line['bbox_px'] = [100, 175, 600, 260]
+        self.assertEqual(check_regions(read, expected)[0]['status'], 'outside')
+        line['low_confidence'] = True
+        self.assertEqual(check_regions(read, expected)[0]['status'], 'unconfirmed')
+
     def test_plan_presets_keep_their_own_native_endpoint(self):
         for preset, base, route in (
                 ('seedream-plan', ARK_PLAN_BASE, '/images/generations'),

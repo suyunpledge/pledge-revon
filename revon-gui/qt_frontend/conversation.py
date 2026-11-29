@@ -11,7 +11,7 @@ from revon.execution_guard import ExecutionGuard
 from revon.planning import task_planning_level
 from revon import todos
 from revon.secrets import redact
-from revon_client import ChatMessage, GatewayError, GenerationCancelled, ModelStreamInterrupted
+from revon_client import ChatMessage, CompletionResult, GatewayError, GenerationCancelled, ModelStreamInterrupted
 from work_tools import prepare_calls, invoke
 from revon.toolwire import visual_message
 from revon.tools import rank_tool_matches
@@ -436,6 +436,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                                     reasoning_content=result.reasoning_content,
                                     responses_replay=getattr(result, 'responses_replay', None)))
         stopped, switch_reason = None, ''
+        image_review = ''
         office_followup = False
         for call in calls:
             name = call['function']['name']
@@ -444,14 +445,14 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                         'meta': {'execution_state': 'not_started'}}
             if cancel.is_set():
                 stopped = GenerationCancelled('已停止工具调用')
-            if not stopped and name == UPDATE_TODOS and name in available and on_todos:
+            if not stopped and not image_review and name == UPDATE_TODOS and name in available and on_todos:
                 result_update = todos.update(arguments)
                 if result_update.ok:
                     on_todos(result_update.meta['todos'])
                 messages.append(ChatMessage('tool', json.dumps({'ok': result_update.ok,
                     'content': result_update.content or result_update.error}, ensure_ascii=False), tool_call_id=call['id']))
                 continue
-            if stopped is None:
+            if stopped is None and not image_review:
                 stage('permission', '正在检查权限 · ' + tool_label(name))
                 try:
                     if not tools_enabled:
@@ -533,7 +534,10 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                 receipt(name, response)
             if progress is not None:
                 stage('result', tool_label(name) + ' · ' + receipt_outcome(response))
-            if response.get('meta', {}).get('execution_state') == 'unknown':
+            if (name == 'keystone_generate_image' and name in mcp_tools and mcp_tools[name][1] == ('media', 'image')
+                    and (response.get('dimensions_match') is False or response.get('layout_verified') is False)):
+                image_review = response['content']
+            elif response.get('meta', {}).get('execution_state') == 'unknown':
                 if name in {'keystone_generate_image', 'keystone_generate_video'} and response.get('job_id'):
                     stopped = GatewayError(f"生成结果未取回，请先检查厂商任务 {response['job_id']}。")
                 else:
@@ -546,6 +550,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         next_round()
         if stopped is not None:
             raise stopped
+        if image_review:
+            return CompletionResult(image_review)
         if switch_reason:
             if cancel.is_set():
                 raise GenerationCancelled('已停止生成')
