@@ -106,20 +106,26 @@ def assessment(image, layout, model, cancel):
             'model': model, 'observations': rows, 'counts': counts, 'relations': checks}
 
 
-def inspect_existing(path, workspace, constraints, cancel):
-    layout = normalize(constraints)
+def image_snapshot(path, workspace, *, for_edit=False):
     raw = read_public_bytes(path, limit=24 * 1024 * 1024, root=workspace)
     with Image.open(BytesIO(raw), formats=('PNG', 'JPEG', 'WEBP')) as source:
         if source.width * source.height > 16 * 1024 * 1024 or getattr(source, 'is_animated', False):
             raise ToolFailure('请提供不超过 16 兆像素的静态图片。')
+        if for_edit and (source.mode != 'RGB' or 'transparency' in source.info or source.getexif().get(274, 1) != 1):
+            raise ToolFailure('定点移除需要按原始方向存储的不透明 RGB 图片。')
         image = source.convert('RGB')
+    return image, sha256(raw).hexdigest()
+
+
+def inspect_existing(path, workspace, constraints, cancel):
+    layout = normalize(constraints)
+    image, digest = image_snapshot(path, workspace)
     try:
         check = assessment(image, layout, local_vision_model(cancel), cancel)
     except RequestCancelled:
         raise
     except (HTTPException, OSError, ValueError, KeyError, TypeError) as exc:
         raise ToolFailure('本地视觉识别未完成，未取得可核验的结果。') from exc
-    digest = sha256(raw).hexdigest()
     report = {'original_file': path.name, 'selected_file': path.name,
               'original_sha256': digest, 'selected_sha256': digest, 'requested': layout,
               'checks': [check], 'repair': 'none', 'verified': check['status'] == 'verified'}

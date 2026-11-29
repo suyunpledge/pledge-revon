@@ -1160,7 +1160,12 @@ class ChatController(QObject):
             return
         if kind == 'receipt':
             from .output_preview import outputs
-            self._output_files.extend(outputs(*value))
+            files = outputs(*value)
+            if value[0] == 'keystone_remove_extra_image_object':
+                # The first preview is visible. Keep the reviewed original as a secondary file.
+                self._output_files[:0] = files
+            else:
+                self._output_files.extend(files)
             self._changes.record(*value)
             office_id = _office_document(*value)
             if office_id and not self._detached:

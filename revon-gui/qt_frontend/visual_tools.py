@@ -36,6 +36,7 @@ def tools(provider, *, chat=False):
             catalog['office_render'] = ('Render a saved native Office document page or slide to a PNG attachment and inspect it.',
                 obj({'id': {'type': 'string', 'description': 'Document or presentation ID from office_list.'}, 'page': PAGE}, 'id'))
     if not chat:
+        from .image_removal import REGIONS
         from .object_layout import OBJECT_LAYOUT
         catalog['inspect_image_layout'] = (
             'Check object counts and spatial relations in an EXISTING workspace image using local VisFunc. '
@@ -43,6 +44,20 @@ def tools(provider, *, chat=False):
             'Use the same path on follow-up; omit count for unrestricted quantities.',
             obj({'path': {'type': 'string', 'description': 'Existing workspace PNG, JPEG or WebP path.'},
                  'object_layout': OBJECT_LAYOUT}, 'path', 'object_layout'))
+        catalog['remove_extra_image_object'] = (
+            'On explicit request, remove one extra object in a named quadrant of an existing workspace image '
+            'on a flat background. Give the counts that should REMAIN after the edit in final_layout. '
+            'Identify the extra instance locally with VisFunc, preserve the original and other objects, '
+            'recheck the saved PNG and preview the verified correction. No image generation service is used. '
+            'If the object cannot be isolated report the limitation; do not regenerate the image.',
+            obj({'path': {'type': 'string', 'description': 'Existing workspace image path.'},
+                 'destination': {'type': 'string', 'description': 'A new workspace output folder.'},
+                 'group': {'type': 'string', 'description': 'ID of the group with one extra instance.'},
+                 'region': {'type': 'string', 'enum': list(REGIONS)},
+                 'final_layout': {**OBJECT_LAYOUT, 'description': 'Required result AFTER removing one object. '
+                                  'For two red objects reduced to one, the red group has count 1. '
+                                  'Keep requested relations between the remaining objects.'}},
+                'path', 'destination', 'group', 'region', 'final_layout'))
         catalog['read_pdf'] = ('Read embedded text of one workspace PDF page; returns page count.',
                                obj({'path': PATH, 'page': PAGE}, 'path'))
     return {'keystone_' + key: ({'type': 'function', 'function': {'name': 'keystone_' + key,
@@ -117,6 +132,9 @@ def call(target, args, workspace, folder, cancel, *, chat=False):
             return {'ok': True, 'content': '图片已提供给模型。', '_visual_observation': image}
         if chat:
             raise ValueError('请进入 Work 后读取办公文件。')
+        if key == 'remove_extra_image_object':
+            from .image_removal import remove_extra
+            return remove_extra(workspace, args, cancel)
         if key == 'inspect_image_layout':
             from .object_layout import inspect_existing
             return inspect_existing(workspace_path(workspace, args.get('path')), workspace, args.get('object_layout'), cancel)

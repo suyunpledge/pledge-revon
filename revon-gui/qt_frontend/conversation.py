@@ -29,6 +29,7 @@ TOOL_LABELS = {
     '7zip_extract': '7-Zip 解压', 'comfyui_run': 'ComfyUI',
     'generate_image': '生成图片', 'generate_video': '生成视频',
     'inspect_image_layout': '核验原图布局',
+    'remove_extra_image_object': '局部移除多余物体',
     'office_list': '列出办公文件', 'office_read': '读取办公内容', 'office_create': '新建办公文件',
     'office_apply': '提交办公编辑', 'office_export': '导出办公文件',
     'view_image': '查看图片', 'office_render': '渲染办公页面', 'read_pdf': '阅读 PDF',
@@ -505,7 +506,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                         stage('tool', '正在执行 · ' + tool_label(name))
                         target = mcp_tools[name][1]
                         create_key = None
-                        checked_image = target == ('media', 'image') and arguments.get('object_layout') is not None
+                        checked_image = ((target == ('media', 'image') and arguments.get('object_layout') is not None)
+                                         or target == ('visual', 'remove_extra_image_object'))
                         if checked_image or (name == 'keystone_office_create' and target[0] == 'office'):
                             create_key = (target, json.dumps(arguments, sort_keys=True, ensure_ascii=False))
                         if (checked_image or recovered_stream) and create_key in completed_creates:
@@ -551,6 +553,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                     and (response.get('dimensions_match') is False or response.get('layout_verified') is False
                          or response.get('object_report', {}).get('verified') is False)):
                 image_review = response['content']
+            elif name == 'keystone_remove_extra_image_object' and not response['ok']:
+                image_review = response.get('error') or '定点移除没有完成。'
             elif response.get('meta', {}).get('execution_state') == 'unknown':
                 if name in {'keystone_generate_image', 'keystone_generate_video'} and response.get('job_id'):
                     stopped = GatewayError(f"生成结果未取回，请先检查厂商任务 {response['job_id']}。")
