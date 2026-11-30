@@ -805,7 +805,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                 raise GenerationCancelled('已停止生成')
             turn_context = enter_work(switch_reason, messages)
             context_at = len(messages)
-            system_context = '\n'.join(part for part in (WORK_CONTEXT, role_context) if part)
+            system_context = '\n'.join(part for part in (role_context, WORK_CONTEXT) if part)
             chat_mode = False
             mcp_tools, call_mcp = mcp or ({}, None)
             tools = schemas(mcp_tools, chat_mode)

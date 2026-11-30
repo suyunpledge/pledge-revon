@@ -82,7 +82,11 @@ class BackendTests(unittest.TestCase):
         self.controller.send()
         until(lambda: not self.controller.busy)
         self.assertEqual(self.controller.messages.rows[-1]["textContent"], "真实流式 reply 123")
-        self.assertEqual(Gateway.requests[-1]["messages"][0]["content"], "中文 English 123")
+        system, user = Gateway.requests[-1]['messages']
+        self.assertEqual(system['role'], 'system')
+        self.assertTrue(system['content'].startswith('你是 Revon 桌面助手。'))
+        self.assertIn('未提供可确认的模型 ID', system['content'])
+        self.assertEqual(user, {'role': 'user', 'content': '中文 English 123'})
         self.assertEqual(Gateway.requests[-1]["model"], "local-test")
         saved = self.controller.store.sessions()[0]
         self.assertEqual(saved["messages"][-1]["role"], "assistant")
@@ -109,7 +113,7 @@ class BackendTests(unittest.TestCase):
         Gateway.fail = False
         self.controller.retry()
         until(lambda: not self.controller.busy)
-        self.assertEqual(len(Gateway.requests[-1]["messages"]), 1)
+        self.assertEqual([m['role'] for m in Gateway.requests[-1]['messages']], ['system', 'user'])
         self.assertEqual(self.controller.messages.rows[-1]["state"], "complete")
 
     def test_switching_sessions_preserves_unsent_draft(self):
@@ -137,11 +141,11 @@ class BackendTests(unittest.TestCase):
         self.controller.draft = 'keep this separate draft'
         self.assertTrue(self.controller.editMessage(sid, 0, 'revised question'))
         until(lambda: not self.controller.busy)
-        messages = Gateway.requests[-1]['messages']
-        self.assertEqual(len(messages), 1)
-        self.assertTrue(messages[0]['content'].startswith('revised question\n'))
-        self.assertIn('original attachment', messages[0]['content'])
-        self.assertNotIn('new attachment contents', messages[0]['content'])
+        system, user = Gateway.requests[-1]['messages']
+        self.assertEqual((system['role'], user['role']), ('system', 'user'))
+        self.assertTrue(user['content'].startswith('revised question\n'))
+        self.assertIn('original attachment', user['content'])
+        self.assertNotIn('new attachment contents', user['content'])
         self.assertEqual(self.controller.draft, 'keep this separate draft')
         self.assertEqual(self.controller.store.sessions()[0]['messages'][0]['display']['text'], 'revised question')
 
@@ -398,6 +402,7 @@ class BackendTests(unittest.TestCase):
         owner.setConversationMode('chat')
         client = RevonGatewayClient(owner.gateway)
         approved, calls, stages, context_calls = [], [], [], []
+        owner.active_provider = lambda: {'model': 'fixture-model-id'}
 
         def declaration(name):
             return {'type': 'function', 'function': {'name': name}}
@@ -417,6 +422,10 @@ class BackendTests(unittest.TestCase):
 
         def stream(messages, *, tools, **_):
             mode = owner.conversationMode
+            self.assertEqual(messages[0].role, 'system')
+            self.assertTrue(messages[0].content.startswith('你是 Revon 桌面助手。'))
+            self.assertIn('本轮配置的模型 ID："fixture-model-id"', messages[0].content)
+            self.assertEqual(sum(m.role == 'system' for m in messages), 1)
             stages.append(mode)
             names = {schema['function']['name'] for schema in tools}
             if stages == ['chat']:

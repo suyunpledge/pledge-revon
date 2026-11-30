@@ -967,7 +967,14 @@ class ChatController(QObject):
         # 角色模板：角色指引随每轮系统上下文走（切换到 Work 后也保留）；工具与权限
         # 的收窄在 tool_settings.snapshot / permissions.authorize 里，回合上限在 turn_limit。
         role = self._templates.active()
-        role_text = role.role_text() if role is not None else ''
+        system_context = '你是 Revon 桌面助手。仅在用户询问底层模型时说明模型身份。'
+        model_id = provider.get('model')
+        if model_id:
+            system_context += '\n本轮配置的模型 ID：' + json.dumps(model_id, ensure_ascii=False)
+        else:
+            system_context += '\n本轮网关未提供可确认的模型 ID。'
+        if role is not None:
+            system_context += '\n' + role.role_text()
 
         def update_status(value):
             self._workerEvent.emit('status', (generation, value))
@@ -1035,7 +1042,7 @@ class ChatController(QObject):
                 max_turns = self.turn_limit() if self.turn_limit is not None else MAX_TURNS
                 result = run(client, messages, model=model, effort=effort,
                     cancel=cancel, authorize=authorize, tool_filter=tool_filter, tools_enabled=tools_enabled,
-                    turn_context=context, system_context=role_text, mcp=connection, temperature=temperature,
+                    turn_context=context, system_context=system_context, mcp=connection, temperature=temperature,
                     chat_mcp=chat_connection, enter_work=enter_work if chat_mode else None,
                     max_turns=max_turns, attachment_folder=self.store.folder, progress=progress,
                     on_todos=show_todos if authorize is not None else None,
