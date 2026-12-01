@@ -12,7 +12,7 @@ from types import MappingProxyType
 import uuid
 
 from .policy import Policy
-from .runtime_lock import resource_lock
+from .runtime_lock import LockCancelled, resource_lock
 from .secrets import SecretScope, redact, source_arguments
 from .tools import ToolContext, ToolResult
 from .protocol import PROTOCOL_VERSION
@@ -254,9 +254,10 @@ def create_execution_context(*, home, workspace, registry, policy=None, config=N
     # inline limit (including the Agent loop's per-step budget) remains a hard ceiling.
     host_capabilities.setdefault('range_inline_limit', host_capabilities.get('artifact_inline_limit', 8192))
     host_capabilities.setdefault('artifact_inline_limit', 4000)
+    scope = secret_scope if secret_scope is not None else SecretScope()
     context = ExecutionContext(run, workspace, Path(home).resolve(), policy,
-        registry.clone() if isolate_registry else registry, session, cancellation,
-        MappingProxyType(host_capabilities), secret_scope or SecretScope(),
+        registry.for_session(scope, workspace) if isolate_registry else registry, session, cancellation,
+        MappingProxyType(host_capabilities), scope,
         checkpoints, file_guard, subscriber, tool_emit, agent, depth, owns_session, recovered)
     context.validate()
     return context
@@ -301,16 +302,16 @@ class ActionExecutor:
                     'execution_state': 'running', 'error_code': ''}}
         return value
 
-    def execute(self, ctx, request, *, preflight=None):
+    def execute(self, ctx, request, *, preflight=None, authorize_dispatch=None):
         if ctx.session is None:
             raise ValueError('Action execution requires a host journal')
         try:
-            return self._execute(ctx, request, preflight=preflight)
+            return self._execute(ctx, request, preflight=preflight, authorize_dispatch=authorize_dispatch)
         finally:
             if ctx.owns_session:
                 ctx.session.close()
 
-    def _execute(self, ctx, request, *, preflight=None):
+    def _execute(self, ctx, request, *, preflight=None, authorize_dispatch=None):
         ctx.validate()
         request = replace(request, arguments=source_arguments(request.name, request.arguments))
         # The same identity cannot be dispatched concurrently or replayed after
@@ -378,21 +379,27 @@ class ActionExecutor:
                         'execution_state': 'unknown', 'error_code': 'unknown_outcome'})).as_dict()
                 value = denial
                 if value is None:
-                    with ctx.registry.write_guard(request.name, request.arguments, tc):
-                        guard = ctx.file_guard.protect(request.name, request.arguments, tc) if ctx.file_guard is not None else nullcontext(request.arguments)
-                        dispatched = False
-                        try:
+                    dispatched = False
+                    try:
+                        with ctx.registry.write_guard(request.name, request.arguments, tc):
+                            guard = ctx.file_guard.protect(request.name, request.arguments, tc) if ctx.file_guard is not None else nullcontext(request.arguments)
                             with guard as arguments:
                                 # Recheck under the same lock as checkpoint and write.
                                 value = ctx.registry.authorize(request.name, arguments, tc)
+                                if value is None and authorize_dispatch is not None:
+                                    value = authorize_dispatch(tc)
                                 if value is None and ctx.cancellation is not None and ctx.cancellation.is_set():
                                     value = ToolResult(False, error='Action cancelled before dispatch',
                                         meta={'error_code': 'cancelled', 'execution_state': 'not_started'})
+                                point = None
                                 if value is None:
                                     point = ctx.checkpoints.snapshot('before ' + request.name) if ctx.checkpoints is not None and ctx.registry.writes(request.name, arguments) else None
                                     if point is not None:
                                         ctx.publish('checkpoint', action_id=request.action_id,
                                                     commit=point.commit, label=point.label, workspace=str(ctx.workspace))
+                                        if authorize_dispatch is not None:
+                                            value = authorize_dispatch(tc)
+                                if value is None:
                                     dispatched = True
                                     value = ctx.registry.invoke(request.name, arguments, tc)
                                     if point is not None:
@@ -400,13 +407,14 @@ class ActionExecutor:
                                         value.meta['checkpoint_workspace'] = str(ctx.workspace)
                                     if ctx.file_guard is not None:
                                         ctx.file_guard.record(request.name, request.arguments, value)
-                        except Exception as exc:
-                            from .file_revisions import FileRevisionConflict
-                            value = ToolResult(False, error=redact(str(exc)), meta={
-                                'error_code': ('execution_unknown' if dispatched else
-                                              'revision_conflict' if isinstance(exc, FileRevisionConflict)
-                                              else 'preparation_failed'),
-                                'execution_state': 'unknown' if dispatched else 'not_started'})
+                    except Exception as exc:
+                        from .file_revisions import FileRevisionConflict
+                        value = ToolResult(False, error=redact(str(exc)), meta={
+                            'error_code': ('execution_unknown' if dispatched else
+                                           'cancelled' if isinstance(exc, LockCancelled) else
+                                           'revision_conflict' if isinstance(exc, FileRevisionConflict)
+                                           else 'preparation_failed'),
+                            'execution_state': 'unknown' if dispatched else 'not_started'})
                 from .artifacts import retain_result
                 fields = ()
                 readers = ()
@@ -438,7 +446,9 @@ class ActionExecutor:
                     error_code=result.error_code, authorization=result.authorization,
                     action_result=result.as_dict())
                 result.meta['event_id'] = completed['event_id']
-                self._memory[key] = result.as_dict()
+                # The synced completion is authoritative for queries and retries.
+                # Keep the in-memory fallback only when completion could not be recorded.
+                self._memory.pop(key, None)
                 return result
             finally:
                 self._active.discard(key)

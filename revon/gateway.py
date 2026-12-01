@@ -14,13 +14,16 @@ A local gateway fixes both without touching the vendor's config:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import socket
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -32,6 +35,26 @@ HOP_BY_HOP = {
     "accept-encoding", "keep-alive", "proxy-authenticate", "te",
     "trailers", "upgrade",
 }
+
+_GATEWAY_BUSY = {"error": {"type": "gateway_busy", "message": "Gateway is at capacity"},
+                 "execution_state": "not_started"}
+
+
+def _finish_refusal(sock):
+    # Windows may reset a connection closed with unread request bytes, losing
+    # the HTTP status. Give the peer sending its body a bounded chance to read
+    # the already-sent reply before shutting down the socket.
+    try:
+        deadline = time.monotonic() + .05
+        remaining = 64 * 1024
+        while remaining and (wait := deadline - time.monotonic()) > 0:
+            sock.settimeout(wait)
+            chunk = sock.recv(min(8192, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+    except OSError:
+        pass
 
 # The gateway is a *local* bridge. urllib silently adopts the Windows registry
 # proxy by default, which turns every upstream hiccup (or a stale proxy port)
@@ -84,6 +107,13 @@ class GatewayLog:
 
 
 class GatewayConfig:
+    MAX_ACTIVE_RUNS = 256
+    MAX_HTTP_REQUESTS = 32
+    CONTROL_CONNECTIONS = 8
+    MAX_BODY_BYTES = 64 * 1024 * 1024
+    MAX_INFLIGHT_BODY_BYTES = 128 * 1024 * 1024
+    CLIENT_IO_TIMEOUT = 30
+
     def __init__(
         self,
         *,
@@ -142,6 +172,7 @@ class GatewayConfig:
         self._context_lock = threading.RLock()
         self._contexts = {}
         self._protected_runs = set()
+        self._single_users = {}
         self.action_executor = ActionExecutor()
         self.workspace = Path(workspace) if workspace else Path.cwd()
         # Tool-bridge policy: MUST come from the composed user config (never a
@@ -162,14 +193,15 @@ class GatewayConfig:
         self._auth_locked_until: float = 0.0
 
     def execution_context(self, run_id='', task_id='', parent_run_id='', *, secret_scope=None, discovery=False,
-                          require_scope=False):
+                          require_scope=False, scope_id='', action_id='', single_action=False, query_only=False,
+                          for_cancel=False):
         from .execution import RunRequest, create_execution_context, validate_id
-        from .session import Session
-        import hashlib
+        from .runtime_lock import resource_lock
+        from .session import Event, Session
         import tempfile
         if self.policy is None:
             raise ValueError('No host Policy attached')
-        with self._context_lock:
+        with self._context_lock, ExitStack() as locks:
             if self.home is None:
                 self._runtime_temp = tempfile.TemporaryDirectory(prefix='revon-gateway-runtime-')
                 self.home = Path(self._runtime_temp.name)
@@ -181,36 +213,58 @@ class GatewayConfig:
                 validate_id(run_id)
                 if run_id in self._contexts:
                     ctx = self._contexts[run_id]
+                    self._check_run_binding(ctx.session.meta, scope_id, action_id, single_action)
                     if task_id and task_id != ctx.run.task_id or parent_run_id and parent_run_id != ctx.run.parent_run_id:
                         raise ValueError('Run identity conflicts with existing task')
+                    if require_scope and scope_id:
+                        if 'scope_digest' not in ctx.session.meta:
+                            raise ValueError('Run is bound to a different protected scope')
+                        secret_scope = self.secret_scope(scope_id)
                     if secret_scope is not None and secret_scope is not ctx.secret_scope:
                         raise ValueError('Run is bound to a different protected scope')
-                    if require_scope and secret_scope is None:
-                        if run_id in self._protected_runs:
-                            raise ValueError('Protected run requires its scope header')
+                    if (run_id in self._protected_runs and 'scope_digest' not in ctx.session.meta
+                            and secret_scope is not ctx.secret_scope):
+                        raise ValueError('Protected run requires its original scope')
+                    if action_id and run_id in self._single_users:
+                        self._single_users[run_id] += 1
                     return ctx
-            if len(self._contexts) >= 256:
-                raise ValueError('Gateway context limit reached; restart with durable home')
             run = RunRequest(run_id=run_id) if run_id else RunRequest(entry='gateway')
             path = self.home / 'sessions' / 'gateway' / (hashlib.sha256(run.run_id.encode()).hexdigest() + '.jsonl')
+            locks.enter_context(resource_lock('session', path))
             recovered = path.exists() and path.stat().st_size > 0
+            # Legacy unscoped callers may pre-cancel their next run. A scoped
+            # control request can only target a live run owned by its session.
+            if for_cancel and (scope_id or recovered):
+                raise ValueError('No active run to cancel')
             journal = Session(path)
-            if path.exists():
-                journal.open()
+            if recovered:
+                # Only the first record is authoritative for ownership. Opening
+                # a Session for writing would scan and possibly repair its tail.
+                with path.open('rb') as stream:
+                    header = Event.from_line(stream.readline().decode('utf-8'))
+                if header.type != 'session_meta' or header.ordinal != 0:
+                    raise ValueError('Gateway journal is missing its identity header')
+                journal.meta.update(header.data)
+                self._check_run_binding(journal.meta, scope_id, action_id, single_action)
                 if journal.meta.get('cwd') and Path(journal.meta['cwd']).resolve() != self.workspace.resolve():
-                    journal.close()
                     raise ValueError('Journal belongs to another workspace')
                 if task_id and journal.meta.get('task_id') not in {None, task_id}:
-                    journal.close()
                     raise ValueError('Journal task identity mismatch')
                 if parent_run_id and journal.meta.get('parent_run_id') not in {None, parent_run_id}:
-                    journal.close()
                     raise ValueError('Journal parent identity mismatch')
                 task_id = task_id or journal.meta.get('task_id', '')
                 parent_run_id = parent_run_id or journal.meta.get('parent_run_id', '')
                 if journal.meta.get('run_id') not in {None, run.run_id}:
                     raise ValueError('Journal run identity mismatch')
-                journal.close()
+            elif scope_id:
+                journal.meta['scope_digest'] = hashlib.sha256(scope_id.encode()).hexdigest()
+                if single_action:
+                    journal.meta['only_action_id'] = action_id
+            transient = query_only or recovered
+            if not transient and len(self._contexts) >= self.MAX_ACTIVE_RUNS:
+                raise ValueError('Gateway active run limit reached')
+            if not transient and require_scope and scope_id:
+                secret_scope = self.secret_scope(scope_id)
             run = RunRequest(run.run_id, task_id or run.task_id, parent_run_id, entry='gateway')
             journal.meta.update(cwd=str(self.workspace.resolve()), run_id=run.run_id,
                                 task_id=run.task_id, parent_run_id=run.parent_run_id)
@@ -218,10 +272,55 @@ class GatewayConfig:
                 registry=self.registry, policy=self.policy, run=run, session=journal,
                 cancellation=threading.Event(), secret_scope=secret_scope, recovered=recovered,
                 capabilities={'computer': self.computer, 'policy_source': 'gateway'})
+            if transient:
+                return ctx
+            # Reserve the run before another gateway sharing this home can
+            # dispatch under a different identity, including after a restart.
+            with journal:
+                journal.sync()
+            if single_action:
+                self._single_users[run.run_id] = 1
             self._contexts[run.run_id] = ctx
             if secret_scope is not None:
                 self._protected_runs.add(run.run_id)
             return ctx
+
+    @staticmethod
+    def _check_run_binding(meta, scope_id, action_id, single_action):
+        bound = meta.get('only_action_id')
+        if 'scope_digest' in meta or bound:
+            if not scope_id or hashlib.sha256(scope_id.encode()).hexdigest() != meta.get('scope_digest'):
+                raise ValueError('Protected run requires its original scope')
+        if bound:
+            if action_id and action_id != bound:
+                raise ValueError('Run is bound to a different action')
+        elif single_action:
+            raise ValueError('Existing multi-action run cannot be converted')
+
+    def cancel_run(self, run_id, scope_id):
+        # Serialize cancellation with retirement so a late cancel never
+        # appends to a completed single-action journal.
+        with self._context_lock:
+            ctx = self.execution_context(run_id, scope_id=scope_id, for_cancel=True)
+            if not ctx.cancellation.is_set():
+                ctx.cancellation.set()
+                ctx.publish('run_cancel_requested', outcome='cancel_requested')
+            return ctx.run
+
+    def release_action_context(self, ctx):
+        run_id = ctx.run.run_id
+        with self._context_lock:
+            if run_id not in self._single_users or self._contexts.get(run_id) is not ctx:
+                ctx.session.close()
+                return
+            self._single_users[run_id] -= 1
+            if self._single_users[run_id] == 0:
+                try:
+                    ctx.session.close()
+                finally:
+                    del self._single_users[run_id]
+                    del self._contexts[run_id]
+                    self._protected_runs.discard(run_id)
 
     def close_runtime(self):
         self.seed_transport.close()
@@ -230,17 +329,21 @@ class GatewayConfig:
                 ctx.session.close()
             self._contexts.clear()
             self._protected_runs.clear()
+            self._single_users.clear()
             if self._runtime_temp is not None:
                 self._runtime_temp.cleanup()
                 self._runtime_temp = None
 
+    @staticmethod
+    def validate_scope_id(identifier):
+        if identifier and not re.fullmatch(r'[a-f0-9]{32}', identifier):
+            raise ValueError('Invalid secret session identifier')
+
     def secret_scope(self, identifier):
         from .secrets import SecretScope
-        import re
         if not identifier:
             return SecretScope()
-        if not re.fullmatch(r'[a-f0-9]{32}', identifier):
-            raise ValueError('Invalid secret session identifier')
+        self.validate_scope_id(identifier)
         with self._secret_lock:
             now = time.monotonic()
             for key, (stamp, scope) in list(self._secret_scopes.items()):
@@ -314,15 +417,70 @@ class GatewayConfig:
 def build_handler(cfg: GatewayConfig):
     from .model import BadRequest
 
+    work_slots = threading.BoundedSemaphore(cfg.MAX_HTTP_REQUESTS)
+    body_lock = threading.Lock()
+    inflight_body_bytes = 0
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         server_version = "revon-gateway/0.1"
+        timeout = cfg.CLIENT_IO_TIMEOUT
+
+        def handle_one_request(self):
+            nonlocal inflight_body_bytes
+            self._work_slot = False
+            self._body_charge = 0
+            self._processing = False
+            try:
+                if getattr(self.server, 'closing', False):
+                    self.close_connection = True
+                else:
+                    super().handle_one_request()
+            except OSError:
+                if not getattr(self.server, 'closing', False):
+                    raise
+                self.close_connection = True
+            finally:
+                if self._body_charge:
+                    with body_lock:
+                        inflight_body_bytes -= self._body_charge
+                if self._work_slot:
+                    work_slots.release()
+                if self._processing:
+                    self.server.end_http_request(self.connection)
+
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            begin = getattr(self.server, 'begin_http_request', None)
+            if begin is not None:
+                self._processing = begin(self.connection)
+                if not self._processing:
+                    self.close_connection = True
+                    return False
+            path = self.path.partition('?')[0].rstrip('/')
+            control = ((self.command == 'GET' and (path in ('', '/health') or
+                        re.fullmatch(r'/v1/runs/[^/]+/(?:events|actions/[^/]+)', path)))
+                       or (self.command == 'POST' and re.fullmatch(r'/v1/runs/[^/]+/cancel', path)))
+            if control:
+                return True
+            self._work_slot = work_slots.acquire(blocking=False)
+            if not self._work_slot:
+                self._busy()
+            return self._work_slot
+
+        def _busy(self):
+            self.close_connection = True
+            self._json(503, _GATEWAY_BUSY, retryable=True)
+            if self.command == 'POST':
+                _finish_refusal(self.connection)
 
         def log_message(self, fmt, *args):  # keep stderr for our own log only
             return
 
         # -- helpers ----------------------------------------------------
-        def _read_body(self) -> bytes:
+        def _read_body(self) -> bytes | None:
+            nonlocal inflight_body_bytes
             if self.headers.get("Transfer-Encoding"):
                 raise ValueError("Transfer-Encoding is not supported; use Content-Length")
             lengths = self.headers.get_all("Content-Length", [])
@@ -332,6 +490,27 @@ def build_handler(cfg: GatewayConfig):
             if not value.isdecimal():
                 raise ValueError("Content-Length must be a nonnegative integer")
             length = int(value)
+            if length > cfg.MAX_BODY_BYTES:
+                self.close_connection = True
+                self._json(413, {"error": {"type": "request_too_large", "message": "Request body exceeds gateway limit"},
+                                 "execution_state": "not_started"})
+                _finish_refusal(self.connection)
+                return None
+            # Reserve before reading or allocating. Keep the charge through dispatch
+            # since proxying and parsing may retain the body until the response ends.
+            if length:
+                capacity = cfg.MAX_INFLIGHT_BODY_BYTES
+                if not self._work_slot:
+                    # A cancellation's small JSON body still fits when work
+                    # requests account for the entire regular body budget.
+                    capacity += cfg.CONTROL_CONNECTIONS * 1024
+                with body_lock:
+                    if inflight_body_bytes + length <= capacity:
+                        inflight_body_bytes += length
+                        self._body_charge = length
+                if not self._body_charge:
+                    self._busy()
+                    return None
             body = self.rfile.read(length) if length else b""
             if len(body) != length:
                 raise ValueError("request body ended before Content-Length")
@@ -346,6 +525,10 @@ def build_handler(cfg: GatewayConfig):
             self.send_header("Content-Length", str(len(data)))
             if retryable is not None:
                 self.send_header("X-Keystone-Retryable", "1" if retryable else "0")
+            if code == 503 and retryable:
+                self.send_header("Retry-After", "1")
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
 
@@ -366,7 +549,8 @@ def build_handler(cfg: GatewayConfig):
                     after = int(query.get('after', ['0'])[0])
                     if after < 0:
                         raise ValueError('after must be a nonnegative ordinal')
-                    context = cfg.execution_context(parts[3])
+                    context = cfg.execution_context(parts[3], scope_id=self.headers.get('X-Keystone-Secret-Scope', ''),
+                                                    query_only=True)
                     events = [{'type': e.type, 'ordinal': e.ordinal, 'ts': e.ts, **e.data}
                         for e in context.session.replay() if e.type != 'session_meta'
                         and e.data.get('run_id') == parts[3] and e.ordinal > after]
@@ -384,7 +568,8 @@ def build_handler(cfg: GatewayConfig):
                     self._json(401, {'error': {'message': 'Gateway authentication required'}})
                     return
                 try:
-                    context = cfg.execution_context(parts[3])
+                    context = cfg.execution_context(parts[3], scope_id=self.headers.get('X-Keystone-Secret-Scope', ''),
+                                                    query_only=True)
                     result = cfg.action_executor.query(context, parts[5])
                     self._json(200 if result else 404, result or {'error': {'message': 'Unknown action'}})
                 except ValueError as exc:
@@ -485,8 +670,10 @@ def build_handler(cfg: GatewayConfig):
                     cfg._auth_failures = 0  # reset on success
             route = self.path.split("?")[0].rstrip("/")
             try:
-                cfg.secret_scope(self.headers.get('X-Keystone-Secret-Scope', ''))
+                cfg.validate_scope_id(self.headers.get('X-Keystone-Secret-Scope', ''))
                 body = self._read_body()
+                if body is None:
+                    return
             except (ValueError, OverflowError) as exc:
                 self.close_connection = True
                 self._json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
@@ -497,10 +684,8 @@ def build_handler(cfg: GatewayConfig):
                     self._json(503, {'error': {'message': 'Configure a Gateway key for execution control'}})
                     return
                 try:
-                    context = cfg.execution_context(parts[3])
-                    context.cancellation.set()
-                    context.publish('run_cancel_requested', outcome='cancel_requested')
-                    self._json(200, {'run_id': context.run.run_id, 'task_id': context.run.task_id,
+                    run = cfg.cancel_run(parts[3], self.headers.get('X-Keystone-Secret-Scope', ''))
+                    self._json(200, {'run_id': run.run_id, 'task_id': run.task_id,
                         'outcome': 'cancel_requested', 'protocol_version': PROTOCOL_VERSION})
                 except ValueError as exc:
                     self._json(400, {'error': {'message': str(exc)}})
@@ -599,20 +784,44 @@ def build_handler(cfg: GatewayConfig):
                 return
             try:
                 scope_id = self.headers.get('X-Keystone-Secret-Scope', '')
-                context = cfg.execution_context(payload.get('run_id', ''), payload.get('task_id', ''),
-                    payload.get('parent_run_id', ''), secret_scope=cfg.secret_scope(scope_id) if scope_id else None,
-                    require_scope=True)
+                single_action = payload.get('single_action', False)
+                if type(single_action) is not bool or (single_action and
+                        not (scope_id and payload.get('run_id') and payload.get('action_id'))):
+                    raise ValueError('Single-action requests require an explicit run, action and protected scope')
                 request = ActionRequest(name, arguments, **({'action_id': payload['action_id']} if 'action_id' in payload else {}))
+                context = cfg.execution_context(payload.get('run_id', ''), payload.get('task_id', ''),
+                    payload.get('parent_run_id', ''),
+                    require_scope=True, single_action=single_action, scope_id=scope_id, action_id=request.action_id)
             except ValueError as exc:
                 self._json(400, {'error': {'type': 'invalid_request_error', 'message': str(exc)}})
                 return
+            try:
+                self._execute_tool_call(payload, context, request, spec)
+            finally:
+                cfg.release_action_context(context)
+
+        def _execute_tool_call(self, payload, context, request, spec):
+            name, arguments = request.name, request.arguments
+            if context.recovered and not cfg.gateway_token and 'scope_digest' not in context.session.meta:
+                self._json(503, {'error': {'message': 'Configure a Gateway key to recover unscoped execution history'}})
+                return
+            if context.recovered and cfg.action_executor.query(context, request.action_id) is None:
+                # Another gateway may still own the live run. Even a denial
+                # would reserve this action ID if appended to its journal.
+                if context.session.meta.get('only_action_id'):
+                    self._json(409, {'error': {'message': 'Reserved action has no recorded outcome; query its receipt'}})
+                else:
+                    from .execution import ActionResult
+                    from .tools import ToolResult
+                    denied = ToolResult(False, error='Recovered run is evidence only; create a new run with current grants',
+                        meta={'authorization': 'deny', 'error_code': 'recovery_requires_new_run', 'execution_state': 'not_started'})
+                    self._json(200, ActionResult.from_tool(context, request, denied).as_dict())
+                return
             if spec.is_deferred:
                 context.registry.activate(name)
-            preflight = None
+            policy_names = ()
             plugin_context = payload.get("plugin_context")
             if "plugin_context" in payload:
-                from .policy import Decision
-                from .tools import ToolResult
                 try:
                     capability = {"read_file": "repo.read", "list_dir": "repo.read",
                                   "write_file": "repo.write", "edit_file": "repo.write"}.get(name)
@@ -636,40 +845,51 @@ def build_handler(cfg: GatewayConfig):
                     return
                 policy_names = (plugin_context["tool"],
                     f"plugin:{plugin_context['id']}:{plugin_context['tool']}", capability)
-                touching = [path_arg]
-                decisions = [cfg.policy.resolve_ask(cfg.policy.evaluate(n, args=arguments, touching=touching))
-                             for n in policy_names]
-                decision = (Decision.DENY if Decision.DENY in decisions else
-                            Decision.ASK if Decision.ASK in decisions else Decision.ALLOW)
-                cfg.log.write(f"PLUGINTOOL {policy_names[1]} capability={capability} decision={decision.value}")
-                if decision is not Decision.ALLOW:
-                    result = ToolResult(False, error=f"plugin denied or awaiting approval by policy: {policy_names[1]}",
-                        meta={"authorization": decision.value, "plugin_policy_checked": True,
-                              "requires_approval": decision is Decision.ASK})
-                    preflight = result
-            cfg.log.write(f"TOOLCALL {name} run={context.run.run_id} action={request.action_id}")
-            if preflight is None:
+
+            def authorize_dispatch(tool_context):
                 from dataclasses import replace
-                # The frozen run cannot gain new grants, and current host
-                # restrictions still deny newly submitted actions after revocation.
-                current = replace(context.tool_context(), policy=cfg.policy)
-                current_registry = cfg.registry.clone()
+                from .policy import Decision
+                from .tools import ToolResult
+                policy, current_registry, computer = cfg.policy, cfg.registry, cfg.computer
+                if policy is None or current_registry is None:
+                    return ToolResult(False, error='Gateway tool access was revoked', meta={
+                        'error_code': 'policy_denied', 'authorization': 'deny', 'execution_state': 'not_started'})
+                if policy_names:
+                    if not Path(path_arg).resolve().is_relative_to(scope):
+                        return ToolResult(False, error='Tool path no longer belongs to the plugin workspace', meta={
+                            'authorization': 'deny', 'execution_state': 'not_started', 'plugin_policy_checked': True})
+                    policies = (policy,) if policy is context.policy else (context.policy, policy)
+                    decisions = {p.resolve_ask(p.evaluate(n, args=arguments, touching=[path_arg]))
+                                 for p in policies for n in policy_names}
+                    if decisions != {Decision.ALLOW}:
+                        decision = Decision.DENY if Decision.DENY in decisions else Decision.ASK
+                        return ToolResult(False, error=f'plugin denied or awaiting approval by policy: {policy_names[1]}',
+                            meta={'authorization': decision.value, 'requires_approval': decision is Decision.ASK,
+                                  'plugin_policy_checked': True, 'execution_state': 'not_started'})
                 if spec.is_deferred:
+                    current_registry = current_registry.clone()
                     current_registry.activate(name)
-                current.extras['registry'] = current_registry
-                current.extras['computer'] = cfg.computer
-                preflight = current_registry.authorize(name, arguments, current)
-                if (preflight is None and name in {'computer_observe', 'computer_act'}
-                        and context.capabilities.get('computer') is not cfg.computer):
-                    from .tools import ToolResult
-                    preflight = ToolResult(False, error='Computer target capability changed; create a new run',
+                # An exact host approval belongs to the policy that issued it.
+                # A replacement host policy evaluates the request afresh.
+                current = replace(tool_context,
+                    policy=tool_context.policy if policy is context.policy else policy,
+                    extras={**tool_context.extras, 'registry': current_registry, 'computer': computer})
+                if name in {'computer_observe', 'computer_act'} and context.capabilities.get('computer') is not computer:
+                    return ToolResult(False, error='Computer target capability changed; create a new run',
                         meta={'error_code': 'capability_changed', 'execution_state': 'not_started', 'authorization': 'deny'})
-                if preflight is None:
-                    preflight = context.registry.authorize(name, arguments, context.tool_context())
-            if preflight is not None and plugin_context is not None:
-                preflight.meta['plugin_policy_checked'] = True
+                denial = current_registry.authorize(name, arguments, current)
+                if denial is not None and policy_names:
+                    denial.meta['plugin_policy_checked'] = True
+                return denial
+
+            cfg.log.write(f"TOOLCALL {name} run={context.run.run_id} action={request.action_id}")
             try:
-                result = cfg.action_executor.execute(context, request, preflight=preflight).as_dict()
+                preflight = authorize_dispatch(context.tool_context())
+                if policy_names:
+                    decision = preflight.meta.get('authorization', 'deny') if preflight is not None else 'allow'
+                    cfg.log.write(f"PLUGINTOOL {policy_names[1]} capability={capability} decision={decision}")
+                result = cfg.action_executor.execute(context, request, preflight=preflight,
+                                                     authorize_dispatch=authorize_dispatch).as_dict()
                 if plugin_context is not None:
                     result['meta']['plugin_policy_checked'] = True
                 self._json(200, result)
@@ -684,8 +904,6 @@ def build_handler(cfg: GatewayConfig):
                     'meta': {'run_id': context.run.run_id, 'task_id': context.run.task_id,
                         'action_id': request.action_id, 'execution_state': 'unknown',
                         'outcome': 'unknown', 'error_code': 'journal_failure'}})
-            finally:
-                context.session.close()
 
         def _opencode_headers(self, url):
             from .opencode import request_headers
@@ -994,9 +1212,73 @@ def build_handler(cfg: GatewayConfig):
 
 
 def serve(cfg: GatewayConfig) -> ThreadingHTTPServer:
+    connections = set()
+    processing = set()
+    state = threading.Condition()
+    busy_body = json.dumps(_GATEWAY_BUSY).encode()
+    busy_reply = (b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nX-Keystone-Retryable: 1\r\n"
+                  b"Connection: close\r\nContent-Type: application/json\r\nContent-Length: "
+                  + str(len(busy_body)).encode() + b"\r\n\r\n" + busy_body)
+
     class RuntimeServer(ThreadingHTTPServer):
+        request_queue_size = max(128, cfg.MAX_HTTP_REQUESTS + cfg.CONTROL_CONNECTIONS)
+        closing = False
+
+        def verify_request(self, request, client_address):
+            with state:
+                if not self.closing and len(connections) < cfg.MAX_HTTP_REQUESTS + cfg.CONTROL_CONNECTIONS:
+                    connections.add(request)
+                    return True
+            # No request worker or tool has started. Keep the accept loop responsive.
+            try:
+                # Some Windows clients send headers and body separately. Wait
+                # for the HTTP request to begin before replying on the raw socket.
+                request.settimeout(.05)
+                if not request.recv(1, socket.MSG_PEEK):
+                    return False
+                request.sendall(busy_reply)
+                _finish_refusal(request)
+            except OSError:
+                pass
+            return False
+
+        def shutdown_request(self, request):
+            try:
+                super().shutdown_request(request)
+            finally:
+                with state:
+                    connections.discard(request)
+                    state.notify_all()
+
+        def begin_http_request(self, request):
+            with state:
+                if self.closing:
+                    return False
+                processing.add(request)
+                return True
+
+        def end_http_request(self, request):
+            with state:
+                processing.discard(request)
+
         def server_close(self):
+            with state:
+                self.closing = True
+                idle = connections - processing
             super().server_close()
+            # On Windows shutdown() alone won't wake an already-blocked recv,
+            # and makefile() holds a reference past socket.close(). Release
+            # only idle descriptors; let dispatched requests deliver their reply.
+            for client in idle:
+                try:
+                    client.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                fd = client.detach()
+                if fd != -1:
+                    socket.close(fd)
+            with state:
+                state.wait_for(lambda: not connections)
             cfg.close_runtime()
     server = RuntimeServer(("127.0.0.1", cfg.port), build_handler(cfg))
     cfg.log.write(f"listening on http://127.0.0.1:{cfg.port} -> {cfg.upstream}")

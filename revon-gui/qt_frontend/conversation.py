@@ -11,7 +11,7 @@ from revon.execution_guard import ExecutionGuard
 from revon.planning import task_planning_level
 from revon import todos
 from revon.secrets import redact
-from revon_client import ChatMessage, CompletionResult, GatewayError, GenerationCancelled, ModelStreamInterrupted
+from revon_client import ChatMessage, CompletionResult, GatewayError, GenerationCancelled, ModelStreamInterrupted, call_gateway_tool
 from work_tools import prepare_calls, invoke
 from revon.toolwire import visual_message
 from revon.tools import rank_tool_matches
@@ -755,7 +755,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                             office_followup = True
                     else:
                         stage('tool', '正在执行 · ' + tool_label(name))
-                        response = invoke(arguments, lambda: client.call_tool(name, arguments))
+                        response = invoke(arguments, lambda: call_gateway_tool(client, name, arguments, cancel))
                         meta = response.setdefault('meta', {})
                         if isinstance(desktop_grant, dict) and (meta.get('policy_source') == 'gateway' or
                                                               name == 'keystone_tool_search'):

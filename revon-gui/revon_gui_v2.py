@@ -58,6 +58,7 @@ install_logging_redaction()
 from revon_client import (  # noqa: E402
     ChatMessage,
     RevonGatewayClient,
+    call_gateway_tool,
     GatewayError,
     GenerationCancelled,
 )
@@ -8105,12 +8106,10 @@ class RevonGuiApp:
         if kind == "sub":
             agents = team.build_sub_agents(plan["presets"],
                                            plan["prompt"],
-                                           context_text=context)
+                                           context_text=context, provider_rows=provider_rows,
+                                           default_provider=default_provider)
             if not agents:
                 return ""
-            # 模型反查 provider：preset 指定的模型可能属于另一家 provider
-            for a, preset in zip(agents, plan['presets']):
-                a.provider, a.model_name = team.resolve_selection(provider_rows, preset, default_provider)
             self._post_ui(self._set_request_status,
                           f"子任务并行 {len(agents)} 路…")
             results = team.run_sub_agents(agents, env,
@@ -8120,14 +8119,10 @@ class RevonGuiApp:
                                           communication_rounds=cfg.get('communication',{}).get('rounds',1))
             injection = team.sub_agent_injection(results)
         else:
-            lanes = []
-            for lane in plan.get("lanes") or []:
-                provider, lane_model = team.resolve_selection(provider_rows, lane, default_provider)
-                lanes.append({"provider": provider, "model": lane_model})
             self._post_ui(self._set_request_status,
                           f"Agent 集群 {plan['count']} 路并行…")
             results = team.run_cluster(
-                plan["prompt"], plan["count"], lanes, env,
+                plan["prompt"], plan["count"], plan.get("lanes") or [], env, provider_rows=provider_rows,
                 default_provider=default_provider,
                 default_model=default_model, context_text=context, cancel_event=cancel_event,
                 communication=cfg.get('communication',{}).get('enabled') is True,
@@ -8139,10 +8134,14 @@ class RevonGuiApp:
         # UI：把每路结果做成工具卡片挂在本轮消息上
         rows = []
         for r in results:
+            detail = r.model_used or default_model
+            if r.review_error:
+                detail += f" · 复核失败：{r.review_error[:60]}"
+            elif r.error:
+                detail += f" · {r.error[:60]}"
             rows.append({
                 "name": f"{r.role}",
-                "desc": (r.model_used or default_model) +
-                        ("" if r.ok else f" · {r.error[:60]}"),
+                "desc": detail,
                 "elapsed": f"{r.duration_ms / 1000:.1f}s",
                 "ok": r.ok,
             })
@@ -8424,7 +8423,7 @@ class RevonGuiApp:
                     def mediated_dispatch(name,args,**context):
                         if desktop is not None:
                             args=desktop.review_change(name,args,selected_workspace,phase_scope,cancel_event)
-                        response=client.call_tool(name,args,**context)
+                        response=call_gateway_tool(client, name, args, cancel_event, **context)
                         if desktop is not None and isinstance(response,dict) and response.get('ok') and '_expected_revisions' in args:
                             self._post_ui(desktop.refresh_workspace)
                         return response
@@ -8523,7 +8522,7 @@ class RevonGuiApp:
                                     if name in bridge_names:
                                         if desktop is not None:
                                             args = desktop.review_change(name,args,selected_workspace,phase_scope,cancel_event)
-                                        response = client.call_tool(name, args)
+                                        response = call_gateway_tool(client, name, args, cancel_event)
                                         if desktop is not None and response.get('ok') and '_expected_revisions' in args:
                                             self._post_ui(desktop.refresh_workspace)
                                         return response
@@ -8536,7 +8535,7 @@ class RevonGuiApp:
                                         return computer_lane.call(name, args)
                                     if plugin_rt is not None and name in plugin_rt.tools:
                                         return plugin_rt.call(name, args)
-                                    return client.call_tool(name, args)
+                                    return call_gateway_tool(client, name, args, cancel_event)
                                 resp = invoke_work_tool(args, dispatch_work)
                                 ok_flag = resp['ok']
                                 body_text = json.dumps(resp, ensure_ascii=False)

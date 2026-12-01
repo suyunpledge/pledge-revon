@@ -1,4 +1,6 @@
 """Real Agent, Git, process and concurrent-runtime contracts; offline model I/O."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -49,6 +51,35 @@ class ExecutionTests(unittest.TestCase):
             rt.bridge.router = router
         self.addCleanup(rt.close)
         return rt
+
+    def test_restore_waits_outside_the_revision_lock_while_an_agent_writes(self):
+        from revon import runtime_lock
+        from revon.file_revisions import FileRevisionGuard
+        rt = self.runtime()
+        point = rt.bridge.agent.checkpoints.snapshot('before edit')
+        self.path.write_text('VALUE = 2\n', encoding='utf-8')
+        expected = rt.checkpoint_preview(point.commit, self.path)['expected']
+        waiting = threading.Event()
+        owner = threading.get_ident()
+        original = runtime_lock._resource_lock
+
+        @contextmanager
+        def observed(key, cancelled=None):
+            if threading.get_ident() != owner and key.startswith('workspace-write:'):
+                waiting.set()
+            with original(key, cancelled):
+                yield
+
+        with patch.object(runtime_lock, '_resource_lock', observed), ThreadPoolExecutor(1) as pool:
+            with runtime_lock.resource_lock('workspace-write', self.project):
+                restore = pool.submit(rt.restore_checkpoint, point.commit, self.path, expected,
+                                      permission='workspace-write')
+                self.assertTrue(waiting.wait(4))
+                revision = FileRevisionGuard(self.project).lock
+                self.assertTrue(revision.acquire(timeout=1), 'restore holds the lock needed by the writer')
+                revision.release()
+            self.assertTrue(restore.result(timeout=5)['ok'])
+        self.assertEqual(self.path.read_text(), 'VALUE = 1\n')
 
     def run_task(self, rt):
         return rt.run('scoped task', permission='workspace-write', planning='none')

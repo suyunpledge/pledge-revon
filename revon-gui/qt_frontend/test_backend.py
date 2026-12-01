@@ -244,6 +244,58 @@ class BackendTests(unittest.TestCase):
         self.controller.draft = text
         self.controller.send()
 
+    def test_stream_bursts_share_a_notification_and_keep_rounds_separate(self):
+        from unittest.mock import patch
+        from . import conversation
+
+        ready, resume, more, finish = (threading.Event() for _ in range(4))
+        chunks = []
+        self.controller._events.message.connect(lambda kind, _: chunks.append(kind) if kind == 'chunk' else None)
+
+        def run(client, messages, *, chunk, next_round, **_):
+            chunk('intermediate tool message')
+            next_round()
+            for _ in range(2000):
+                chunk('a')
+            ready.set()
+            resume.wait(5)
+            for _ in range(2000):
+                chunk('b')
+            more.set()
+            finish.wait(5)
+            return CompletionResult('')
+
+        with patch.object(conversation, 'run', run):
+            try:
+                self._send('stream')
+                self.assertTrue(ready.wait(3))
+                until(lambda: self.controller.messages.rows[-1]['textContent'] == 'a' * 2000)
+                self.assertEqual(len(chunks), 2)
+                resume.set()
+                self.assertTrue(more.wait(3))
+                until(lambda: self.controller.messages.rows[-1]['textContent'] == 'a' * 2000 + 'b' * 2000)
+                self.assertEqual(len(chunks), 3)
+            finally:
+                resume.set()
+                finish.set()
+            until(lambda: not self.controller.busy)
+        self.assertEqual(self.controller._history[-1].content, 'a' * 2000 + 'b' * 2000)
+
+    def test_repeating_markdown_typography_does_not_notify_the_view_again(self):
+        from types import SimpleNamespace
+        from PySide6.QtGui import QTextDocument
+
+        doc = QTextDocument()
+        doc.setMarkdown('## Heading\n\n- One item\n- Another item\n\nAn ordinary paragraph.')
+        quick_doc = SimpleNamespace(textDocument=lambda: doc)
+        self.controller.formatMessage(quick_doc)
+        self.assertEqual(doc.begin().blockFormat().lineHeight(), 140)
+        self.assertEqual(doc.begin().next().blockFormat().bottomMargin(), 4)
+        notifications = []
+        doc.contentsChanged.connect(lambda: notifications.append(True))
+        self.controller.formatMessage(quick_doc)
+        self.assertFalse(notifications)
+
     def test_new_chat_while_generating_keeps_the_first_reply_running_in_background(self):
         factory, gates = self._gated_factory()
         self.controller.factory, self.controller._client = factory, None
@@ -290,20 +342,217 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.controller.messages.rows[-1]['textContent'], 'partial-A done')
         self.assertEqual(self.controller.messages.rows[-1]['state'], 'complete')
 
-    def test_model_switch_waits_for_background_conversations(self):
+    def test_managed_model_switch_waits_for_background_conversations(self):
         factory, gates = self._gated_factory()
         self.controller.factory, self.controller._client = factory, None
         self._send('A')
         until(lambda: self.controller.messages.rows[-1]['textContent'] == 'partial-A')
         self.controller.newSession()
         before = self.controller.model
-        self.controller._models = [before, 'other-model']
+        self.controller._managed_models = self.controller._models = [before, 'other-model']
+        requested = []
+        self.controller.modelRequested.connect(requested.append)
+        self.assertFalse(self.controller.canSelectModel)
         self.controller.setModel('other-model')
         self.assertEqual(self.controller.model, before)
+        self.assertEqual(requested, [])
         gates['A'].set()
         until(lambda: self.controller.backgroundCount == 0)
         self.controller.setModel('other-model')
-        self.assertEqual(self.controller.model, 'other-model')
+        self.assertEqual(requested, ['other-model'])
+
+    def test_parallel_direct_model_selection_reaches_each_http_request(self):
+        from unittest.mock import patch
+
+        owner = self.controller
+        first_started, release = threading.Event(), threading.Event()
+        post = Gateway.do_POST
+
+        def delayed_first(handler):
+            if not first_started.is_set():
+                first_started.set()
+                release.wait(5)
+            post(handler)
+
+        original = owner.model
+        owner._models = [original, 'other-model']
+        with patch.object(Gateway, 'do_POST', delayed_first):
+            try:
+                self._send('first model')
+                until(first_started.is_set)
+                first = owner.sessionId
+                owner.newSession()
+                self.assertTrue(owner.canSelectModel)
+                owner.setModel('other-model')
+                second = owner.sessionId
+                self._send('second model')
+                until(lambda: not owner.busy)
+                self.assertEqual([row['model'] for row in Gateway.requests], ['other-model'])
+                owner.selectSession(first)
+                self.assertEqual(owner.model, original)
+                release.set()
+                until(lambda: not owner.anyBusy)
+            finally:
+                release.set()
+        self.assertEqual([row['model'] for row in Gateway.requests], ['other-model', original])
+        owner.selectSession(second)
+        self.assertEqual(owner.model, 'other-model')
+
+    def test_background_failure_is_visible_when_reopening_its_session(self):
+        from unittest.mock import patch
+        from . import conversation
+
+        owner = self.controller
+        release = threading.Event()
+
+        def run(*_, **kwargs):
+            release.wait(5)
+            raise RuntimeError('fixture failure')
+
+        with patch.object(conversation, 'run', run):
+            self._send('failing task')
+            first = owner.sessionId
+            owner.newSession()
+            release.set()
+            until(lambda: not owner.anyBusy)
+        self.assertEqual(owner.error, '')
+        owner.selectSession(first)
+        self.assertEqual(owner.status, '发送失败')
+        self.assertEqual(owner.error, 'fixture failure')
+        owner.newSession()
+        self.assertEqual(owner.error, '')
+        self.assertEqual(owner.status, '就绪')
+
+    def test_foreground_completion_delivered_during_background_checkpoint(self):
+        from unittest.mock import patch
+        from . import conversation
+
+        owner = self.controller
+        checkpoint_first, finish_first, finish_second = (threading.Event() for _ in range(3))
+        workers = {}
+
+        def run(client, messages, *, checkpoint, progress, chunk, **_):
+            prompt = messages[-1].user_text
+            workers[prompt] = threading.current_thread()
+            if prompt == 'A':
+                if not checkpoint_first.wait(5):
+                    raise AssertionError('checkpoint gate timed out')
+                for _ in range(128):
+                    chunk('a')
+                checkpoint(messages)
+                finish_first.wait(5)
+            else:
+                if not finish_second.wait(5):
+                    raise AssertionError('completion gate timed out')
+                progress('tools', 'second finished tool')
+            return CompletionResult('done ' + prompt)
+
+        save = owner.store.save_session
+        saved_while_second_finished = []
+
+        def overlapping_save(entry):
+            if entry['id'] == first and not saved_while_second_finished:
+                finish_second.set()
+                workers['B'].join(3)
+                saved_while_second_finished.append(not workers['B'].is_alive())
+            save(entry)
+
+        with patch.object(conversation, 'run', run):
+            try:
+                self._send('A')
+                until(lambda: 'A' in workers)
+                first = owner.sessionId
+                owner.newSession()
+                self._send('B')
+                until(lambda: 'B' in workers)
+                hidden_redraws = []
+                owner._runs[first]._messages.dataChanged.connect(lambda *_: hidden_redraws.append(True))
+                with patch.object(owner.store, 'save_session', overlapping_save):
+                    checkpoint_first.set()
+                    until(lambda: not owner.busy, timeout=2)
+                self.assertEqual(saved_while_second_finished, [True])
+                self.assertEqual(owner.messages.rows[-1]['textContent'], 'done B')
+                self.assertIn('second finished tool', [s['label'] for s in owner.messages.rows[-1]['steps']])
+                self.assertTrue(owner._runs[first]._busy)
+                self.assertFalse(hidden_redraws)
+                owner.selectSession(first)
+                until(lambda: owner.messages.rows[-1]['textContent'] == 'a' * 128)
+                finish_first.set()
+                until(lambda: not owner.anyBusy)
+            finally:
+                checkpoint_first.set()
+                finish_second.set()
+                finish_first.set()
+
+    def test_background_handoff_and_steps_stay_with_their_session_when_other_chat_stops(self):
+        from unittest.mock import patch
+        from . import conversation
+
+        owner = self.controller
+        owner.setConversationMode('chat')
+        entered = {prompt: threading.Event() for prompt in ('first', 'second')}
+        allow_handoff, finish_first = threading.Event(), threading.Event()
+        navigations = []
+        owner.navigateRequested.connect(navigations.append)
+
+        def run(client, messages, *, cancel, enter_work, progress, checkpoint, **_):
+            prompt = messages[-1].user_text
+            entered[prompt].set()
+            if prompt == 'second':
+                if not cancel.wait(5):
+                    raise AssertionError('second session was never stopped')
+                raise GenerationCancelled('stopped')
+            if not allow_handoff.wait(5):
+                raise AssertionError('missing handoff')
+            enter_work('project files', messages)
+            progress('tools', 'first session progress')
+            checkpoint(messages)
+            if not finish_first.wait(5):
+                raise AssertionError('first session never released')
+            if cancel.is_set():
+                raise AssertionError('stopping second session also cancelled first')
+            return CompletionResult('first complete')
+
+        with patch.object(conversation, 'run', run):
+            try:
+                self._send('first')
+                until(entered['first'].is_set)
+                first = owner.sessionId
+                owner.newSession()
+                original_gateway = owner.gateway
+                owner.setGateway('http://127.0.0.1:1')
+                self.assertEqual(owner.gateway, original_gateway)
+                self._send('second')
+                until(entered['second'].is_set)
+                second = owner.sessionId
+                # Distinct clocks without depending on network or sleep durations.
+                owner._turn_start -= 3600
+                resets = []
+                owner.sessions.modelReset.connect(lambda: resets.append(owner.sessionId))
+                allow_handoff.set()
+                until(lambda: owner._runs[first]._status == 'first session progress')
+                self.assertFalse(resets)
+                self.assertFalse(navigations)
+                self.assertEqual(owner.conversationMode, 'chat')
+                self.assertEqual(owner._runs[first]._conversation_mode, 'work')
+                step = owner._runs[first]._messages.rows[-1]['steps'][-1]
+                self.assertLess(step['at'], 60000)
+                owner.stop()
+                until(lambda: not owner.busy)
+                self.assertTrue(owner._runs[first]._busy)
+                finish_first.set()
+                until(lambda: not owner.anyBusy)
+            finally:
+                allow_handoff.set()
+                finish_first.set()
+
+        self.assertEqual(owner.sessionId, second)
+        self.assertEqual(owner.messages.rows[-1]['state'], 'stopped')
+        owner.selectSession(first)
+        self.assertEqual(owner.conversationMode, 'work')
+        self.assertEqual(owner.messages.rows[-1]['textContent'], 'first complete')
+        owner.selectSession(second)
+        self.assertEqual(owner.conversationMode, 'chat')
 
     def test_turn_budget_reply_offers_continue_without_eating_the_draft(self):
         from revon_client import RevonGatewayClient

@@ -315,11 +315,13 @@ ApplicationWindow {
                         selectionColor: "#526477"
                         selectedTextColor: "white"
                         onLinkActivated: link => controller.openLink(link)
+                        readonly property bool polishable: message.roleName !== "user" && message.state !== "streaming"
                         function polishTypography() {
-                            if (typeof controller !== "undefined" && message.roleName !== "user") controller.formatMessage(textDocument)
+                            if (polishable && typeof controller !== "undefined") controller.formatMessage(textDocument)
                         }
-                        onTextChanged: Qt.callLater(polishTypography)
-                        Component.onCompleted: Qt.callLater(polishTypography)
+                        onTextChanged: if (polishable) Qt.callLater(polishTypography)
+                        onPolishableChanged: if (polishable) Qt.callLater(polishTypography)
+                        Component.onCompleted: if (polishable) Qt.callLater(polishTypography)
                     }
                     ToolReceipts {
                         width: parent.width
@@ -748,7 +750,7 @@ ApplicationWindow {
                             wrapLabel: true
                             maximumTextWidth: Math.max(48, Math.min(toolsViewport.width - 52, 300))
                             selected: modelMenu.opened
-                            enabled: !controller.anyBusy; tip: (controller.anyBusy ? "有对话正在生成，结束后再切换模型：" : "切换模型：") + text; onClicked: modelMenu.open()
+                            enabled: controller.canSelectModel; tip: (enabled ? "切换模型：" : "请等待正在使用此连接的对话完成：") + text; onClicked: modelMenu.open()
                         }
                         GlassButton {
                             id: effortButton
@@ -1769,7 +1771,7 @@ ApplicationWindow {
         function onDraftChanged() { if (editor.text !== controller.draft) editor.text = controller.draft }
         function onCommandRequested(action, argument) {
             if (action === "palette") window.openPalette("")
-            else if (action === "models") modelMenu.open()
+            else if (action === "models" && controller.canSelectModel) modelMenu.open()
             else if (action === "roles") rolePicker.open()
             else if (action === "search") searchPanel.open()
             else if (action === "navigate") window.go(argument)

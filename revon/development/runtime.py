@@ -6,6 +6,7 @@ import threading
 import uuid
 
 from revon.execution_guard import workflow_status
+from revon.runtime_lock import resource_lock
 from revon.secrets import redact, install_logging_redaction
 from revon.session import Event, _redact_record
 from .evidence import TaskEvidence
@@ -533,7 +534,9 @@ class DevelopmentRuntime:
             try:
                 with agent.session:
                     from .guard import FileRevisionGuard
-                    with FileRevisionGuard(self.bridge.workspace).lock:
+                    # Agent writes take the workspace lock before the revision lock.
+                    # Restore snapshots and writes re-enter the same workspace lock.
+                    with resource_lock('workspace-write', self.bridge.workspace), FileRevisionGuard(self.bridge.workspace).lock:
                         result = apply_checkpoint(agent, commit, path, expected, publish=publish)
                         if result.ok:
                             guard = FileRevisionGuard(self.bridge.workspace)

@@ -102,7 +102,8 @@ DEFAULT_SYSTEM = """You are {name}, a local agent. Use the workspace specified i
 
 Operating rules:
 1. Prefer evidence over recall. Read the file before you describe it.
-2. Call one tool at a time using the native tool-call interface when tool declarations are provided.
+2. Use the native tool-call interface when tool declarations are provided. If delegation is available,
+   group independent delegates in one native turn. Keep dependent calls sequential.
    Do not write XML or prose tool calls when the native interface is available.
    Only without a native interface, emit one fallback block:
    <tool_call>{{"tool": "<name>", "args": {{...}}}}</tool_call>
@@ -224,20 +225,21 @@ class Agent:
         self.action_executor = ActionExecutor()
         self.phase_catalog = router
         self.prepare_planning_route = None
-        self.registry = registry
         from .tool_surface import ToolSurface
         self._tool_surface = ToolSurface()
         self.policy = policy
         self.memory = memory
         self.capabilities = capabilities
         self.checkpoints = checkpoints
-        self.session = session
         from .secrets import SecretScope, install_logging_redaction
         self.secret_scope = SecretScope()
+        self.registry = (registry.for_session(self.secret_scope, self.workspace)
+                         if depth == 0 and registry is not None else registry)
         install_logging_redaction()
         self.limits = limits or LoopLimits()
         self.name = name
         self.depth = depth
+        self.session = session
         self.budget = budget if budget is not None else [self.limits.spawn_budget]
         self.extra_system = extra_system
         self.wire_hint = wire_hint if wire_hint in ("openai", "anthropic") else "openai"
@@ -263,8 +265,7 @@ class Agent:
         self.jobs: list[dict[str, Any]] = [dict(job) for job in (jobs or [])]
         # Per-seat consultation ledger. "Mounted" is a claim; these counters
         # are the evidence — a seat only gets a count when the runtime calls
-        # it. Children share the root's ledger so the root audit sees the
-        # whole tree's calls, not just the root's own.
+        # it. Child counters are merged when each delegate finishes.
         self.extension_calls: dict[str, int] = accounting if accounting is not None else {}
         # T4 (rev.T4-3.6): optional pricing ledger (pricing.CostLedger) — heavy
         # recent spend tightens the compaction threshold. None = scale on
@@ -303,6 +304,8 @@ class Agent:
         self.task_contract: TaskContract | None = None
         self._run_id = ""
         self._run_lock = threading.Lock()
+        self._spawn_lock = threading.RLock()
+        self._observer_lock = threading.RLock()
         # 本地引擎 + 沉思启用时附加的输出预算上限（None = 不动请求）。
         self._thinking_cap_configured = thinking_token_cap
         self._run_task = ""
@@ -368,10 +371,30 @@ class Agent:
         catalog = CatalogIndex(self.artifacts)
         self.catalog_index = catalog if ((self.specialists and 'retrieval' in self.specialists.routes)
                                          or catalog.path.is_file()) else None
-        from .conversation_prefix import ConversationPrefix
-        # 快照持久化到 home：GUI client/server.py 每轮新建 Agent，内存快照恒空——磁盘快照让第二轮请求也能逐字节延续首轮已发送前缀。
-        self._conversation_prefix = ConversationPrefix(
-            self.home / 'conversation-prefix.json' if self.home else None)
+
+    @property
+    def session(self) -> Session | None:
+        return self._session
+
+    @session.setter
+    def session(self, session: Session | None) -> None:
+        from .conversation_prefix import ConversationPrefix, digest
+        import os
+        self._session = session
+        # Delegates share the parent's audit log, but each has an independent
+        # conversation with the provider and no durable continuation of its own.
+        self._provider_conversation = self._context_id
+        if self.depth:
+            self._conversation_prefix = ConversationPrefix()
+            return
+        if session is not None:
+            self._provider_conversation = os.path.normcase(str(Path(session.path).resolve()))
+            scope = ['session', self._provider_conversation]
+        else:
+            # Programmatic callers that omit a journal can still resume a
+            # conversation across instances in the same home and workspace.
+            scope = ['workspace', os.path.normcase(str(self.workspace.resolve())), self.name]
+        self._conversation_prefix = ConversationPrefix(self.home / 'conversation-prefixes' / (digest(scope) + '.json'))
 
     # -- context ---------------------------------------------------------
     def system_prompt(self) -> str:
@@ -594,12 +617,15 @@ class Agent:
         self._observe_event(record)
 
     def _observe_event(self, record):
-        self.events.append(record)
-        if self._observer is not None:
-            try:
-                self._observer(record)
-            except Exception:
-                self._observer = None
+        # Model workers may overlap; a host observer still receives one
+        # callback at a time across the tree (for example a desktop UI).
+        with self._observer_lock:
+            self.events.append(record)
+            if self._observer is not None:
+                try:
+                    self._observer(record)
+                except Exception:
+                    self._observer = None
 
     # -- contribution seats ----------------------------------------------
     def _use_extension(self, name: str, *args: Any, **kwargs: Any) -> Any:
@@ -614,7 +640,8 @@ class Agent:
         hook = self.extensions.get(name)
         if not callable(hook):
             return None
-        self.extension_calls[name] = self.extension_calls.get(name, 0) + 1
+        with self._spawn_lock:
+            self.extension_calls[name] = self.extension_calls.get(name, 0) + 1
         try:
             return hook(*args, **kwargs)
         except Exception as exc:
@@ -655,6 +682,7 @@ class Agent:
         return self.execution_context().tool_context()
 
     def _spawn_handler(self, task: str, mode: str, *, handoff: dict | None = None) -> ToolResult:
+        from .subagent import reserve_spawn, spawn_lane
         self._check_cancel()
         task = self.secret_scope.protect_text(task)
         if self.depth >= self.limits.max_depth:
@@ -669,6 +697,10 @@ class Agent:
         if specialist is not None:
             child_policy = specialist['policy']
             child_name = f"{self.name}/{specialist['route'].domain}"
+        route_name = child_name
+        lane = spawn_lane.get() if self.depth == 0 else 0
+        if lane:
+            child_name += f'.{lane}'
 
         # Dispatch stage: router seat orders the candidates, teams seat
         # delivers the task message to the chosen member. Both verdicts land
@@ -691,13 +723,15 @@ class Agent:
             child_router = specialist['router']
         elif self.child_router_factory is not None:
             try:
-                child_router = self.child_router_factory(child_name, child_policy, self.router)
+                child_router = self.child_router_factory(route_name, child_policy, self.router)
                 if not callable(getattr(child_router, 'complete', None)):
                     raise ValueError('Child router must implement complete()')
             except Exception as exc:
                 self._emit(type='subagent_error', member=child_name, error=str(exc), stage='model_selection')
                 return ToolResult(ok=False, error=f'subagent model selection failed: {exc}')
-        self.budget[0] -= 1
+        budget_left = reserve_spawn(self.budget)
+        if budget_left is None:
+            return ToolResult(ok=False, error="subagent spawn budget exhausted")
         child = Agent(
             home=self.home,
             workspace=self.workspace,
@@ -717,7 +751,6 @@ class Agent:
             budget=self.budget,
             extensions=self.extensions,
             jobs=self.jobs,
-            accounting=self.extension_calls,
             # H14: children share the parent ledger and the parent SESSION —
             # their tokens land in the parent's run delta, so a child must not
             # record its own entry (double counting).
@@ -734,19 +767,24 @@ class Agent:
             context_mode=self.context_mode,
         )
         child._tool_surface = self._tool_surface.fork()
+        child._observer_lock = self._observer_lock
+        if lane and child.file_guard is not None:
+            # A sibling may have created or changed this path since delegation.
+            child.file_guard.require_read = True
         # Host approval transport follows delegation; the child's clamped
         # policy and explicit denials still decide which actions can be asked.
         child.action_executor.approver = self.action_executor.approver
         child.action_executor.trusted_native = self.action_executor.trusted_native
         child.task_id = self.task_id or self._run_id
-        self._emit(type="subagent_spawn", task=task[:300], mode=child_policy.mode.value,
-                   depth=child.depth, budget_left=self.budget[0])
+        self._emit(type="subagent_spawn", member=child_name, task=task[:300], mode=child_policy.mode.value,
+                   depth=child.depth, budget_left=budget_left)
         if specialist is not None:
             route = specialist['route']
             self._emit(type='specialist_route', domain=route.domain, member=child_name,
                        model=list(route.model), tools=sorted(specialist['registry'].names())[:24],
                        mode=child_policy.mode.value, max_steps=specialist['limits'].max_steps,
                        source=specialist['source'])
+        report = None
         try:
             report = child.run(specialist['task'] if specialist else task)
         except Exception as exc:  # a failed child must not kill the parent
@@ -755,18 +793,46 @@ class Agent:
             unknown = status['requires_inspection']
             self._emit(type="subagent_error", error=f"{type(exc).__name__}: {exc}",
                        child_run_id=child._run_id, execution_state='unknown' if unknown else 'completed')
-            return ToolResult(ok=False, error=f"subagent failed: {exc}", meta={
+            return ToolResult(ok=False, error=self._child_failure_text(child, f"subagent failed: {exc}"), meta={
                 'child_run_id': child._run_id, 'error_code': 'subagent_error',
                 'execution_state': 'unknown' if unknown else 'completed'})
         finally:
             child.secret_scope.close()
+            self._collect_child_execution(child, report.usage if report is not None
+                                          else getattr(child, '_cancel_usage', {}))
+        clean = sanitise_child_output(report.text)
+        child_result = report.as_result()
+        extra_meta: dict[str, Any] = {}
+        if specialist is not None:
+            clean, extra_meta = self._specialist_answer(specialist, report, clean)
+        self._emit(type="subagent_result", member=child_name, chars=len(clean), steps=len(report.steps),
+                   child_run_id=report.run_id, child_task_id=report.task_id,
+                   outcome=child_result.outcome, error_code=child_result.error_code,
+                   execution_state=child_result.execution_state)
+        succeeded = child_result.outcome == 'succeeded'
+        return ToolResult(ok=succeeded,
+            content=clean[:self.limits.max_tool_result] if succeeded else '',
+            error='' if succeeded else self._child_failure_text(child, clean), meta={
+                'depth': child.depth, 'child_run_id': report.run_id, 'child_task_id': report.task_id,
+                'child_outcome': child_result.outcome, 'error_code': child_result.error_code,
+                'execution_state': child_result.execution_state, **extra_meta})
+
+    def _child_failure_text(self, child, message):
+        completed = [e['action_id'] for e in child.events
+                     if e.get('type') == 'tool_completed' and e.get('ok') and e.get('action_id')
+                     and child.registry.side_effects(e['tool'], e.get('args'))]
+        note = (f"{len(completed)} side-effecting action(s) completed. Inspect the recorded results "
+                f"before repeating work: {', '.join(completed[:8])}.\n") if completed else ''
+        return (note + sanitise_child_output(message))[:self.limits.max_tool_result]
+
+    def _collect_child_execution(self, child, usage):
         # A child's events are part of the parent's audit story: fold them
         # into the parent stream (marked), so "covers subagents" is
         # verifiable from the root report, not just the shared session log.
         # ``setdefault`` keeps an inner subagent's own origin marker.
         # 瘦身 C：折叠时重字段裁成 preview——子代理的完整叙事留在子会话，
         # 父流只保留线索（类型/序号/agent 标记 + ≤260 字符预览）。
-        for child_event in report.events:
+        for child_event in child.events:
             folded = dict(child_event)
             folded.setdefault("agent", child.name)
             for key, value in list(folded.items()):
@@ -784,26 +850,12 @@ class Agent:
         # parent ledger only ever saw the parent's own completions — every
         # subagent (and its grandchildren, and its thinking rounds) was
         # consumed for free. report.usage is the child's own rollup.
-        child_delta = (int(report.usage.get("prompt_tokens", 0))
-                       + int(report.usage.get("completion_tokens", 0)))
+        child_delta = int(usage.get("prompt_tokens", 0)) + int(usage.get("completion_tokens", 0))
         child_delta += int(getattr(child, "_child_tokens", 0) or 0)
-        self._child_tokens = int(getattr(self, "_child_tokens", 0)) + child_delta
-        clean = sanitise_child_output(report.text)
-        child_result = report.as_result()
-        extra_meta: dict[str, Any] = {}
-        if specialist is not None:
-            clean, extra_meta = self._specialist_answer(specialist, report, clean)
-        self._emit(type="subagent_result", chars=len(clean), steps=len(report.steps),
-                   child_run_id=report.run_id, child_task_id=report.task_id,
-                   outcome=child_result.outcome, error_code=child_result.error_code,
-                   execution_state=child_result.execution_state)
-        succeeded = child_result.outcome == 'succeeded'
-        return ToolResult(ok=succeeded,
-            content=clean[:self.limits.max_tool_result] if succeeded else '',
-            error='' if succeeded else clean[:self.limits.max_tool_result], meta={
-                'depth': child.depth, 'child_run_id': report.run_id, 'child_task_id': report.task_id,
-                'child_outcome': child_result.outcome, 'error_code': child_result.error_code,
-                'execution_state': child_result.execution_state, **extra_meta})
+        with self._spawn_lock:
+            self._child_tokens += child_delta
+            for key, count in child.extension_calls.items():
+                self.extension_calls[key] = self.extension_calls.get(key, 0) + count
 
     # -- specialists (revon.specialists) -------------------------------
     def _specialist_setup(self, task, mode, handoff):
@@ -1421,7 +1473,7 @@ class Agent:
             self._run_scope = False
             self._check_cancel()
             from .opencode import conversation
-            with conversation(str(self.session.path) if self.session is not None else self._context_id):
+            with conversation(self._provider_conversation):
                 return self._run(task, history=history)
         except RunCancelled:
             report = self._finish(RunReport(text='[cancelled: inspect files and diff before continuing]',
@@ -1486,8 +1538,9 @@ class Agent:
         self._streak_warned_tool = hot
         self._streak_budget -= 1
 
-    def _invoke_recorded(self, name, args, *, tool_call_id=''):
-        self._check_cancel()
+    def _invoke_recorded(self, name, args, *, tool_call_id='', parallel_child=False):
+        if not parallel_child:
+            self._check_cancel()
         refusal = self._tool_blocker.refusal(str(name))
         if refusal:
             # 熔断：本 run 已确认整体不可用的工具，不再走策略/执行往返。
@@ -1495,11 +1548,21 @@ class Agent:
             return ToolResult(False, error=refusal, meta={
                 'action_id': uuid.uuid4().hex, 'authorization': 'deny', 'error_code': 'tool_blocked',
                 'execution_state': 'not_started', 'outcome': 'failed'})
-        result = self.action_executor.execute(self.execution_context(),
-            ActionRequest(name, args, tool_call_id=tool_call_id)).as_tool_result()
-        if result.meta.get('error_code') == 'cancelled':
+        request = ActionRequest(name, args, tool_call_id=tool_call_id)
+        try:
+            result = self.action_executor.execute(self.execution_context(), request).as_tool_result()
+        except Exception as exc:
+            if not parallel_child:
+                raise
+            # Preserve the identity for inspection if journal I/O failed. All
+            # already-dispatched siblings will still publish their own receipts.
+            result = ToolResult(False, error=redact(str(exc)), meta={'action_id': request.action_id,
+                'execution_state': 'unknown', 'error_code': 'execution_unknown'})
+        if not parallel_child and result.meta.get('error_code') == 'cancelled':
             raise RunCancelled()
-        note = self._tool_blocker.observe(str(name), result, self.registry.names())
+        with self._spawn_lock:
+            note = self._tool_blocker.observe(str(name), result, self.registry.names())
+            self._observe_tool_streak(str(name))
         if note:
             result.error = (result.error + '\n' + note) if result.error else note
             self._emit(type='tool_blocked', tool=str(name), repeated=False, reason=note[:300])
@@ -1507,7 +1570,6 @@ class Agent:
             path = args.get('path')
             if isinstance(path, str) and path not in self._rule_targets and len(self._rule_targets) < MAX_TARGETS:
                 self._rule_targets.append(path)
-        self._observe_tool_streak(str(name))
         return result
 
     def _run(self, task: str, *, history: list[dict[str, Any]] | None = None) -> RunReport:
@@ -2015,9 +2077,13 @@ class Agent:
             turn = execute_turn(calls, native=bool(native_calls), wire=wire, steps=steps,
                 usage_delta=turn_usage_delta, max_result=self.limits.max_tool_result,
                 invoke=self._invoke_recorded, emit=self._emit, offloader=self.offloader,
-                guard=self._guard, supervisor_row=self._supervisor_tool_row)
+                guard=self._guard, supervisor_row=self._supervisor_tool_row,
+                parallel_children=self.depth == 0 and 'spawn' in self.registry.required_extras('spawn_subagent'),
+                check_cancel=self._check_cancel)
             if turn.stopped == 'unknown_outcome':
                 return self._stop_unknown(steps, usage_total)
+            if turn.stopped == 'cancelled':
+                raise RunCancelled()
             format_errors = 0   # 有效工具回合：格式错误只按"连续"计
             if turn.stopped == 'stalled':
                 self._emit(type='loop_stop', reason='stalled', steps=len(steps), detection=turn.detection)
@@ -2209,7 +2275,8 @@ class Agent:
 
     def _stop_unknown(self, steps, usage):
         self._emit(type="loop_stop", reason="unknown_outcome", steps=len(steps),
-                   action_id=steps[-1].action_id)
+                   action_id=next(step.action_id for step in reversed(steps)
+                                  if step.meta.get('execution_state') == 'unknown'))
         return self._finish(RunReport(
             text="[stopped: tool outcome unknown; inspect files, diff and action journal before continuing]",
             steps=steps, usage=usage, stopped="unknown_outcome", events=self.events))

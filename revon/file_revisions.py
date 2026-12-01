@@ -6,6 +6,7 @@ from pathlib import Path
 from threading import RLock
 from weakref import WeakValueDictionary
 
+from .runtime_lock import cancellable_lock
 from .secrets import assert_public_path, read_public_bytes, SecretScope, redact, REF, MARKER
 
 
@@ -69,7 +70,7 @@ class FileRevisionGuard:
             # Never hold the lock across spawn/model requests.
             yield args
             return
-        with self.lock:
+        with cancellable_lock(self.lock, getattr(ctx, 'cancellation', None)):
             paths = self.targets(args)
             guarded = dict(args)
             self._before = {target: self.digest(self.boundary.path(target)) for target in paths}

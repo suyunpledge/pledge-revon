@@ -11,9 +11,10 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from weakref import WeakValueDictionary
 
 _mutex = threading.RLock()
-_locks = {}
+_locks = WeakValueDictionary()
 _local = threading.local()
 
 
@@ -45,16 +46,19 @@ def named_resource_lock(kind, identity, *, cancelled=None):
 
 
 @contextmanager
-def resource_lock(kind, path):
+def resource_lock(kind, path, *, cancelled=None):
     key = kind + ':' + os.path.normcase(str(Path(path).resolve()))
-    with _resource_lock(key):
+    with _resource_lock(key, cancelled):
         yield
 
 
 @contextmanager
 def _resource_lock(key, cancelled=None):
     with _mutex:
-        lock = _locks.setdefault(key, threading.RLock())
+        # Owners and waiters retain the shared lock until their operation ends.
+        lock = _locks.get(key)
+        if lock is None:
+            lock = _locks[key] = threading.RLock()
     with cancellable_lock(lock, cancelled):
         held = getattr(_local, 'held', None)
         if held is None:

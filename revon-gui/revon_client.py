@@ -14,9 +14,13 @@ from __future__ import annotations
 
 import json
 import http.client
+import inspect
+import random
 import socket
 import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable
@@ -170,6 +174,69 @@ class GenerationCancelled(GatewayError):
     pass
 
 
+def _admission_delay(req, error):
+    """Only a refusal from this loopback tool endpoint proves the POST was not dispatched."""
+    if (error.code != 503 or not error.headers or error.headers.get('X-Keystone-Retryable') != '1'
+            or error.geturl() != req.full_url
+            or urllib.parse.urlsplit(req.full_url).hostname not in {'localhost', '127.0.0.1', '::1'}):
+        return None
+    detail = http_error_detail(error)
+    error._keystone_detail = detail  # Preserve ordinary HTTP diagnostics on a nonmatching body.
+    try:
+        data = json.loads(detail)
+    except ValueError:
+        return None
+    if (not isinstance(data, dict) or data.get('execution_state') != 'not_started'
+            or not isinstance(data.get('error'), dict) or data['error'].get('type') != 'gateway_busy'):
+        return None
+    try:
+        delay = int(error.headers.get('Retry-After', '1'))
+    except ValueError:
+        return float('inf')  # Still a known refusal; do not guess when the server is ready.
+    return delay + random.uniform(0, .2) if 0 <= delay <= 2 else float('inf')
+
+
+def _submit_tool(req, timeout, cancel_event, run_id, action_id):
+    deadline = time.monotonic() + timeout
+    remaining = timeout
+    meta = {'run_id': run_id, 'action_id': action_id, 'execution_state': 'not_started'}
+    for attempt in range(3):
+        if cancel_event is not None and cancel_event.is_set():
+            return {'ok': False, 'error': '已停止，工具未执行。', 'meta': {**meta, 'error_code': 'cancelled'}}
+        try:
+            # Once a POST is in flight, collect its receipt even if the user stops.
+            with open_response(req, timeout=remaining, cancel_event=None) as response:
+                return json.loads(response.read().decode('utf-8', 'replace'))
+        except urllib.error.HTTPError as error:
+            delay = _admission_delay(req, error)
+            if delay is None:
+                raise
+        if attempt == 2 or time.monotonic() + delay >= deadline:
+            break
+        if cancel_event is None:
+            time.sleep(delay)
+        else:
+            cancel_event.wait(delay)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+    return {'ok': False, 'error': '网关繁忙，本次工具未执行，可以稍后重试。',
+            'meta': {**meta, 'error_code': 'gateway_busy', 'retryable': True}}
+
+
+def call_gateway_tool(client, name, arguments, cancel_event, **context):
+    """Forward the desktop turn's stop signal when this client supports admission retries."""
+    dispatch = client.call_tool
+    try:
+        parameter = inspect.signature(dispatch).parameters.get('cancel_event')
+    except (TypeError, ValueError):
+        parameter = None
+    if parameter is not None and parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                                     inspect.Parameter.KEYWORD_ONLY):
+        context['cancel_event'] = cancel_event
+    return dispatch(name, arguments, **context)
+
+
 class RevonGatewayClient:
     """与 revon gateway（默认 127.0.0.1:8799）通信。"""
 
@@ -237,11 +304,12 @@ class RevonGatewayClient:
         return tools
 
     def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None,
-                  plugin_context: dict | None = None) -> dict:
+                  plugin_context: dict | None = None, cancel_event=None) -> dict:
         """POST /v1/tools/call → gateway 走完整 policy gate 执行一个 revon 工具。"""
         run_id, action_id = (__import__('uuid').uuid4().hex for _ in range(2))
         canonical = name.removeprefix("keystone_")
-        body = {"name": name, "arguments": source_arguments(canonical, arguments or {}), 'run_id': run_id, 'action_id': action_id}
+        body = {"name": name, "arguments": source_arguments(canonical, arguments or {}),
+                'run_id': run_id, 'action_id': action_id, 'single_action': True}
         if plugin_context is not None:
             if self.plugin_policy_version != 1:
                 self.list_tools(timeout=timeout)
@@ -257,15 +325,14 @@ class RevonGatewayClient:
                 execution_timeout = 0  # The tool host validates malformed arguments.
             tool_timeout = max(tool_timeout, execution_timeout + 30)
         try:
-            with open_response(req, timeout=tool_timeout, cancel_event=None) as resp:
-                result = json.loads(resp.read().decode("utf-8", "replace"))
-                if (canonical in ('read_file', 'read_range') and result.get('ok') and isinstance(result.get('content'), str)
-                        and isinstance(arguments, dict) and isinstance(arguments.get('path'), str) and is_code_path(arguments['path'])):
-                    meta = result.get('meta') or {}
-                    start = meta.get('start')
-                    result['content'] = source_observation(self.secret_scope.protect_text(result['content'], code=True),
-                        start if start == meta.get('end') else None)
-                return redact(result)
+            result = _submit_tool(req, tool_timeout, cancel_event, run_id, action_id)
+            if (canonical in ('read_file', 'read_range') and result.get('ok') and isinstance(result.get('content'), str)
+                    and isinstance(arguments, dict) and isinstance(arguments.get('path'), str) and is_code_path(arguments['path'])):
+                meta = result.get('meta') or {}
+                start = meta.get('start')
+                result['content'] = source_observation(self.secret_scope.protect_text(result['content'], code=True),
+                    start if start == meta.get('end') else None)
+            return redact(result)
         except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
             detail = f"HTTP {e.code}: {http_error_detail(e)}" if isinstance(e, urllib.error.HTTPError) else str(e)
             error = GatewayError(detail)

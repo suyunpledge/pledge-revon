@@ -141,6 +141,53 @@ class ReplyChangeTests(unittest.TestCase):
         self.controller.selectSession(sid)
         self.assertTrue(self.controller.messages.rows[-1]['changeInfo']['restored'])
 
+    def test_reattaching_during_background_review_keeps_the_receipt_and_busy_state(self):
+        owner = self.controller
+        client = RevonGatewayClient(self.endpoint)
+        finish_reply, finish_review = threading.Event(), threading.Event()
+        awaiting_reply, reviewing = threading.Event(), threading.Event()
+        original_review = RevonGatewayClient.review_changes
+
+        def stream(messages, **kwargs):
+            if messages[-1].role != 'tool':
+                return CompletionResult('', tool_calls=[{'id': 'new1', 'type': 'function',
+                    'function': {'name': 'keystone_write_file',
+                                 'arguments': json.dumps({'path': 'new.txt', 'content': 'ok'})}}])
+            awaiting_reply.set()
+            if not finish_reply.wait(5):
+                raise AssertionError('reply gate timed out')
+            return CompletionResult('saved')
+
+        def review(instance, identifiers, **kwargs):
+            reviewing.set()
+            if not finish_review.wait(5):
+                raise AssertionError('review gate timed out')
+            return original_review(instance, identifiers, **kwargs)
+
+        client.stream_chat = stream
+        owner._client = client
+        owner.draft = 'write new.txt'
+        with patch.object(RevonGatewayClient, 'review_changes', review):
+            try:
+                owner.send()
+                until(awaiting_reply.is_set)
+                first = owner.sessionId
+                owner.newSession()
+                finish_reply.set()
+                until(reviewing.is_set)
+                self.assertFalse(owner.busy)
+                owner.selectSession(first)
+                self.assertTrue(owner.busy)
+                owner.newSession()
+                self.assertEqual(owner.sessionId, first)
+                finish_review.set()
+                until(lambda: not owner.busy)
+            finally:
+                finish_reply.set()
+                finish_review.set()
+        self.assertTrue(owner.messages.rows[-1]['changeInfo']['canRevert'])
+        self.assertEqual((self.ws / 'new.txt').read_text(), 'ok')
+
     def test_later_edit_blocks_ui_revert(self):
         key = self.generate()
         (self.ws / 'sample.py').write_text('later user edit')

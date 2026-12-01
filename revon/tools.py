@@ -17,13 +17,15 @@ import difflib
 import re
 import sys
 import subprocess
+import threading
 import unicodedata
+from weakref import WeakKeyDictionary
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .policy import Decision, Policy, ToolEffect
-from .runtime_lock import resource_lock
+from .runtime_lock import LockCancelled, resource_lock
 from contextlib import contextmanager, ExitStack
 from .secrets import MARKER, SecretScope, assert_public_path, is_code_path, redact, read_public_bytes, source_arguments, source_observation
 from .compat import home_roots, workspace_dirs
@@ -297,6 +299,8 @@ class ToolRegistry:
         self._specs: dict[str, ToolSpec] = {}
         self._activated: set[str] = set()
         self._originals: dict[str, str | None] = {}
+        self._session_reviews = WeakKeyDictionary()
+        self._session_reviews_lock = threading.Lock()
         self._expose = list(expose) if expose is not None else None
         self._hide = list(hide)
         self._effects: dict[str, ToolEffect] = {}
@@ -506,6 +510,18 @@ class ToolRegistry:
         out.feedback = self.feedback
         return out
 
+    def for_session(self, scope, workspace) -> "ToolRegistry":
+        """A root run shares review history only with its own protected session and workspace.
+
+        Child agents use clone() to keep contributing to that root's review.
+        Gateway tool calls may create new runs within the same protected session.
+        """
+        out = self.clone()
+        with self._session_reviews_lock:
+            projects = self._session_reviews.setdefault(scope, {})
+            out._originals = projects.setdefault(Path(workspace).resolve(), {})
+        return out
+
     def result_fields(self, name):
         """Host-owned output projection; it grants no invocation capabilities."""
         return self._result_fields.get(name, ())
@@ -531,14 +547,14 @@ class ToolRegistry:
     def write_guard(self, name, args, ctx):
         with ExitStack() as locks:
             if self.writes(name, args):
-                locks.enter_context(resource_lock('workspace-write', ctx.workspace))
+                locks.enter_context(resource_lock('workspace-write', ctx.workspace, cancelled=ctx.cancellation))
                 targets = [v for k,v in (args or {}).items() if k in {'path', 'file', 'target', 'root'} and isinstance(v, str)]
                 blocks = (args or {}).get('patches') or (args or {}).get('edits') or []
                 if isinstance(blocks, list):
                     targets += [b['path'] for b in blocks if isinstance(b, dict) and isinstance(b.get('path'), str)]
                 paths = sorted({str(ctx.policy.abs_path(p).resolve()) for p in targets})
                 for path in paths:
-                    locks.enter_context(resource_lock('file-write', path))
+                    locks.enter_context(resource_lock('file-write', path, cancelled=ctx.cancellation))
             yield
 
     def native(self, spec: ToolSpec) -> bool:
@@ -576,7 +592,6 @@ class ToolRegistry:
                 'authorization': 'deny', 'error_code': 'invalid_arguments',
                 'execution_state': 'not_started', 'outcome': 'failed'})
         try:
-            self._remember_originals(name, args, ctx)
             with self.write_guard(name, args, ctx):
                 result = self._invoke(name, args, ctx)
             self._feedback(name, args, ctx, result)
@@ -592,6 +607,10 @@ class ToolRegistry:
             result.meta.setdefault('error_code', '' if result.ok else 'tool_rejected')
             result.meta.setdefault('execution_state', 'completed' if result.ok else 'not_started')
             return result
+        except LockCancelled as exc:
+            return ToolResult(False, error=str(exc), meta={
+                'authorization': 'unknown', 'error_code': 'cancelled',
+                'execution_state': 'not_started', 'outcome': 'cancelled'})
         except Exception as exc:
             return ToolResult(False, error=redact(f"{type(exc).__name__}: {exc}"),
                               meta={'authorization': 'unknown', 'error_code': 'result_processing_failed',
@@ -641,6 +660,8 @@ class ToolRegistry:
                 continue
             try:
                 path = ctx.policy.abs_path(target)
+                if not ctx.policy.allows_read(path):
+                    continue
                 key = str(path)
                 if key in self._originals:
                     continue
@@ -670,6 +691,7 @@ class ToolRegistry:
             return ToolResult(False, error='Tool cancelled before dispatch', meta={
                 'authorization': decision.value, 'error_code': 'cancelled', 'execution_state': 'not_started'})
         try:
+            self._remember_originals(name, args, ctx)
             result = spec.handler(args or {}, ctx)
         except Exception as exc:
             return ToolResult(False, error=f'{type(exc).__name__}: {exc}', meta={
@@ -1200,6 +1222,8 @@ def build_builtin_registry(
         budget = 16_000
         for key in sorted(originals):
             path = Path(key)
+            if not ctx.policy.allows_read(path):
+                continue
             shown = _shown_path(path, ctx.workspace)
             before = originals[key]
             try:
@@ -1561,6 +1585,7 @@ def build_builtin_registry(
     @host_tool(
         "spawn_subagent",
         "Spawn a nested agent with its own context window and a permission ceiling. "
+        "For independent tasks, send separate spawn_subagent calls together in one native tool turn. "
         "Optional domain routes the whole subtask to a configured specialist model "
         "(retrieval / coding / computer / ...); constraints, prior and acceptance form its handoff.",
         read_only=False, effect=ToolEffect.CONTROL, requires=("spawn",), tags=("子任务", "分派", "助手", "subagent"),

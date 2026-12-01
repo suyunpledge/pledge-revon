@@ -92,13 +92,38 @@ def _office_document(name, response):
 # by temporarily swapping them back in (see ChatController._as_run).
 _RUN_FIELDS = ('_sid', '_title', '_history', '_busy', '_cancel', '_generation', '_reply', '_reply_index',
                '_pending_chunks', '_turn_start', '_client', '_status', '_error', '_messages', '_changes',
-               '_output_files', '_output_workspace')
+               '_output_files', '_output_workspace', '_conversation_mode', '_model', '_run_error')
 
 
 class _BackgroundRun:
     def __init__(self, controller):
         for name in _RUN_FIELDS:
             setattr(self, name, getattr(controller, name))
+
+
+class _WorkerEvents(QObject):
+    # Only the visible controller is muted while applying a background checkpoint.
+    # Workers must still be able to enqueue completions, attachments and handoffs.
+    message = Signal(str, object)
+
+
+class _StreamBatch:
+    """One worker-side text buffer per model round, drained by the display timer."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._chunks = []
+
+    def append(self, text):
+        with self._lock:
+            notify = not self._chunks
+            self._chunks.append(text)
+            return notify
+
+    def take(self):
+        with self._lock:
+            chunks, self._chunks = self._chunks, []
+        return ''.join(chunks)
 
 
 class ChatController(QObject):
@@ -113,7 +138,6 @@ class ChatController(QObject):
     officeDocumentProduced = Signal(str)
     outputsProduced = Signal(str, list)
     commandRequested = Signal(str, str)
-    _workerEvent = Signal(str, object)
 
     def __init__(self, home, *, demo=False, client_factory=RevonGatewayClient, parent=None):
         super().__init__(parent)
@@ -134,6 +158,7 @@ class ChatController(QObject):
         self._title = "新对话"
         self._draft = ""
         self._busy = False
+        self._run_error = ''
         self._status = "预览 · 不发送请求" if demo else "正在检查网关…"
         self._connected = False
         self._error = ""
@@ -183,7 +208,8 @@ class ChatController(QObject):
         from .changes import ReplyChanges
         self._changes = ReplyChanges(self)
         self._client = None
-        self._workerEvent.connect(self._on_worker, Qt.ConnectionType.QueuedConnection)
+        self._events = _WorkerEvents(self)
+        self._events.message.connect(self._on_worker, Qt.ConnectionType.QueuedConnection)
         self._pending_chunks = []
         self._stream_timer = QTimer(self)
         self._stream_timer.setSingleShot(True)
@@ -204,6 +230,8 @@ class ChatController(QObject):
     busy = Property(bool, lambda self: self._busy or self._changes.busy, notify=changed)
     # Any conversation generating, including ones in the background (exit prompt, gateway switches).
     anyBusy = Property(bool, lambda self: self.busy or bool(self._runs), notify=changed)
+    canSelectModel = Property(bool, lambda self: not self.busy and not self._switching_model
+                              and not (self._managed_models and self._runs), notify=changed)
     backgroundCount = Property(int, lambda self: len(self._runs), notify=changed)
     changeReview = Property(QObject, lambda self: self._changes, constant=True)
     toolSettings = Property(QObject, lambda self: self._tool_settings, constant=True)
@@ -283,7 +311,7 @@ class ChatController(QObject):
     def _refresh_sessions(self):
         if self.demo:
             return
-        rows = self.store.sessions()
+        rows = self.store.session_summaries()
         running = set(self._runs) | ({self._sid} if self._busy and not self._detached else set())
         self._sessions.reset([{"sessionId": str(s["id"]), "title": str(s.get("title", "对话")),
             "subtitle": "生成中…" if str(s["id"]) in running else
@@ -294,14 +322,20 @@ class ChatController(QObject):
             return
         try:
             self._write_session(self._history, self._title, self._changes.entries)
-            self._refresh_sessions()
+            if not self._detached:
+                self._refresh_sessions()
         except OSError:
             self._error = "对话暂时无法保存，请保留窗口。"
 
     def _write_session(self, history, title, changes):
-        self.store.save_session({"id": self._sid, "title": title, "updated": time.time(),
-                                 "changes": self._changes.saved(changes),
-                                 "messages": [m.to_session_dict() for m in history]})
+        entry = {"id": self._sid, "title": title, "updated": time.time(),
+                 "mode": self._conversation_mode, "changes": self._changes.saved(changes),
+                 "messages": [m.to_session_dict() for m in history]}
+        if self._managed_models is None:
+            entry["requestModel"] = self._model
+        if history is self._history and self._run_error:
+            entry["runError"] = self._run_error
+        self.store.save_session(entry)
 
     def _detach(self):
         """Move the generating conversation out of view; its worker keeps running."""
@@ -326,6 +360,9 @@ class ChatController(QObject):
         self._messages.reset(run._messages.rows)
         # Share the entries dict: a revert check still in flight lands here too.
         self._changes.entries, self._changes.active = run._changes.entries, run._changes.active
+        self._changes._busy = run._changes.busy
+        if not run._changes.busy:
+            run._changes.deleteLater()
         self._draft = self.store.draft(sid)
         self._attachments = []
         if self._pending_chunks:
@@ -361,8 +398,14 @@ class ChatController(QObject):
         """ReplyChanges results belong to the conversation that owns them."""
         run = self._run_for_changes(changes)
         if run is None:
-            if changes is self._changes or changes.entries is self._changes.entries:
+            visible = changes is self._changes or changes.entries is self._changes.entries
+            if visible:
+                self._changes._busy = False
                 apply()
+                self._changes._error = changes._error
+                self.streamAdvanced.emit()
+            if changes is not self._changes:
+                changes.deleteLater()
             return
         with self._as_run(run):
             apply()
@@ -371,6 +414,7 @@ class ChatController(QObject):
     def _retire(self, run):
         if not run._busy and not run._changes.busy and self._runs.get(run._sid) is run:
             del self._runs[run._sid]
+            run._changes.deleteLater()
             self._refresh_sessions()
             self.changed.emit()
 
@@ -384,6 +428,9 @@ class ChatController(QObject):
         self._persist()
         self._sid = "s" + uuid.uuid4().hex
         self._title, self._draft, self._error = "新对话", "", ""
+        self._run_error = ''
+        if self._connected:
+            self._status = '就绪'
         self._history, self._attachments = [], []
         self._changes.entries = {}
         self._client = None
@@ -415,7 +462,7 @@ class ChatController(QObject):
                 self._sid, self._title = sid, row["title"]
                 self.changed.emit()
             return
-        row = next((r for r in self.store.sessions() if str(r["id"]) == sid), None)
+        row = self.store.load_session(sid)
         if row is None:
             return
         self._save_draft()
@@ -423,13 +470,26 @@ class ChatController(QObject):
             self._detach()
         self._persist()
         self._sid, self._title = sid, str(row.get("title", "对话"))
+        if row.get("mode") in ("work", "chat"):
+            self._conversation_mode = row["mode"]
+        if self._managed_models is None and row.get("requestModel") in self._models:
+            self._model = row["requestModel"]
         self._changes.entries = row.get('changes', {}) if isinstance(row.get('changes'), dict) else {}
         self._history = [ChatMessage.from_session_dict(m)
             for m in row["messages"] if isinstance(m, dict) and m.get("role") in ("user", "assistant", "tool")
             and isinstance(m.get("content"), str)]
         self._messages.reset(self._transcript_rows())
         self._draft = self.store.draft(sid)
-        self._attachments, self._error = [], ""
+        self._attachments = []
+        self._run_error = row.get('runError') if isinstance(row.get('runError'), str) else ''
+        self._error = self._run_error
+        last_task = next((m for m in reversed(self._history) if m.role == 'user'), None)
+        if self._run_error:
+            self._status = '发送失败'
+        elif last_task and last_task.interrupted:
+            self._status = '已停止'
+        elif self._connected:
+            self._status = '就绪'
         self._client = None
         self._refresh_sessions()
         self.changed.emit()
@@ -446,8 +506,8 @@ class ChatController(QObject):
 
     @Slot(str)
     def setModel(self, model):
-        # Switching restarts the managed gateway, which would cut background conversations off.
-        if self.busy or self._runs or self._switching_model or model not in self._models:
+        # A managed route restarts the shared gateway. Direct models travel with each request.
+        if not self.canSelectModel or model not in self._models:
             return
         if model in (self._managed_models or ()):
             if model != self._model or not self._connected:
@@ -457,6 +517,7 @@ class ChatController(QObject):
             return
         self._model = model
         self._save_preferences()
+        self._persist()
         self.changed.emit()
 
     @Slot(object)
@@ -584,7 +645,7 @@ class ChatController(QObject):
 
     @Slot(str)
     def setGateway(self, value):
-        if self.busy or self._switching_model:
+        if self.anyBusy or self._switching_model:
             return
         self.setManagedGateway(value, None)
 
@@ -651,9 +712,9 @@ class ChatController(QObject):
                 models = []
                 if online:
                     models = client.list_models(timeout=5)
-                self._workerEvent.emit("connection", (ticket, endpoint, online, models, detail))
+                self._events.message.emit("connection", (ticket, endpoint, online, models, detail))
             except Exception as exc:
-                self._workerEvent.emit("connection", (ticket, endpoint, False, [], str(redact(str(exc)))))
+                self._events.message.emit("connection", (ticket, endpoint, False, [], str(redact(str(exc)))))
         threading.Thread(target=worker, daemon=True, name="revon-Qt-connection").start()
 
     @Slot(QUrl)
@@ -811,6 +872,7 @@ class ChatController(QObject):
             self.changed.emit()
             return False
         self._history, self._title, self._changes.entries = history, title, changes
+        self._run_error = ''
         self._status, self._error = ('消息已撤回', '') if text is None else ('就绪', '')
         self._messages.reset(self._transcript_rows())
         self._refresh_sessions()
@@ -890,6 +952,7 @@ class ChatController(QObject):
         self._cancel = threading.Event()
         cancel = self._cancel
         self._busy, self._error, self._status = True, "", "正在生成…"
+        self._run_error = ''
         self._turn_start = time.monotonic()
         messages, model, effort = copy.deepcopy(self._history), self._model, self._effective_reasoning()
         model_title = self.routeTitles.get(model, model)
@@ -921,7 +984,7 @@ class ChatController(QObject):
 
         def show_todos(items):
             messages[task_index].todos = items
-            self._workerEvent.emit('todos', (generation, (task_index, items, messages[task_index].task_plan)))
+            self._events.message.emit('todos', (generation, (task_index, items, messages[task_index].task_plan)))
         from . import effort as effort_levels
         effort = effort_levels.wire_effort(effort, self._effort_info()['levels'])
         client = self._client or self.factory(self._gateway)
@@ -953,7 +1016,7 @@ class ChatController(QObject):
             if not executor and window and 'limit' not in updated:
                 updated = {**updated, 'limit': window}
             task_message.turn_usage = updated
-            self._workerEvent.emit('usage', (generation, (task_index, updated)))
+            self._events.message.emit('usage', (generation, (task_index, updated)))
 
         contemplating = self._reasoning == 'contemplate' and not self.demo
         from .conversation import direct_svg_provider, standalone_svg_drawing
@@ -964,6 +1027,13 @@ class ChatController(QObject):
         home = self.store.home
         thought = ['']
         session_id = self._sid
+        turn_start = self._turn_start
+        from .conversation import MAX_TURNS
+        try:
+            max_turns = self.turn_limit() if self.turn_limit is not None else MAX_TURNS
+        except Exception as exc:
+            self._on_generation('failed', str(redact(str(exc))))
+            return
         # 角色模板：角色指引随每轮系统上下文走（切换到 Work 后也保留）；工具与权限
         # 的收窄在 tool_settings.snapshot / permissions.authorize 里，回合上限在 turn_limit。
         role = self._templates.active()
@@ -977,11 +1047,11 @@ class ChatController(QObject):
             system_context += '\n' + role.role_text()
 
         def update_status(value):
-            self._workerEvent.emit('status', (generation, value))
+            self._events.message.emit('status', (generation, value))
 
         def progress(kind, label):
-            step = (kind, str(redact(label))[:160], self.turnElapsedMs())
-            self._workerEvent.emit('timeline', (generation, step))
+            step = (kind, str(redact(label))[:160], int((time.monotonic() - turn_start) * 1000))
+            self._events.message.emit('timeline', (generation, step))
 
         # 角色指引整轮会话不变：走系统上下文（稳定前缀、可缓存）；工作台背景才是逐轮的轮次上下文。
         def work_context(history):
@@ -992,7 +1062,7 @@ class ChatController(QObject):
 
         def enter_work(reason, history):
             arrived = threading.Event()
-            self._workerEvent.emit('enter_work', (generation, (reason, arrived)))
+            self._events.message.emit('enter_work', (generation, (reason, arrived)))
             while not arrived.wait(.05):
                 if cancel.is_set():
                     raise GenerationCancelled('已停止生成')
@@ -1001,6 +1071,18 @@ class ChatController(QObject):
             return work_context(history)
 
         def worker():
+            batch = _StreamBatch()
+
+            def chunk(text):
+                if text and batch.append(text):
+                    self._events.message.emit('chunk', (generation, batch))
+
+            def next_round():
+                nonlocal batch
+                # A queued reset must not discard text already arriving for the next round.
+                batch = _StreamBatch()
+                self._events.message.emit('next_round', (generation, ''))
+
             try:
                 from .conversation import run
                 from config_model import load_user_layer
@@ -1034,12 +1116,10 @@ class ChatController(QObject):
                                         on_usage=lambda raw: record_usage(raw, executor=False))
                     thought[0] = '\n'.join(part for part in (thought[0], notes.context()) if part)
                     if notes.rounds:
-                        self._workerEvent.emit('contemplation', (generation, notes.summary()))
+                        self._events.message.emit('contemplation', (generation, notes.summary()))
                     update_status('正在生成…')
                 context = ('\n'.join(part for part in (thought[0], change_notice) if part)
                            if chat_mode else work_context(messages))
-                from .conversation import MAX_TURNS
-                max_turns = self.turn_limit() if self.turn_limit is not None else MAX_TURNS
                 result = run(client, messages, model=model, effort=effort,
                     cancel=cancel, authorize=authorize, tool_filter=tool_filter, tools_enabled=tools_enabled,
                     turn_context=context, system_context=system_context, mcp=connection, temperature=temperature,
@@ -1048,20 +1128,20 @@ class ChatController(QObject):
                     on_todos=show_todos if authorize is not None else None,
                     resuming=resuming, direct_svg=direct_svg and messages[task_index].task_plan is None,
                     on_usage=record_usage,
-                    chunk=lambda chunk: self._workerEvent.emit('chunk', (generation, chunk)),
-                    checkpoint=lambda history: self._workerEvent.emit('checkpoint', (generation, history)),
-                    receipt=lambda name, response: self._workerEvent.emit('receipt', (generation, (name, response))),
+                    chunk=chunk,
+                    checkpoint=lambda history: self._events.message.emit('checkpoint', (generation, history)),
+                    receipt=lambda name, response: self._events.message.emit('receipt', (generation, (name, response))),
                     status=update_status,
-                    next_round=lambda: self._workerEvent.emit('next_round', (generation, '')))
+                    next_round=next_round)
                 if getattr(result, 'budget_exhausted', False):
-                    self._workerEvent.emit('budget_exhausted', (generation, ''))
+                    self._events.message.emit('budget_exhausted', (generation, ''))
                 if memory is not None:
                     memory.ingest_turn_async(task, result.text, session=session_id)
-                self._workerEvent.emit("done", (generation, (result.text, getattr(result, 'responses_replay', None))))
+                self._events.message.emit("done", (generation, (result.text, getattr(result, 'responses_replay', None))))
             except GenerationCancelled:
-                self._workerEvent.emit("cancelled", (generation, ""))
+                self._events.message.emit("cancelled", (generation, ""))
             except Exception as exc:
-                self._workerEvent.emit("failed", (generation, str(redact(str(exc)))))
+                self._events.message.emit("failed", (generation, str(redact(str(exc)))))
         threading.Thread(target=worker, daemon=True, name="revon-Qt-stream").start()
 
     @Slot(str)
@@ -1069,6 +1149,7 @@ class ChatController(QObject):
         if self.busy or mode not in {'chat', 'work'} or mode == self._conversation_mode:
             return
         self._conversation_mode = mode
+        self._persist()
         self.changed.emit()
 
     @Slot()
@@ -1101,7 +1182,7 @@ class ChatController(QObject):
     def _flush_stream(self):
         self._stream_timer.stop()
         if self._pending_chunks:
-            self._reply += ''.join(self._pending_chunks)
+            self._reply += ''.join(batch.take() for batch in self._pending_chunks)
             self._pending_chunks.clear()
             self._messages.update(self._reply_index, textContent=self._reply)
             self.streamAdvanced.emit()
@@ -1135,10 +1216,13 @@ class ChatController(QObject):
             run = next((r for r in self._runs.values() if r._generation == generation), None)
             if run is None:
                 return
+            if kind == 'chunk':
+                # Nothing renders these rows until reattachment. Flush the batch there or on completion.
+                if run._busy:
+                    run._pending_chunks.append(value)
+                return
             with self._as_run(run):
                 self._on_generation(kind, value)
-                if kind == 'chunk':
-                    self._flush_stream()       # no stream timer for background conversations
             if kind in {'done', 'cancelled', 'failed'}:
                 self._retire(run)
             return
@@ -1149,14 +1233,13 @@ class ChatController(QObject):
             return
         if kind == 'enter_work':
             reason, arrived = value
-            if self._detached:
-                arrived.set()              # mode and page belong to the visible conversation
-                return
             if not self._cancel.is_set():
                 self._conversation_mode = 'work'
                 self._status = '已切换至 Work · ' + reason
-                self.navigateRequested.emit('chat')
-                self.changed.emit()
+                self._persist()
+                if not self._detached:
+                    self.navigateRequested.emit('chat')
+                    self.changed.emit()
             arrived.set()
             return
         if kind == 'checkpoint':
@@ -1247,7 +1330,7 @@ class ChatController(QObject):
             self.outputsProduced.emit(self._output_workspace, self._output_files)
         if not self._detached:
             self._refresh_sessions()
-        self._error = value if kind == "failed" else ""
+        self._run_error = self._error = value if kind == "failed" else ""
         self._persist()
         self._changes.finish()
         self.changed.emit()
@@ -1279,8 +1362,7 @@ class ChatController(QObject):
     def formatMessage(self, quick_document):
         """Space native Markdown blocks without changing text, links or code spans."""
         document = quick_document.textDocument()
-        cursor = QTextCursor(document)
-        cursor.beginEditBlock()
+        cursor = None
         block = document.begin()
         while block.isValid():
             before = block.blockFormat()
@@ -1289,10 +1371,15 @@ class ChatController(QObject):
             style.setTopMargin(0)
             style.setBottomMargin(4 if block.textList() else 12)
             if style != before:
+                if cursor is None:
+                    # An empty edit block still notifies QML and schedules polish again.
+                    cursor = QTextCursor(document)
+                    cursor.beginEditBlock()
                 cursor.setPosition(block.position())
                 cursor.setBlockFormat(style)
             block = block.next()
-        cursor.endEditBlock()
+        if cursor is not None:
+            cursor.endEditBlock()
 
     @Slot(str, str, result=str)
     def iconSource(self, name, color):

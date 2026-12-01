@@ -90,5 +90,14 @@ with named_resource_lock('computer-target',sys.argv[1]):
                 with named_resource_lock('test', self.identity, cancelled=token): pass
         with named_resource_lock('test', self.identity): pass
 
+    def test_finished_operations_release_their_process_lock_entries(self):
+        import gc
+        from revon.runtime_lock import _locks
+        key = 'named:test:' + self.identity
+        with named_resource_lock('test', self.identity):
+            self.assertIn(key, _locks)
+        gc.collect()
+        self.assertNotIn(key, _locks)
+
 
 if __name__ == '__main__': unittest.main()

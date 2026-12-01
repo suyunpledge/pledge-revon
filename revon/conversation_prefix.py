@@ -8,7 +8,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
 from pathlib import Path
 
 from .context_transaction import valid_tool_pairs
@@ -185,9 +184,7 @@ class ConversationPrefix:
                 if 'paused_task' in self._saved:
                     self._path.unlink(missing_ok=True)
                     return
-                tmp = self._path.with_name(self._path.name + f'.tmp{os.getpid()}')
-                tmp.parent.mkdir(parents=True, exist_ok=True)
-                tmp.write_text(json.dumps(self._saved, ensure_ascii=False), encoding='utf-8')
-                os.replace(tmp, self._path)
+                from .change_review import atomic_bytes
+                atomic_bytes(self._path, json.dumps(self._saved, ensure_ascii=False).encode('utf-8'))
             except OSError:
                 pass  # 落盘失败只影响跨进程复用，不影响本实例行为

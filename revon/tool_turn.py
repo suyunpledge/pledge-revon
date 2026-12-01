@@ -22,14 +22,31 @@ class TurnResult:
 
 def execute_turn(calls, *, native: bool, wire: str, steps: list[Step],
                  usage_delta: dict, max_result: int, invoke: Callable,
-                 emit: Callable, offloader, guard, supervisor_row: Callable) -> TurnResult:
-    """Execute sequentially; stop before the next call on unknown/stalled output."""
+                 emit: Callable, offloader, guard, supervisor_row: Callable,
+                 parallel_children: bool = False, check_cancel: Callable | None = None) -> TurnResult:
+    """Record wire-order receipts; drain dispatched children before stopping a turn."""
+    from .subagent import MAX_PARALLEL_CHILDREN, run_spawn_group, spawn_lane
     turn = TurnResult()
-    for call in calls:
+    fan_out = (parallel_children and not spawn_lane.get() and native and len(calls) > 1
+               and all(call.name == 'spawn_subagent' for call in calls))
+
+    group_results = []
+    for index, call in enumerate(calls):
+        if fan_out:
+            slot = index % MAX_PARALLEL_CHILDREN
+            if slot == 0:
+                if turn.stopped:
+                    break
+                group = calls[index:index + MAX_PARALLEL_CHILDREN]
+                group_results = run_spawn_group(group, index, invoke, check_cancel)
+            result = group_results[slot]
+        else:
+            if turn.stopped:
+                break
+            result = (invoke(call.name, call.args, tool_call_id=call.id or '') if native
+                      else invoke(call.name, call.args))
         step = Step(index=len(steps) + 1, tool=call.name, args=call.args,
                     note=f"native/{wire} id={call.id or '-'}" if native else '')
-        result = (invoke(call.name, call.args, tool_call_id=call.id or '') if native
-                  else invoke(call.name, call.args))
         step.action_id, step.meta = result.meta['action_id'], dict(result.meta)
         if native:
             step.meta['native_call'] = True
@@ -60,9 +77,9 @@ def execute_turn(calls, *, native: bool, wire: str, steps: list[Step],
              authorization=result.meta.get('authorization'), **protocol)
         if result.meta.get('execution_state') == 'unknown':
             turn.stopped = 'unknown_outcome'
-            break
-        if guard.observe(call.name, call.args, result.ok, result.content or result.error):
+        elif fan_out and result.meta.get('error_code') == 'cancelled' and turn.stopped != 'unknown_outcome':
+            turn.stopped = 'cancelled'
+        elif not turn.stopped and guard.observe(call.name, call.args, result.ok, result.content or result.error):
             turn.stopped = 'stalled'
             turn.detection = dict(getattr(guard, 'detection', None) or {})
-            break
     return turn

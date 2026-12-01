@@ -26,10 +26,13 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
+from .runtime_lock import resource_lock
+from .subagent import reserve_spawn
 
 # ---------------------------------------------------------------------------
 # worker description
@@ -210,6 +213,7 @@ class Federation:
         self.home = Path(home) if home else None
         self.budget = budget if budget is not None else [64]
         self.dispatches: list[dict[str, Any]] = []
+        self._records_lock = threading.Lock()
         self.ledger_path = (self.home / "federation" / "dispatch.jsonl") if self.home else None
 
     # -- registry --------------------------------------------------------
@@ -257,22 +261,26 @@ class Federation:
     # -- dispatch --------------------------------------------------------
     def dispatch(self, name: str, brief: str, *, timeout_s: int | None = None) -> WorkerResult:
         from .secrets import SecretScope, redact
-        brief = SecretScope().protect_text(brief)
+        scope = SecretScope()
+        try:
+            brief = scope.protect_text(brief)
+        finally:
+            scope.close()
         spec = self.workers.get(name)
         if spec is None:
             raise KeyError(f"unknown worker {name!r}")
         if self.secret_isolation and self.runner is subprocess_runner:
             return WorkerResult(worker=name, ok=False, failure="sandbox",
                                 text="External CLI agents lack a mediated Secret boundary; use revon subagents")
-        if self.budget[0] <= 0:
-            return WorkerResult(worker=name, ok=False, failure="refused")
-
         timeout = timeout_s or spec.timeout_s
         attempts = 0
         result = WorkerResult(worker=name, ok=False)
         while attempts < max(1, spec.max_attempts):
+            if reserve_spawn(self.budget) is None:
+                if not attempts:
+                    return WorkerResult(worker=name, ok=False, failure="refused", attempts=0)
+                break  # keep the last observed failure when no retry is funded
             attempts += 1
-            self.budget[0] -= 1
             started = time.time()
             code, raw, timed_out = self.runner(spec.command(brief), spec.cwd, spec.env, timeout)
             raw = redact(raw)
@@ -312,8 +320,6 @@ class Federation:
 
     def dispatch_many(self, briefs: dict[str, str]) -> dict[str, WorkerResult]:
         """One worker per brief, in parallel (each worker is an isolated process)."""
-        import threading
-
         results: dict[str, WorkerResult] = {}
         lock = threading.Lock()
 
@@ -338,25 +344,30 @@ class Federation:
                  "budget_left": self.budget[0]}
         from .secrets import redact
         entry = redact(entry)
-        self.dispatches.append(entry)
-        if self.ledger_path:
-            self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
-            with self.ledger_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with self._records_lock:
+            if self.ledger_path:
+                with resource_lock('federation', self.ledger_path):
+                    self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+                    with self.ledger_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            self.dispatches.append(entry)
 
     def report(self) -> dict[str, Any]:
-        delivered = [d for d in self.dispatches if d["ok"]]
+        with self._records_lock:
+            dispatches = self.dispatches.copy()
+            remaining = self.budget[0]
+        delivered = [d for d in dispatches if d["ok"]]
         by_failure: dict[str, int] = {}
-        for dispatch in self.dispatches:
+        for dispatch in dispatches:
             if dispatch["failure"]:
                 by_failure[dispatch["failure"]] = by_failure.get(dispatch["failure"], 0) + 1
         return {
             "workers": len(self.workers),
-            "dispatches": len(self.dispatches),
+            "dispatches": len(dispatches),
             "delivered": len(delivered),
             "by_failure": by_failure,
             "chars": sum(d["chars"] for d in delivered),
-            "budget_left": self.budget[0],
+            "budget_left": remaining,
         }
 
 

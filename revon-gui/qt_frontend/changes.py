@@ -155,4 +155,3 @@ class ReplyChanges(QObject):
         # A conversation running in the background owns its own messages and session file.
         self.owner._apply_changes_result(self, apply)
         self.changed.emit()
-        self.owner.streamAdvanced.emit()

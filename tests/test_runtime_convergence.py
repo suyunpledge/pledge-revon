@@ -364,6 +364,53 @@ class RuntimeConvergenceTests(unittest.TestCase):
         self.assertEqual(result.meta['outcome'], 'cancelled')
         self.assertEqual(self.path.read_text(), 'old')
 
+    def test_waiting_writer_can_cancel_before_the_owner_releases_the_workspace(self):
+        from revon.runtime_lock import resource_lock
+        started, cancel = threading.Event(), threading.Event()
+        ctx = self.context(cancellation=cancel, subscriber=lambda event:
+            started.set() if event['type'] == 'tool_started' else None)
+        request = ActionRequest('write_file', {'path': 'value.txt', 'content': 'cancelled edit'})
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            with resource_lock('workspace-write', self.ws):
+                future = pool.submit(self.executor.execute, ctx, request)
+                self.assertTrue(started.wait(3))
+                cancel.set()
+                result = future.result(timeout=3)
+                self.assertEqual((result.outcome, result.execution_state), ('cancelled', 'not_started'))
+                self.assertEqual(self.path.read_text(), 'old')
+                self.assertTrue(self.execute(self.context(), path='value.txt', content='owner edit').ok)
+        self.assertEqual(self.path.read_text(), 'owner edit')
+        self.assertEqual(self.executor.query(ctx, request.action_id)['meta']['outcome'], 'cancelled')
+
+    def test_durable_receipts_outlive_the_executors_pending_action_cache(self):
+        ctx = self.context()
+        request = ActionRequest('write_file', {'path': 'value.txt', 'content': '1', 'append': True})
+        result = self.executor.execute(ctx, request)
+        self.assertEqual(result.outcome, 'succeeded')
+        self.assertFalse(self.executor._memory)
+        self.assertTrue(ActionExecutor().execute(ctx, request).meta['deduplicated'])
+        self.assertEqual(self.path.read_text(), 'old1')
+
+    def test_simultaneous_gateway_sessions_review_only_their_own_files(self):
+        _, base = self.gateway()
+        together = threading.Barrier(2)
+        def agent(letter):
+            scope = letter * 32
+            def call(name, args):
+                status, result = self.http(base, '/v1/tools/call', {'name': name, 'arguments': args}, scope=scope)
+                self.assertEqual(status, 200, result)
+                self.assertTrue(result['ok'], result)
+                return result
+            call('write_file', {'path': letter + '.txt', 'content': letter})
+            together.wait(timeout=5)
+            return call('review_changes', {})
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            reviews = list(pool.map(agent, 'ab'))
+        for letter, other, review in zip('ab', 'ba', reviews):
+            self.assertEqual(review['meta']['files'], 1, review)
+            self.assertIn(letter + '.txt', review['content'])
+            self.assertNotIn(other + '.txt', review['content'])
+
     def test_duplicate_action_is_not_executed_twice(self):
         ctx = self.context()
         request = ActionRequest('write_file', {'path': 'value.txt', 'content': 'once'})
