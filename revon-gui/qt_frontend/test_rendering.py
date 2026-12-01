@@ -53,6 +53,43 @@ class RenderingTests(unittest.TestCase):
         self.temp.cleanup()
         self.assertFalse(self.warnings, self.warnings)
 
+    def test_hidden_transcript_skips_streamed_drafts_and_restores_latest_markdown(self):
+        messages = self.controller.messages
+        messages.reset([{"roleName": "assistant", "textContent": "Initial", "state": "streaming"}])
+        QTest.qWait(20)
+        transcript = self.window.findChild(QObject, "conversationList")
+        delegate = transcript.property("currentItem")
+        body = delegate.findChild(QObject, "messageBodyText")
+        quick_document = body.property("textDocument")
+        document = quick_document.textDocument()
+        self.assertEqual(document.toPlainText(), "Initial")
+
+        self.window.showMinimized()
+        QTest.qWait(20)
+        self.assertFalse(transcript.property("presented"))
+        messages.update(0, textContent="**First draft**")
+        messages.update(0, textContent="**Second draft**")
+        self.assertEqual(document.toPlainText(), "Initial")
+        self.window.showNormal()
+        QTest.qWait(20)
+        self.assertTrue(transcript.property("presented"))
+        self.assertEqual(document.toPlainText(), "Second draft")
+
+        self.workbench.navigate("office")
+        self.assertFalse(transcript.property("presented"))
+        final = "## Final\n\n[Details](https://example.invalid/result)"
+        messages.update(0, textContent=final)
+        self.assertEqual(document.toPlainText(), "Second draft")
+        messages.update(0, state="complete")
+        QTest.qWait(20)
+        self.assertEqual(document.toPlainText(), "Final\nDetails")
+        self.assertIn('href="https://example.invalid/result"', document.toHtml())
+        revision = document.revision()
+        self.workbench.navigate("chat")
+        QTest.qWait(20)
+        self.assertTrue(transcript.property("presented"))
+        self.assertEqual(document.revision(), revision)
+
     def test_native_input_ime_commit_and_resize_keep_cursor_inside_editor(self):
         editor = self.window.findChild(QObject, "messageEditor")
         editor.forceActiveFocus()
@@ -214,6 +251,7 @@ class RenderingTests(unittest.TestCase):
 
     def test_change_card_diff_popup_and_confirmed_revert(self):
         from revon.change_review import ChangeReviewStore
+        from .test_backend import until
         project = Path(self.temp.name) / 'project'
         project.mkdir()
         store = ChangeReviewStore(Path(self.temp.name) / 'host', project)
@@ -253,10 +291,7 @@ class RenderingTests(unittest.TestCase):
             target = Path(capture); target.mkdir(parents=True, exist_ok=True)
             self.window.grabWindow().save(str(target / 'reply-change-card.png'))
         service.open('fixture')
-        for _ in range(200):
-            QTest.qWait(10)
-            if not service.busy:
-                break
+        until(lambda: not service.busy)
         popup = self.window.findChild(QObject, 'changeReviewPopup')
         self.assertTrue(popup.property('opened'))
         self.assertTrue(service.data['canRevert'])
@@ -283,10 +318,7 @@ class RenderingTests(unittest.TestCase):
         self.assertTrue(popup.property('confirmUndo'))
         self.assertNotEqual(file.read_bytes(), original)
         QMetaObject.invokeMethod(button, 'clicked')
-        for _ in range(200):
-            QTest.qWait(10)
-            if not service.busy:
-                break
+        until(lambda: not service.busy)
         self.assertTrue(service.data['restored'], service.error)
         self.assertEqual(file.read_bytes(), original)
         self.assertFalse(added.exists())

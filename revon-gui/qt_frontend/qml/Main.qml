@@ -304,7 +304,13 @@ ApplicationWindow {
                         visible: text.length > 0
                         width: parent.width
                         height: Math.max(20, contentHeight)
-                        text: message.textContent
+                        // Keep hidden drafts out of the text layout. Render on return or
+                        // completion so switching back to a finished reply is immediate.
+                        Binding on text {
+                            when: messages.presented || message.state !== "streaming"
+                            value: message.textContent
+                            restoreMode: Binding.RestoreNone
+                        }
                         color: "#dce1e7"
                         font.pixelSize: 15
                         textFormat: message.roleName === "user" ? TextEdit.PlainText : TextEdit.MarkdownText
@@ -1781,7 +1787,7 @@ ApplicationWindow {
             }
         }
         function onFocusComposer() { window.focusWorkComposer(); window.followTail = true; messages.positionViewAtEnd() }
-        function onStreamAdvanced() { if (window.followTail) Qt.callLater(messages.followLatest) }
+        function onStreamAdvanced() { if (messages.presented && window.followTail) Qt.callLater(messages.followLatest) }
     }
     Component.onCompleted: {
         if (setup.needsGuide && (typeof smokeMode === "undefined" || !smokeMode)) onboarding.showGuide()

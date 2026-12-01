@@ -17,6 +17,9 @@ class SessionStore:
         self.home = Path(home)
         self.folder = self.home / "gui" / "qt"
         self._summaries = {}
+        self._index_path = self.folder / "session-catalogue-v1.json"
+        self._index_loaded = False
+        self._index_dirty = False
 
     @staticmethod
     def read(path, default):
@@ -57,20 +60,56 @@ class SessionStore:
         except (TypeError, ValueError, OverflowError, OSError):
             return 0
 
+    @staticmethod
+    def _indexed_entry(entry, stamp):
+        if (not isinstance(entry, list) or len(entry) != 3 or entry[0] != list(stamp)
+                or not isinstance(entry[1], bool) or not isinstance(entry[2], list)):
+            return None
+        for row in entry[2]:
+            if (not isinstance(row, dict) or row.keys() != {"id", "title", "updated"}
+                    or not isinstance(row["id"], str) or not row["id"]
+                    or not isinstance(row["title"], str)
+                    or type(row["updated"]) not in (float, int)
+                    or row["updated"] != SessionStore._updated(row)):
+                return None
+        if entry[2] and not entry[1]:
+            return None
+        return stamp, entry[1], entry[2]
+
+    def flush_session_index(self):
+        """Checkpoint disposable sidebar metadata after the last transcript write."""
+        if self._index_dirty:
+            data = {path.relative_to(self.home).as_posix(): [stamp, visible, rows]
+                    for path, (stamp, visible, rows) in self._summaries.items()}
+            try:
+                self.atomic(self._index_path, data)
+            except OSError:
+                return
+            self._index_dirty = False
+
     def _catalogue(self, *, full=False):
         merged = {}
         current = {}
+        saved = None
+        if not self._index_loaded:
+            data = self.read(self._index_path, {})
+            saved = data if isinstance(data, dict) else {}
+            self._index_loaded = True
 
         def collect(path, stat, legacy=False):
             stamp = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
             cached = self._summaries.get(path)
+            if saved is not None and not full:
+                # Only consult an entry for a source we just enumerated and stat'ed.
+                cached = self._indexed_entry(saved.get(path.relative_to(self.home).as_posix()), stamp)
             if full or cached is None or cached[0] != stamp:
                 data = self.read(path, None)
                 if data is None:
                     return False  # Retry an unreadable file on the next refresh.
+                self._index_dirty = True
                 summaries = []
                 for row in self._rows(data, legacy):
-                    summary = {"id": str(row["id"]), "title": row.get("title", "对话"),
+                    summary = {"id": str(row["id"]), "title": str(row.get("title", "对话")),
                                "updated": self._updated(row)}
                     summaries.append(summary)
                     if full:
@@ -93,11 +132,16 @@ class SessionStore:
                 for entry in files:
                     if os.path.normcase(entry.name).endswith(".json"):
                         try:
-                            collect(Path(entry.path), entry.stat())
+                            # Windows DirEntry.stat() omits file identity. Keep the real
+                            # inode so an atomic replacement with preserved times is seen.
+                            stat = os.stat(entry.path) if os.name == "nt" else entry.stat()
+                            collect(Path(entry.path), stat)
                         except OSError:
                             continue  # A different window can remove or replace a session.
         except OSError:
             pass
+        if len(current) != len(saved if saved is not None else self._summaries):
+            self._index_dirty = True
         self._summaries = current
         return merged
 

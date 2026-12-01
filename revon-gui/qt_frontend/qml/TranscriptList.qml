@@ -4,11 +4,14 @@ import QtQuick.Controls
 ListView {
     id: list
     property bool followTail: true
+    readonly property bool presented: visible && Window.window !== null
+                                      && Window.window.visible && Window.window.visibility !== Window.Minimized
     readonly property real textWidth: width - (rail.visible ? rail.width + 3 : 0)
     boundsBehavior: Flickable.StopAtBounds
     function followLatest() {
-        if (followTail && !rail.pressed) positionViewAtEnd()
+        if (presented && followTail && !rail.pressed) positionViewAtEnd()
     }
+    onPresentedChanged: if (presented) Qt.callLater(followLatest)
     onContentHeightChanged: Qt.callLater(followLatest)
     onHeightChanged: Qt.callLater(followLatest)
     onMovementStarted: followTail = false

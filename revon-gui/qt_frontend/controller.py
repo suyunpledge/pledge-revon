@@ -92,7 +92,8 @@ def _office_document(name, response):
 # by temporarily swapping them back in (see ChatController._as_run).
 _RUN_FIELDS = ('_sid', '_title', '_history', '_busy', '_cancel', '_generation', '_reply', '_reply_index',
                '_pending_chunks', '_turn_start', '_client', '_status', '_error', '_messages', '_changes',
-               '_output_files', '_output_workspace', '_conversation_mode', '_model', '_run_error')
+               '_output_files', '_output_workspace', '_conversation_mode', '_model', '_run_error',
+               '_session_save_failed')
 
 
 class _BackgroundRun:
@@ -157,6 +158,8 @@ class ChatController(QObject):
         self._sid = "s" + uuid.uuid4().hex
         self._title = "新对话"
         self._draft = ""
+        self._saved_draft = ""
+        self._session_save_failed = False
         self._busy = False
         self._run_error = ''
         self._status = "预览 · 不发送请求" if demo else "正在检查网关…"
@@ -290,12 +293,17 @@ class ChatController(QObject):
             self._draft_timer.start()
 
     def _save_draft(self):
-        if not self.demo:
-            try:
-                self.store.save_draft(self._sid, self._draft)
-            except OSError:
-                self._error = "草稿暂时无法保存，请保留窗口并重试。"
-                self.changed.emit()
+        self._draft_timer.stop()
+        if self.demo or self._draft == self._saved_draft:
+            return True
+        try:
+            self.store.save_draft(self._sid, self._draft)
+        except OSError:
+            self._error = "草稿暂时无法保存，请保留窗口并重试。"
+            self.changed.emit()
+            return False
+        self._saved_draft = self._draft
+        return True
 
     def _save_preferences(self):
         if self.demo:
@@ -322,9 +330,11 @@ class ChatController(QObject):
             return
         try:
             self._write_session(self._history, self._title, self._changes.entries)
+            self._session_save_failed = False
             if not self._detached:
                 self._refresh_sessions()
         except OSError:
+            self._session_save_failed = True
             self._error = "对话暂时无法保存，请保留窗口。"
 
     def _write_session(self, history, title, changes):
@@ -337,10 +347,23 @@ class ChatController(QObject):
             entry["runError"] = self._run_error
         self.store.save_session(entry)
 
+    def _leave_session(self):
+        if not self._save_draft():
+            return False
+        # Completed turns and explicit edits already have a durable snapshot. Rewriting
+        # a transcript on a read-only visit can clobber another window's later edits.
+        if self._busy or self._session_save_failed:
+            self._persist()
+            if self._session_save_failed:
+                self.changed.emit()
+                return False
+        if self._busy:
+            self._detach()
+        return True
+
     def _detach(self):
         """Move the generating conversation out of view; its worker keeps running."""
         self._flush_stream()
-        self._persist()
         run = _BackgroundRun(self)
         run._messages = RowsModel(self._messages.rows)
         from .changes import ReplyChanges
@@ -363,7 +386,7 @@ class ChatController(QObject):
         self._changes._busy = run._changes.busy
         if not run._changes.busy:
             run._changes.deleteLater()
-        self._draft = self.store.draft(sid)
+        self._draft = self._saved_draft = self.store.draft(sid)
         self._attachments = []
         if self._pending_chunks:
             self._stream_timer.start()
@@ -420,14 +443,11 @@ class ChatController(QObject):
 
     @Slot()
     def newSession(self):
-        if self._changes.busy:
+        if self._changes.busy or not self._leave_session():
             return
-        self._save_draft()
-        if self._busy:
-            self._detach()
-        self._persist()
         self._sid = "s" + uuid.uuid4().hex
         self._title, self._draft, self._error = "新对话", "", ""
+        self._saved_draft = ""
         self._run_error = ''
         if self._connected:
             self._status = '就绪'
@@ -445,10 +465,8 @@ class ChatController(QObject):
         if self._changes.busy or sid == self._sid:
             return
         if sid in self._runs:
-            self._save_draft()
-            if self._busy:
-                self._detach()
-            self._persist()
+            if not self._leave_session():
+                return
             self._attach(sid)
             self._refresh_sessions()
             self.changed.emit()
@@ -463,12 +481,8 @@ class ChatController(QObject):
                 self.changed.emit()
             return
         row = self.store.load_session(sid)
-        if row is None:
+        if row is None or not self._leave_session():
             return
-        self._save_draft()
-        if self._busy:
-            self._detach()
-        self._persist()
         self._sid, self._title = sid, str(row.get("title", "对话"))
         if row.get("mode") in ("work", "chat"):
             self._conversation_mode = row["mode"]
@@ -479,7 +493,7 @@ class ChatController(QObject):
             for m in row["messages"] if isinstance(m, dict) and m.get("role") in ("user", "assistant", "tool")
             and isinstance(m.get("content"), str)]
         self._messages.reset(self._transcript_rows())
-        self._draft = self.store.draft(sid)
+        self._draft = self._saved_draft = self.store.draft(sid)
         self._attachments = []
         self._run_error = row.get('runError') if isinstance(row.get('runError'), str) else ''
         self._error = self._run_error
@@ -576,9 +590,8 @@ class ChatController(QObject):
             self._error = argument
             self.changed.emit()
             return True
-        self._draft = ''
+        self.draft = ''
         self._error = ''
-        self.draftChanged.emit()
         if action == 'new':
             self.newSession()
         elif action == 'model':
@@ -747,7 +760,9 @@ class ChatController(QObject):
 
     @Slot()
     def send(self):
-        text = self._draft.strip()
+        self._send_message(self._draft.strip(), self._attachments, clear_composer=True)
+
+    def _send_message(self, text, attachments, *, clear_composer):
         if self.busy or not text:
             return
         if self._run_command(text):
@@ -764,9 +779,9 @@ class ChatController(QObject):
         try:
             from .work_png import publish
             from .local_tool_runtime import ToolFailure
-            if self._conversation_mode != 'work' and any(a.get('work_png') for a in self._attachments):
+            if self._conversation_mode != 'work' and any(a.get('work_png') for a in attachments):
                 raise ValueError('请切回 Work 模式发送 PNG 附件。')
-            inputs, work_pngs = publish(self.store.folder, self._attachments)
+            inputs, work_pngs = publish(self.store.folder, attachments)
             prompt = compose_prompt(text, inputs, secret_scope=self._client.secret_scope)
             planning = self._planning.take_level(text)
         except (OSError, ValueError, ToolFailure) as exc:
@@ -776,12 +791,13 @@ class ChatController(QObject):
         if not self._history:
             self._title = text.splitlines()[0][:36]
         self._history.append(ChatMessage("user", prompt, user_text=text, requested_planning=planning,
-                            attachment_names=tuple(Path(a["path"]).name for a in self._attachments), work_pngs=work_pngs))
+                            attachment_names=tuple(Path(a["path"]).name for a in attachments), work_pngs=work_pngs))
         self._messages.append({"roleName": "user", "textContent": text, "state": "complete",
                                "historyIndex": len(self._history) - 1})
-        self._draft, self._attachments = "", []
-        self.draftChanged.emit()
-        self._save_draft()
+        if clear_composer:
+            self._draft, self._attachments = "", []
+            self.draftChanged.emit()
+            self._save_draft()
         self._start_generation()
 
     @Slot()
@@ -795,15 +811,10 @@ class ChatController(QObject):
             if self.connected and marked[-1] == len(self._messages.rows) - 1:
                 self._start_generation(resuming=True)
             return
-        prior, attachments = self._draft, self._attachments
-        self._draft, self._attachments = '继续完成剩余工作', []
-        self.send()
+        self._send_message('继续完成剩余工作', [], clear_composer=False)
         if self.busy:
             for index in marked:
                 self._messages.update(index, continuable=False)
-        # 输入框里原有的草稿与附件不被「继续」吞掉。
-        self._draft, self._attachments = prior, attachments
-        self.draftChanged.emit()
         self.changed.emit()
 
     @Slot()
@@ -872,6 +883,7 @@ class ChatController(QObject):
             self.changed.emit()
             return False
         self._history, self._title, self._changes.entries = history, title, changes
+        self._session_save_failed = False
         self._run_error = ''
         self._status, self._error = ('消息已撤回', '') if text is None else ('就绪', '')
         self._messages.reset(self._transcript_rows())
@@ -1439,13 +1451,21 @@ class ChatController(QObject):
         self.navigateRequested.emit('work' if view == 'chat' else view)
 
     def shutdown(self):
-        self._flush_stream()
-        self._save_draft()
-        self._persist()
+        if self._closed:
+            return
         self._closed = True
         self._cancel.set()
         for run in self._runs.values():
             run._cancel.set()
+        self._flush_stream()
+        self._save_draft()
+        if self._busy or self._session_save_failed:
+            self._persist()
+        for run in self._runs.values():
+            if run._busy or run._session_save_failed:
+                with self._as_run(run):
+                    self._persist()
+        self.store.flush_session_index()
 
     def _load_demo(self):
         self._sid, self._title = "demo-glass", "让界面拥有真实的玻璃质感"

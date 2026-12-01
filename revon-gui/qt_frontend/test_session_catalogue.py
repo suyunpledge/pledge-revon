@@ -1,4 +1,5 @@
 """Sidebar inventory must stay current without rereading every transcript."""
+import os
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -39,6 +40,59 @@ class SessionCatalogueTests(unittest.TestCase):
         (other.folder / "sessions" / (other.safe_id("one") + ".json")).unlink()
         self.assertIsNone(self.store.load_session("one"))
         self.assertEqual([s["id"] for s in self.store.session_summaries()], ["two"])
+
+    def test_restart_reads_only_changed_bodies_even_after_a_stale_window_flushes(self):
+        for sid in ("one", "two", "removed"):
+            self.store.save_session(self.row(sid, "old", 1))
+        self.store.session_summaries()
+        other = SessionStore(self.store.home)
+        other.save_session(self.row("two", "new", 3))
+        other.save_session(self.row("added", "added", 2))
+        folder = other.folder / "sessions"
+        (folder / (other.safe_id("removed") + ".json")).unlink()
+        other.session_summaries()
+        other.flush_session_index()
+        self.store.flush_session_index()
+        self.assertNotIn("body:", self.store._index_path.read_text(encoding="utf-8"))
+        restart = SessionStore(self.store.home)
+        with patch.object(restart, "read", wraps=restart.read) as read:
+            self.assertEqual([(s["id"], s["title"]) for s in restart.session_summaries()],
+                             [("two", "new"), ("added", "added"), ("one", "old")])
+            self.assertCountEqual([c.args[0].name for c in read.call_args_list if c.args[0].parent == folder],
+                                  [other.safe_id(sid) + ".json" for sid in ("two", "added")])
+        restart.flush_session_index()
+        fresh = SessionStore(self.store.home)
+        with patch.object(fresh, "read", wraps=fresh.read) as read:
+            self.assertEqual(len(fresh.session_summaries()), 3)
+            self.assertEqual([c.args[0] for c in read.call_args_list], [fresh._index_path])
+            self.assertEqual(fresh.load_session("two")["messages"][0]["content"], "body: new")
+
+    def test_invalid_cache_entries_and_failed_cache_writes_leave_source_available(self):
+        self.store.save_session(self.row("one", "real", 1))
+        original = self.store.session_summaries()
+        with patch.object(self.store, "atomic", side_effect=PermissionError):
+            self.store.flush_session_index()
+        self.assertEqual(SessionStore(self.store.home).session_summaries(), original)
+        self.store.flush_session_index()
+        path = self.store._index_path
+        data = self.store.read(path, {})
+        next(iter(data.values()))[2] = [{"messages": "invalid"}]
+        self.store.atomic(path, data)
+        self.assertEqual(SessionStore(self.store.home).session_summaries(), original)
+        path.write_text("{", encoding="utf-8")
+        self.assertEqual(SessionStore(self.store.home).session_summaries(), original)
+
+    def test_atomic_replacement_with_same_size_and_mtime_reloads_the_title(self):
+        self.store.save_session(self.row("one", "old", 1))
+        self.store.session_summaries()
+        self.store.flush_session_index()
+        path = self.store.folder / "sessions" / (self.store.safe_id("one") + ".json")
+        old = path.stat()
+        self.store.save_session(self.row("one", "new", 1))
+        os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+        self.assertEqual(path.stat().st_size, old.st_size)
+        self.assertEqual(self.store.session_summaries()[0]["title"], "new")
+        self.assertEqual(SessionStore(self.store.home).session_summaries()[0]["title"], "new")
 
     def test_legacy_fallback_and_noncanonical_qt_files_keep_existing_precedence(self):
         primary = self.store.home / "gui" / "sessions.json"

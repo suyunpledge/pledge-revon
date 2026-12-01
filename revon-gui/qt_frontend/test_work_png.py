@@ -16,7 +16,7 @@ from .visual_tools import call
 class WorkPngTests(unittest.TestCase):
     def test_selected_bytes_session_scope_and_sidebar_after_source_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             workspace = root / 'workspace'
             workspace.mkdir()
             folder = root / 'gui'
