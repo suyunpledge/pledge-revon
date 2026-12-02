@@ -22,9 +22,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import Callable
 from http_transport import open_response, RequestCancelled
+from model_admission import local_model_slot, MAX_QUEUE_SECONDS, ModelAdmissionError
 from revon.secrets import SecretScope, redact, VendorCredential, is_code_path, source_arguments, source_observation
 from revon.planning import TaskPlan
 from revon.request_timing import (gateway_client_timeout, request_timeout, transient_disconnect,
@@ -180,7 +182,7 @@ class GenerationCancelled(GatewayError):
 
 
 def _admission_delay(req, error):
-    """Only a refusal from this loopback tool endpoint proves the POST was not dispatched."""
+    """Only a marked refusal from the same loopback gateway proves it did not dispatch."""
     if (error.code != 503 or not error.headers or error.headers.get('X-Keystone-Retryable') != '1'
             or error.geturl() != req.full_url
             or urllib.parse.urlsplit(req.full_url).hostname not in {'localhost', '127.0.0.1', '::1'}):
@@ -199,6 +201,41 @@ def _admission_delay(req, error):
     except ValueError:
         return float('inf')  # Still a known refusal; do not guess when the server is ready.
     return delay + random.uniform(0, .2) if 0 <= delay <= 2 else float('inf')
+
+
+@contextmanager
+def open_model_response(req, timeout, cancel_event, progress=None, *, opener=None, gateway=True):
+    opener = open_response if opener is None else opener
+    deadline = time.monotonic() + min(timeout, MAX_QUEUE_SECONDS)
+    try:
+        with local_model_slot(req.full_url, deadline, cancel_event, progress), ExitStack() as stack:
+            refusals = 0
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RequestCancelled('已取消模型请求')
+                try:
+                    response = stack.enter_context(opener(req, timeout=timeout, cancel_event=cancel_event))
+                    break
+                except urllib.error.HTTPError as error:
+                    delay = _admission_delay(req, error) if gateway else None
+                    if delay is None:
+                        raise
+                    error.close()
+                # Another desktop or service can own the remaining gateway slots.
+                # Only retry admission before headers. Never replay a response body.
+                delay = max(delay, min(5.0, .25 * 2 ** min(refusals, 5)))
+                if time.monotonic() + delay >= deadline:
+                    raise ModelAdmissionError('网关持续繁忙，本次模型请求未执行。')
+                if progress and refusals == 0:
+                    progress('queue', '本地网关繁忙 · 等待可用位置')
+                refusals += 1
+                if cancel_event is None:
+                    time.sleep(delay)
+                else:
+                    cancel_event.wait(delay)
+            yield response
+    except ModelAdmissionError as error:
+        raise GatewayError(str(error)) from None
 
 
 def _submit_tool(req, timeout, cancel_event, run_id, action_id):
@@ -389,7 +426,7 @@ class RevonGatewayClient:
             body["reasoning_effort"] = reasoning_effort
         req = self._request("POST", "/v1/chat/completions", body)
         try:
-            with open_response(req, timeout=self.timeout, cancel_event=cancel_event) as resp:
+            with open_model_response(req, self.timeout, cancel_event) as resp:
                 from revon.secret_http import redact_response
                 raw = resp.read(2 * 1024 * 1024 + 1)
                 if len(raw) > 2 * 1024 * 1024:
@@ -511,7 +548,7 @@ class RevonGatewayClient:
         from revon.secret_http import SecretSSEFilter, iter_model_sse
         fence = SecretSSEFilter()
         try:
-            with open_response(req, timeout=self.timeout, cancel_event=cancel_event) as resp:
+            with open_model_response(req, self.timeout, cancel_event, on_progress) as resp:
                 def safe_lines():
                     for upstream_line in iter_model_sse(resp):
                         yield from fence.feed(upstream_line).splitlines(keepends=True)

@@ -15,6 +15,8 @@
 Agent(..., child_router_factory=None, child_observer=None)
 ```
 
+宿主进程启动时可用 `REVON_SUBAGENT_WORKERS` 设置同时执行子任务的槽位数。默认 16，范围 1–128。单个父任务的一批最多使用 4 个槽位。多个父任务按进入顺序排队；排队时取消会释放队列位置。单次委派也占用槽位，嵌套委派沿用父任务的槽位。多个进程分别计算容量，调高本机槽位前应核对上游模型的并发配额。
+
 - factory 接收实际 child name、已经收紧的 child Policy、继承路由，返回提供 complete() 的路由。无效配置拒绝启动，不消耗 spawn budget，不偷偷回退。
 - observer 接收已经过 Secret 防护的真实 child events。启用时事件携带 agent/depth/run_id；默认 None 保持原有调用路径和事件协议。
 - 原有深度、预算、dispatch、权限、独立工具激活、异常处理和父任务记账路径保留。回归覆盖了观察器异常以及深度/预算拒绝。

@@ -4,7 +4,7 @@ from revon.model import ModelRouter, HttpTransport
 from revon.phase_models import model_pair, phase_router
 from revon.planning import TaskPlan, PlanningError, ask_desktop_planner, planning_prompt, token_cap
 from revon.code_review import review_code
-from revon_client import GenerationCancelled
+from revon_client import GenerationCancelled, open_model_response
 from http_transport import open_response
 import base64
 from dataclasses import replace
@@ -64,7 +64,7 @@ def apply_planning_key(home, pair, router, *, secrets=None):
 
 
 class PhaseClient:
-    def __init__(self, rows, selection, environment, scope, cancel_event=None, *, history_home=None):
+    def __init__(self, rows, selection, environment, scope, cancel_event=None, *, history_home=None, gateway_url=None):
         pair = model_pair(selection)
         if pair is None:
             raise ValueError('Select an independent phase model first')
@@ -75,7 +75,10 @@ class PhaseClient:
         # Expressions resolve in the trusted host, not in LLM context.
         conf = resolve(row.get('config') or {}, {'env': environment})
         config.apply_patch([{'id': pair[0], 'name': 'provider:phase', 'config': conf}])
-        opener = lambda request, **kw: open_response(request, cancel_event=cancel_event, **kw)
+        def opener(request, *, timeout):
+            gateway = bool(gateway_url and request.full_url == gateway_url.rstrip('/') + '/v1/chat/completions')
+            return open_model_response(request, timeout, cancel_event, opener=open_response, gateway=gateway)
+
         router = ModelRouter.from_config(config, transport=HttpTransport(response_opener=opener, history_home=history_home))
         self.router = phase_router(router, pair, router)
         self.router.retries_per_provider = 0  # No transport retries or fallback to another provider.

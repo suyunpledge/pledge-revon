@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
-from threading import Condition, Lock
+from threading import Condition, Event, Lock
 
 # Subagent output is untrusted: a child must not smuggle a directive
 # back into the parent by impersonating a system turn. Regex alone was too
@@ -44,14 +45,22 @@ class _SpawnCapacity:
         self.limit = limit
         self.free = limit
         self.waiters = deque()
-        self.condition = Condition()
+        self.lock = Lock()
+        self.workers = ThreadPoolExecutor(max_workers=limit, thread_name_prefix='revon-child')
+
+    def _wake_next(self):
+        if self.waiters:
+            count, ready = self.waiters[0]
+            if count <= self.free:
+                ready.notify()
 
     @contextmanager
     def reserve(self, count, check_cancel):
         if not 0 < count <= self.limit:
             raise ValueError('Subagent batch exceeds worker capacity')
-        ticket = object()
-        with self.condition:
+        ready = Condition(self.lock)
+        ticket = (count, ready)
+        with self.lock:
             self.waiters.append(ticket)
             try:
                 while True:
@@ -60,24 +69,61 @@ class _SpawnCapacity:
                     if self.waiters[0] is ticket and self.free >= count:
                         self.free -= count
                         break
-                    self.condition.wait(.1 if check_cancel is not None else None)
+                    ready.wait(.1 if check_cancel is not None else None)
             finally:
-                self.waiters.remove(ticket)
-                self.condition.notify_all()
+                if self.waiters[0] is ticket:
+                    self.waiters.popleft()
+                    self._wake_next()
+                else:  # Cancelled before reaching the front.
+                    self.waiters.remove(ticket)
         try:
             yield
         finally:
-            with self.condition:
+            with self.lock:
                 self.free += count
-                self.condition.notify_all()
+                self._wake_next()
 
 
-_spawn_capacity = _SpawnCapacity(16)
+def _new_spawn_capacity():
+    try:
+        limit = int(os.environ.get('REVON_SUBAGENT_WORKERS', '16'))
+    except ValueError:
+        limit = 16
+    return _SpawnCapacity(max(1, min(limit, 128)))
+
+
+_spawn_capacity = _new_spawn_capacity()
+
+
+def _after_fork():
+    # Inherited threads do not exist in the child process.
+    global _spawn_capacity, _budget_lock
+    _spawn_capacity = _new_spawn_capacity()
+    _budget_lock = Lock()
+    spawn_lane.set(0)
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_after_fork)
+
+
+def spawn_group_size():
+    return min(MAX_PARALLEL_CHILDREN, _spawn_capacity.limit)
+
+
+def reserve_inline_child(check_cancel):
+    return _spawn_capacity.reserve(1, check_cancel)
 
 
 def run_spawn_group(calls, offset, invoke, check_cancel=None):
     """A group has already been bounded by the turn executor. Join before returning receipts."""
+    ready = Event()
+    dispatched = False
+
     def run(lane, call):
+        ready.wait()
+        if not dispatched:
+            return  # submit() can enqueue before failing to start a worker.
         from .request_timing import coding_request, coding_requests
         spawn_lane.set(lane)
         coding = coding_request.get()
@@ -88,11 +134,22 @@ def run_spawn_group(calls, offset, invoke, check_cancel=None):
                 return invoke(call.name, call.args, tool_call_id=call.id, parallel_child=True)
         return invoke(call.name, call.args, tool_call_id=call.id, parallel_child=True)
 
-    with _spawn_capacity.reserve(len(calls), check_cancel), ThreadPoolExecutor(
-            max_workers=len(calls), thread_name_prefix='revon-child') as workers:
-        futures = [workers.submit(copy_context().run, run, offset + i, call)
-                   for i, call in enumerate(calls, start=1)]
-        return [future.result() for future in futures]
+    capacity = _spawn_capacity
+    with capacity.reserve(len(calls), check_cancel):
+        futures = []
+        try:
+            try:
+                for i, call in enumerate(calls, start=1):
+                    futures.append(capacity.workers.submit(copy_context().run, run, offset + i, call))
+                dispatched = True
+            finally:
+                ready.set()
+            return [future.result() for future in futures]
+        except BaseException:
+            # Even an exception during dispatch or collection must join already
+            # submitted siblings before capacity, session and receipt ownership return.
+            wait(futures)
+            raise
 
 
 def reserve_spawn(budget: list[int]) -> int | None:

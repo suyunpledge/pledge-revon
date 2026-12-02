@@ -1,10 +1,12 @@
 """Overlapping Agent runs, their persisted continuations, and worker attempt budgets."""
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 import json
 from pathlib import Path
 import sys
 import tempfile
 from threading import Barrier, Event, Lock
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -183,6 +185,142 @@ class AgentConcurrencyTests(unittest.TestCase):
                 self.assertEqual(first.result(timeout=5).text, 'Owner finished.')
         self.assertEqual(capacity.free, capacity.limit)
         self.assertFalse(capacity.waiters)
+
+    def test_failed_group_drains_its_sibling_before_worker_and_context_reuse(self):
+        from . import subagent
+        capacity = subagent._SpawnCapacity(2)
+        self.addCleanup(capacity.workers.shutdown)
+        scope = ContextVar('fixture_owner')
+        holding, release, queued = Event(), Event(), Event()
+        calls = [SimpleNamespace(name='spawn_subagent', id=i, args={}) for i in ('a', 'b')]
+
+        def invoke(_name, _args, *, tool_call_id, parallel_child):
+            if scope.get() == 'first':
+                if tool_call_id == 'a':
+                    raise RuntimeError('first child failed')
+                holding.set()
+                self.assertTrue(release.wait(6))
+            return scope.get(), tool_call_id, subagent.spawn_lane.get()
+
+        def run(owner, check=None):
+            scope.set(owner)
+            return subagent.run_spawn_group(calls, 0, invoke, check)
+
+        with patch.object(subagent, '_spawn_capacity', capacity), ThreadPoolExecutor(2) as parents:
+            first = parents.submit(run, 'first')
+            try:
+                self.assertTrue(holding.wait(3))
+                second = parents.submit(run, 'second', queued.set)
+                self.assertTrue(queued.wait(3))
+                self.assertEqual(capacity.free, 0)
+                self.assertFalse(first.done())
+                self.assertFalse(second.done())
+            finally:
+                release.set()
+            with self.assertRaisesRegex(RuntimeError, 'first child failed'):
+                first.result(3)
+            self.assertEqual(second.result(3), [('second', 'a', 1), ('second', 'b', 2)])
+        self.assertEqual(capacity.free, 2)
+
+    def test_thread_start_failure_cannot_execute_a_previous_groups_queued_work(self):
+        from . import subagent
+        for failed_start in (1, 2):
+            with self.subTest(failed_start=failed_start):
+                capacity = subagent._SpawnCapacity(2)
+                self.addCleanup(capacity.workers.shutdown)
+                created = 0
+                original = capacity.workers._adjust_thread_count
+                def start():
+                    nonlocal created
+                    created += 1
+                    if created == failed_start:
+                        raise RuntimeError('cannot start thread')
+                    original()
+                def call(identifier):
+                    return SimpleNamespace(name='spawn_subagent', args={}, id=identifier)
+                seen = []
+                def invoke(_name, _args, *, tool_call_id, parallel_child):
+                    seen.append(tool_call_id)
+                with patch.object(subagent, '_spawn_capacity', capacity):
+                    with patch.object(capacity.workers, '_adjust_thread_count', start):
+                        with self.assertRaisesRegex(RuntimeError, 'cannot start thread'):
+                            subagent.run_spawn_group([call('old-1'), call('old-2')], 0, invoke)
+                    self.assertEqual(capacity.free, 2)
+                    subagent.run_spawn_group([call('new')], 0, invoke)
+                    self.assertEqual(seen, ['new'])
+
+    def test_single_delegation_shares_capacity_and_small_limits_split_batches(self):
+        from . import subagent
+        with patch.dict('os.environ', REVON_SUBAGENT_WORKERS='1'):
+            capacity = subagent._new_spawn_capacity()
+        self.addCleanup(capacity.workers.shutdown)
+        owner_entered, release, queued = Event(), Event(), Event()
+        def hold():
+            owner_entered.set()
+            self.assertTrue(release.wait(6))
+            return 'done'
+        owner = self.agent('single', Router(native_children('one'), 'owner finished'),
+                           child_router_factory=lambda *_: Router(hold))
+        waiting = self.agent('batch', Router(native_children('first', 'second'), 'batch finished'),
+                             child_router_factory=lambda *_: Router('ok'))
+        check = waiting._check_cancel
+        def watch():
+            check()
+            if capacity.waiters:
+                queued.set()
+        with patch.object(subagent, '_spawn_capacity', capacity), patch.object(waiting, '_check_cancel', watch):
+            with ThreadPoolExecutor(2) as parents:
+                first = parents.submit(owner.run, 'delegate one')
+                try:
+                    self.assertTrue(owner_entered.wait(5))
+                    second = parents.submit(waiting.run, 'delegate two')
+                    self.assertTrue(queued.wait(5))
+                    self.assertEqual(capacity.free, 0)
+                    self.assertFalse(second.done())
+                finally:
+                    release.set()
+                self.assertEqual(first.result(6).text, 'owner finished')
+                self.assertEqual(second.result(6).text, 'batch finished')
+        self.assertEqual(capacity.free, 1)
+
+    def test_cancelled_head_hands_available_slots_to_the_next_parent(self):
+        from . import subagent
+        capacity = subagent._SpawnCapacity(2)
+        self.addCleanup(capacity.workers.shutdown)
+        first_waits, second_waits, cancel = Event(), Event(), Event()
+        def check():
+            first_waits.set()
+            if cancel.is_set():
+                raise RuntimeError('cancelled')
+        def acquire(count, check_cancel):
+            with capacity.reserve(count, check_cancel):
+                return count
+        with ThreadPoolExecutor(2) as parents, capacity.reserve(1, None):
+            first = parents.submit(acquire, 2, check)
+            self.assertTrue(first_waits.wait(3))
+            second = parents.submit(acquire, 1, second_waits.set)
+            self.assertTrue(second_waits.wait(3))
+            self.assertFalse(second.done())
+            cancel.set()
+            with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+                first.result(3)
+            self.assertEqual(second.result(3), 1)
+        self.assertEqual(capacity.free, 2)
+
+    def test_forked_root_does_not_inherit_the_parents_worker_lane(self):
+        from . import subagent
+        tag = subagent.spawn_lane.set(3)
+        try:
+            previous = subagent._spawn_capacity
+            with patch.object(subagent, '_spawn_capacity', previous), patch.object(subagent, '_budget_lock'):
+                subagent._after_fork()
+                current = subagent._spawn_capacity
+                self.addCleanup(current.workers.shutdown)
+                self.assertIsNot(current, previous)
+                self.assertEqual(subagent.spawn_lane.get(), 0)
+                self.assertEqual(current.free, current.limit)
+        finally:
+            subagent.spawn_lane.reset(tag)
 
     def test_native_delegations_overlap_keep_wire_order_and_isolate_child_failure(self):
         together = Barrier(3)

@@ -563,7 +563,9 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                 progress('wait', waiting if not attempt else waiting + f'（重试 {attempt}）')
 
             def stream_progress(kind, detail):
-                if kind == 'packet':
+                if kind in ('queue', 'admitted'):
+                    stage(kind, detail)
+                elif kind == 'packet':
                     stage('packet', '已收到首包，模型正在生成' + (' · ' + detail if detail else ''))
                 elif kind == 'reasoning':
                     stage('reasoning', '模型正在思考')

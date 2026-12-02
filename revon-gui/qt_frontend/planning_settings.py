@@ -17,7 +17,8 @@ def _planner_client(home, rows, pair, client, cancel):
         return client
     secrets = secret_store.load(path=home / 'secrets.json', strict=True)
     env = {**os.environ, **secret_store.env_for(secrets)}
-    planner = PhaseClient(rows, pair, env, client.secret_scope, cancel, history_home=home)
+    planner = PhaseClient(rows, pair, env, client.secret_scope, cancel, history_home=home,
+                          gateway_url=getattr(client, 'base_url', None))
     apply_planning_key(home, pair, planner.router, secrets=secrets)
     return planner
 

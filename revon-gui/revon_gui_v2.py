@@ -8386,7 +8386,8 @@ class RevonGuiApp:
                         planner = client
                         if planning_model:
                             from phase_client import PhaseClient
-                            planner = PhaseClient(phase_rows, planning_model, phase_env, phase_scope, cancel_event)
+                            planner = PhaseClient(phase_rows, planning_model, phase_env, phase_scope, cancel_event,
+                                                  gateway_url=getattr(client, 'base_url', None))
                         plan, plan_usage = planner.plan_task(messages, planning, model=model,
                                                            cancel_event=cancel_event)
                         if cancel_event.is_set():
@@ -8689,7 +8690,8 @@ class RevonGuiApp:
                 reviewer = client
                 if selection:
                     from phase_client import PhaseClient
-                    reviewer = PhaseClient(rows, selection, environment, scope, cancel)
+                    reviewer = PhaseClient(rows, selection, environment, scope, cancel,
+                                           gateway_url=getattr(client, 'base_url', None))
                 result = reviewer.review_code(code, model=model, cancel_event=cancel)
                 if cancel.is_set(): raise GenerationCancelled('stopped')
                 from revon.session import Session

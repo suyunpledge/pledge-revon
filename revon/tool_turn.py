@@ -4,6 +4,7 @@ Like Loom's kernel/environment boundary, this layer consumes normalized calls.
 It neither parses provider messages nor grants permissions or retries actions.
 """
 from __future__ import annotations
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any, Callable, TYPE_CHECKING
@@ -26,20 +27,21 @@ def execute_turn(calls, *, native: bool, wire: str, steps: list[Step],
                  emit: Callable, offloader, guard, supervisor_row: Callable,
                  parallel_children: bool = False, check_cancel: Callable | None = None) -> TurnResult:
     """Record wire-order receipts; drain dispatched children before stopping a turn."""
-    from .subagent import MAX_PARALLEL_CHILDREN, run_spawn_group, spawn_lane
+    from .subagent import reserve_inline_child, run_spawn_group, spawn_group_size, spawn_lane
     turn = TurnResult()
     fan_out = (parallel_children and not spawn_lane.get() and native and len(calls) > 1
                and all(call.name == 'spawn_subagent' for call in calls))
 
     group_results = []
+    group_size = spawn_group_size() if fan_out else 1
     for index, call in enumerate(calls):
         timing = {}
         if fan_out:
-            slot = index % MAX_PARALLEL_CHILDREN
+            slot = index % group_size
             if slot == 0:
                 if turn.stopped:
                     break
-                group = calls[index:index + MAX_PARALLEL_CHILDREN]
+                group = calls[index:index + group_size]
                 start = perf_counter()
                 group_results = run_spawn_group(group, index, invoke, check_cancel)
                 # Emit the joined wall time once, on the first receipt for this group.
@@ -50,8 +52,13 @@ def execute_turn(calls, *, native: bool, wire: str, steps: list[Step],
             if turn.stopped:
                 break
             start = perf_counter()
-            result = (invoke(call.name, call.args, tool_call_id=call.id or '') if native
-                      else invoke(call.name, call.args))
+            # A solitary root delegation runs inline but shares the same admission
+            # limit. Descendants run on their parent's slot to avoid nested waits.
+            admission = (reserve_inline_child(check_cancel) if parallel_children
+                         and call.name == 'spawn_subagent' and not spawn_lane.get() else nullcontext())
+            with admission:
+                result = (invoke(call.name, call.args, tool_call_id=call.id or '') if native
+                          else invoke(call.name, call.args))
             timing['host_execution_ms'] = round((perf_counter() - start) * 1000, 3)
         step = Step(index=len(steps) + 1, tool=call.name, args=call.args,
                     note=f"native/{wire} id={call.id or '-'}" if native else '')
