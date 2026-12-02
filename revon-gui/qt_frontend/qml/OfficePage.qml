@@ -111,7 +111,7 @@ Item {
     }
     Connections {
         target: controller
-        function onChanged() { if (page.visible) bridge.agentStatus(controller.busy ? controller.status : controller.error || "") }
+        function onStatusChanged() { if (page.visible) bridge.agentStatus(controller.busy ? controller.status : controller.error || "") }
     }
     FileDialog {
         id: picker

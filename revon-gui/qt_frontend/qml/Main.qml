@@ -761,9 +761,8 @@ ApplicationWindow {
                         GlassButton {
                             id: effortButton
                             objectName: "effortButton"
-                            readonly property var names: ({off: "默认", low: "轻量", medium: "标准", high: "深入", contemplate: "沉思"})
                             material: window.material; glyph: "gauge"
-                            text: (window.columnWidth > 520 ? "思考 · " : "") + names[controller.effectiveReasoning]
+                            text: (window.columnWidth > 520 ? "思考 · " : "") + controller.effectiveReasoningLabel
                             selected: effortPicker.opened
                             readonly property bool contemplating: controller.effectiveReasoning === "contemplate"
                             ink: controller.reasoningSupported || contemplating ? "#dce3ec" : Theme.textMuted

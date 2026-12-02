@@ -53,6 +53,42 @@ class RenderingTests(unittest.TestCase):
         self.temp.cleanup()
         self.assertFalse(self.warnings, self.warnings)
 
+    def test_worker_updates_only_the_timeline_status_and_usage_bindings(self):
+        from revon_client import ChatMessage
+        owner = self.controller
+        owner._history = [ChatMessage("user", "Test the retry status")]
+        owner._reply_index = 0
+        owner._connected = True
+        owner._busy = True
+        owner.messages.reset([{"roleName": "assistant", "textContent": "", "state": "streaming"}])
+        owner.changed.emit()
+        self.window.showMinimized()
+        QTest.qWait(20)
+        notifications = []
+        owner.changed.connect(lambda: notifications.append("view"))
+        owner.statusChanged.connect(lambda: notifications.append("status"))
+        owner.turnUsageChanged.connect(lambda: notifications.append("usage"))
+        generation = owner._generation
+        label = "正在重试请求"
+        for kind, data in (("timeline", ("retry", label, 1500)), ("status", label),
+                           ("usage", (0, {"requests": 1, "inputReports": 1, "input": 53}))):
+            owner._events.message.emit(kind, (generation, data))
+        QTest.qWait(30)
+        self.assertEqual(notifications, ["status", "usage"])
+        self.assertEqual(owner.messages.rows[0]["steps"][-1]["phase"], "retry")
+        self.window.showNormal()
+        QTest.qWait(20)
+        status = self.window.findChild(QObject, "turnStatusText")
+        footer = self.window.findChild(QObject, "chatUsageFooter")
+        self.assertIn(label, status.property("text"))
+        self.assertIn("53", footer.property("text"))
+        # A session transition still invalidates both properties.
+        owner._busy = False
+        owner.newSession()
+        QTest.qWait(20)
+        self.assertNotIn(label, status.property("text"))
+        self.assertNotIn("53", footer.property("text"))
+
     def test_hidden_transcript_skips_streamed_drafts_and_restores_latest_markdown(self):
         messages = self.controller.messages
         messages.reset([{"roleName": "assistant", "textContent": "Initial", "state": "streaming"}])

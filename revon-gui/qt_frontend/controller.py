@@ -18,6 +18,7 @@ from revon_client import ChatMessage, RevonGatewayClient, GenerationCancelled
 from interaction_model import ATTACHMENT_HEADER, MAX_CONTEXT_CHARS, compose_prompt, read_attachment
 from revon.secrets import redact
 from .conversation import preview_receipt
+from .effort import LABELS as EFFORT_LABELS
 from .store import SessionStore
 from .tool_settings import WorkToolSettings
 from .planning_settings import PlanningSettings, make_plan
@@ -129,6 +130,8 @@ class _StreamBatch:
 
 class ChatController(QObject):
     changed = Signal()
+    statusChanged = Signal()
+    turnUsageChanged = Signal()
     draftChanged = Signal()
     streamAdvanced = Signal()
     focusComposer = Signal()
@@ -142,6 +145,10 @@ class ChatController(QObject):
 
     def __init__(self, home, *, demo=False, client_factory=RevonGatewayClient, parent=None):
         super().__init__(parent)
+        # Session switches replace the whole view. Worker progress invalidates
+        # only the property it changed, even when several runs finish together.
+        self.changed.connect(self.statusChanged)
+        self.changed.connect(self.turnUsageChanged)
         self.store = SessionStore(home)
         self.demo = demo
         self.factory = client_factory
@@ -244,10 +251,10 @@ class ChatController(QObject):
     connected = Property(bool, lambda self: self._connected, notify=changed)
     canRetry = Property(bool, lambda self: self.connected and not self.busy and bool(self._history)
                         and self._history[-1].role == 'user', notify=changed)
-    status = Property(str, lambda self: self._status, notify=changed)
+    status = Property(str, lambda self: self._status, notify=statusChanged)
     error = Property(str, lambda self: self._error, notify=changed)
     model = Property(str, lambda self: self._model, notify=changed)
-    @Property('QVariantMap', notify=changed)
+    @Property('QVariantMap', notify=turnUsageChanged)
     def turnUsage(self):
         from .turn_usage import context_limit, saved
         last = next((m for m in reversed(self._history) if m.role == 'user'), None)
@@ -275,6 +282,7 @@ class ChatController(QObject):
     reasoningSupported = Property(bool, lambda self: self._effort_info()['supported'], notify=changed)
     reasoningHint = Property(str, lambda self: self._effort_info()['hint'], notify=changed)
     effectiveReasoning = Property(str, lambda self: self._effective_reasoning(), notify=changed)
+    effectiveReasoningLabel = Property(str, lambda self: EFFORT_LABELS[self._effective_reasoning()], notify=changed)
     gateway = Property(str, lambda self: self._gateway, notify=changed)
     material = Property(float, lambda self: self._material, notify=changed)
     reduceMotion = Property(bool, lambda self: self._reduce_motion, notify=changed)
@@ -1294,7 +1302,7 @@ class ChatController(QObject):
             index, summary = value
             self._history[index].turn_usage = summary
             if not self._detached:
-                self.changed.emit()
+                self.turnUsageChanged.emit()
             return
         if kind == 'todos':
             index, items, plan = value
@@ -1330,12 +1338,10 @@ class ChatController(QObject):
             steps = self._finish_step(elapsed)
             steps.append({'phase': phase, 'label': label, 'at': elapsed, 'ms': -1})
             self._messages.update(self._reply_index, steps=steps[-128:])
-            self._status = label
-            self.changed.emit()
+            self._set_run_status(label)
             return
         if kind == 'status':
-            self._status = value
-            self.changed.emit()
+            self._set_run_status(value)
             return
         if kind == 'next_round':
             self._stream_timer.stop()
@@ -1378,6 +1384,11 @@ class ChatController(QObject):
         self._changes.finish()
         self.changed.emit()
         self.streamAdvanced.emit()
+
+    def _set_run_status(self, value):
+        if value != self._status:
+            self._status = value
+            self.statusChanged.emit()
 
     @Slot(result=int)
     def turnElapsedMs(self):
