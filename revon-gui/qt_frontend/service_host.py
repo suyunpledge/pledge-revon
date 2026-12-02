@@ -39,6 +39,7 @@ class ServiceHost:
         self.cancel = threading.Event()
         self.lock, self.out_lock = threading.RLock(), threading.Lock()
         self.waiters = {}
+        self.decision_waiters = {}
         self.active_call = ''
         self.worker = None
         self.pending_model = None
@@ -137,6 +138,27 @@ class ServiceHost:
         finally:
             self.waiters.pop(identifier, None)
             self.emit('approval_closed', id=identifier)
+
+    def ask_question(self, question, options):
+        identifier = uuid.uuid4().hex
+        done = threading.Event()
+        waiter = {'done': done, 'answer': None}
+        with self.lock:
+            cancel = self.cancel
+            if cancel.is_set() or self.closed.is_set():
+                return None
+            self.decision_waiters[identifier] = waiter
+        try:
+            self.emit('decision_question', id=identifier, question=question, options=options,
+                      context=f'Code · {self.workspace.name}')
+            while not done.wait(.1):
+                if cancel.is_set() or self.closed.is_set():
+                    return None
+            return None if cancel.is_set() or self.closed.is_set() else waiter['answer']
+        finally:
+            with self.lock:
+                self.decision_waiters.pop(identifier, None)
+            self.emit('decision_finished', id=identifier)
 
     def navigate(self, row):
         if self.closed.is_set():
@@ -268,6 +290,17 @@ class ServiceHost:
                         self.pages.computer.settings_changed()
                         self.publish_tools()
             self.emit('permission', profile=self.profile)
+        elif command == 'decision_answer':
+            identifier, answer = row.get('id'), row.get('answer')
+            if not isinstance(identifier, str) or 'answer' not in row:
+                return
+            if answer is not None and (not isinstance(answer, str) or not 1 <= len(answer.strip()) <= 4000):
+                return
+            with self.lock:
+                waiter = self.decision_waiters.get(identifier)
+                if waiter and not waiter['done'].is_set():
+                    waiter['answer'] = answer
+                    waiter['done'].set()
         elif command == 'approval':
             waiter = self.waiters.get(row.get('id'))
             if waiter:

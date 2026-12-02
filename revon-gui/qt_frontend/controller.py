@@ -147,6 +147,7 @@ class ChatController(QObject):
         self.factory = client_factory
         self.work_context = None
         self.work_environment = None
+        self.decisions = None
         self.workspace_path = None
         self._output_files, self._output_workspace = [], ''
         self.active_provider = None
@@ -1039,6 +1040,9 @@ class ChatController(QObject):
         home = self.store.home
         thought = ['']
         session_id = self._sid
+        decisions = self.decisions
+        decision_mode = decisions.mode if decisions is not None else None
+        decision_context = self._title
         turn_start = self._turn_start
         from .conversation import MAX_TURNS
         try:
@@ -1101,6 +1105,31 @@ class ChatController(QObject):
                 from revon.todos import from_plan
                 rows = load_user_layer(self.store.home)
                 level, pair = planning_selection(rows)
+
+                def on_question(arguments, history, cancel):
+                    from revon.decisions import DecisionCancelled, resolve_decision
+                    from .planning_settings import decide_for_task, recent_user_requests
+                    if cancel.is_set():
+                        raise GenerationCancelled('已停止决策')
+                    if decision_mode == 'user':
+                        update_status('等待你回答问题…')
+                    else:
+                        progress('decision', '正在决策 · ' + (pair[1] if pair else model_title))
+                    try:
+                        result = resolve_decision(arguments, mode=decision_mode,
+                            task=messages[task_index].user_text if messages[task_index].user_text is not None else task,
+                            recent_requests=recent_user_requests(history[:task_index]) if decision_mode == 'auto' else (),
+                            ask_user=lambda q, opts: decisions.ask(q, opts, cancel, context=decision_context),
+                            ask_model=lambda prompt: decide_for_task(home, rows, pair, client, prompt, model,
+                                cancel, lambda usage: record_usage(usage, executor=False)))
+                    except DecisionCancelled:
+                        cancel.set()
+                        raise GenerationCancelled('已取消回答') from None
+                    if cancel.is_set():
+                        raise GenerationCancelled('已停止决策')
+                    update_status('正在生成…')
+                    return result
+
                 level = messages[task_index].requested_planning or level
                 if level != 'none' and messages[task_index].task_plan is None:
                     progress('planning', '正在规划 · ' + (pair[1] if pair else model_title))
@@ -1139,6 +1168,7 @@ class ChatController(QObject):
                     chat_mcp=chat_connection, enter_work=enter_work if chat_mode else None,
                     max_turns=max_turns, attachment_folder=self.store.folder, progress=progress,
                     on_todos=show_todos if authorize is not None else None,
+                    on_question=on_question if decisions is not None else None,
                     resuming=resuming, direct_svg=direct_svg and messages[task_index].task_plan is None,
                     on_usage=record_usage,
                     chunk=chunk,

@@ -51,6 +51,7 @@ class ChatMessage:
     turn_usage: dict | None = None
     work_checks: dict | None = None  # Host-side acceptance receipts; never serialized onto the wire.
     work_pngs: dict | None = None  # Local attachment references and source names.
+    decision_state: str = ''  # Desktop-owned tool reply marker; never sent to the model.
 
     def to_dict(self, secret_scope=None) -> dict:
         d: dict = {"role": self.role, "content": self.content}
@@ -66,6 +67,8 @@ class ChatMessage:
 
     def to_session_dict(self) -> dict:
         data = self.to_dict()
+        if self.role == 'tool' and self.tool_call_id and self.decision_state in ('pending', 'answered'):
+            data['decision_state'] = self.decision_state
         if self.role == 'user' and self.work_pngs:
             data['work_pngs'] = redact(self.work_pngs)
         if self.role == "user" and self.work_checks:
@@ -112,6 +115,8 @@ class ChatMessage:
                 pass
         return cls(data["role"], data["content"], tool_calls=data.get("tool_calls"),
                    tool_call_id=str(data.get("tool_call_id") or ""),
+                   decision_state=data['decision_state'] if data['role'] == 'tool' and data.get('tool_call_id')
+                       and data.get('decision_state') in ('pending', 'answered') else '',
                    reasoning_content=str(data.get("reasoning_content") or ""),
                    user_text=text, attachment_names=names,
                    work_pngs={k: v for k, v in data['work_pngs'].items() if isinstance(v, str)}

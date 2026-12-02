@@ -88,6 +88,50 @@ class WorkbenchTests(unittest.TestCase):
         self.temp.cleanup()
         self.assertFalse(self.warnings, self.warnings)
 
+    def test_decision_picker_and_queued_answers_use_the_matching_question(self):
+        def item(name):
+            return visual_item(self.window.contentItem(), name)
+        def click(name):
+            control = item(name)
+            self.assertIsNotNone(control, name)
+            QMetaObject.invokeMethod(control, 'click')
+            APP.processEvents()
+
+        choices = self.window.findChild(QObject, 'glassOptions')
+        QMetaObject.invokeMethod(choices, 'open')
+        click('chatDecisionMode')
+        click('decisionMode_user')
+        self.assertEqual(self.workbench.decisions.mode, 'user')
+        sent = []
+        self.workbench._send = sent.append
+        receive = self.workbench._receive
+        receive({'event': 'decision_question', 'id': 'a', 'question': '第一步选哪个？', 'options': ['甲', '乙']})
+        until(lambda: item('decisionOption1'))
+        click('decisionOption1')
+        editor = item('decisionAnswerText')
+        self.assertEqual(editor.property('text'), '乙')
+        receive({'event': 'decision_question', 'id': 'b', 'question': '第二步怎么做？'})
+        self.assertEqual(editor.property('text'), '乙')
+        editor.setProperty('text', '🐟' * 4000)
+        self.assertTrue(item('sendDecisionAnswer').isEnabled())
+        editor.setProperty('text', 'A' * 4001)
+        self.assertFalse(item('sendDecisionAnswer').isEnabled())
+        editor.setProperty('text', '先做乙，再看结果')
+        click('sendDecisionAnswer')
+        self.assertEqual(editor.property('text'), '')
+        self.assertEqual(item('decisionQuestionText').property('text'), '第二步怎么做？')
+        click('cancelDecision')
+        self.assertEqual(sent, [{'command': 'decision_answer', 'id': 'a', 'answer': '先做乙，再看结果'},
+                                {'command': 'decision_answer', 'id': 'b', 'answer': None}])
+        receive({'event': 'navigate', 'page': 'development'})
+        until(lambda: item('codeSettingsButton'))
+        click('codeSettingsButton')
+        click('codeDecisionMode')
+        self.assertTrue(item('decisionMode_user').property('selected'))
+        click('decisionMode_auto')
+        self.assertEqual(self.workbench.decisions.mode, 'auto')
+
+
     def test_office_and_browser_share_the_side_panel(self):
         office = lambda: self.window.findChild(QObject, 'officeWebView')
         self.workbench.showSideTool('office')

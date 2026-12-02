@@ -82,6 +82,7 @@ def main(argv=None):
         controller.turn_limit = lambda: turn_limit(args.home, controller.templates.active())
     preview_home = tempfile.TemporaryDirectory(prefix='revon-workbench-preview-', ignore_cleanup_errors=True) if args.demo else None
     workbench = WorkbenchController(Path(preview_home.name) if preview_home else args.home, demo=args.demo)
+    controller.decisions = workbench.decisions
     workbench._input_busy = lambda: controller.anyBusy
     from .permissions import authorize, tool_available
     def tool_authorizer():

@@ -6,11 +6,13 @@ Item {
     id: pane
     objectName: "codingGlassPanel"
     required property var material
+    property bool decisionDialogOpen: false
     readonly property var stateData: workbench.coding
     PageSnapshot { id: project; pageKey: "development" }
     property string tab: "chat"
     signal permissionRequested()
     signal plannerKeyRequested()
+    signal decisionModeRequested()
     readonly property var planningModes: [
         {value: "none", label: "直接回答"}, {value: "low", label: "简要规划"},
         {value: "medium", label: "标准规划"}, {value: "high", label: "深入规划"}
@@ -23,7 +25,7 @@ Item {
     function run(action, value = "") { workbench.codingAction(action, value) }
     function modelOption(value) { return pane.stateData.modelChoices?.[value]?.label || "继承配置" }
     function focusComposer() {
-        if (visible) {
+        if (visible && !decisionDialogOpen) {
             composer.editor.forceActiveFocus()
             composer.refreshInputMethod()
         }
@@ -48,7 +50,7 @@ Item {
             Item { Layout.fillWidth: true }
             GlassButton { material: pane.material; glyph: "square-pen"; tip: "新对话"; quiet: true; enabled: !pane.stateData.busy; onClicked: { pane.tab = "chat"; pane.run("new") } }
             GlassButton { material: pane.material; glyph: "clock-3"; tip: "历史对话"; quiet: true; enabled: !pane.stateData.busy; onClicked: pane.run("history") }
-            GlassButton { material: pane.material; glyph: "sliders-horizontal"; tip: "Coding 选项"; selected: choices.opened; onClicked: choices.showChoices("settings") }
+            GlassButton { objectName: "codeSettingsButton"; material: pane.material; glyph: "sliders-horizontal"; tip: "Coding 选项"; selected: choices.opened; onClicked: choices.showChoices("settings") }
         }
         RowLayout {
             Layout.fillWidth: true
@@ -278,16 +280,19 @@ Item {
                 : choices.kind === "roleModel" ? (pane.stateData.models || []).map(m => ({
                     label: pane.modelOption(m), value: choices.roleModel + "\n" + m, action: "roleModel",
                     selected: (pane.stateData.roleModels || {})[choices.roleModel] === m}))
-                : [{label:"事前规划", submenu:"planning"}, {label:"执行模型", submenu:"model"}, {label:"规划模型", submenu:"planner"},
+                : [{label:"任务决策 · " + workbench.decisions.modeLabel, action:"decisionMode"},
+                   {label:"事前规划", submenu:"planning"}, {label:"执行模型", submenu:"model"}, {label:"规划模型", submenu:"planner"},
                    ...(controller.planning.endpoint && !controller.isDemo ? [{label:"独立规划密钥", action:"plannerKey"}] : []), {label:"任务角色", submenu:"role"},
                    {label:pane.stateData.simple ? "切换到专业视图" : "切换到简洁视图", action:"density"},
                    {label:"复审", action:"review"}, {label:"运行测试", action:"tests"}, {label:"重试任务", action:"retry"},
                    {label:"创建子 Agent", action:"delegate"}, {label:"模型角色设置", submenu:"roles"}, {label:"审批记录", action:"approvals"}]
             delegate: GlassButton {
                 required property var modelData
+                objectName: modelData.action === "decisionMode" ? "codeDecisionMode" : ""
                 material: pane.material; width: optionList.width - (optionList.ScrollBar.vertical.visible ? optionList.ScrollBar.vertical.width + 2 : 0); height: 37
                 text: modelData.label; maximumTextWidth: width - 52; tip: text
                 selected: !!modelData.selected
+                enabled: modelData.action !== "decisionMode" || (!controller.busy && !workbench.busy)
                 glyph: modelData.submenu ? "chevron-right" : modelData.selected ? "check" : ""
                 onClicked: {
                     if (modelData.submenu) {
@@ -300,6 +305,7 @@ Item {
                         if (modelData.value === "auto") choices.close()
                     }
                     else if (modelData.action === "plannerKey") { choices.close(); pane.plannerKeyRequested() }
+                    else if (modelData.action === "decisionMode") { choices.close(); pane.decisionModeRequested() }
                     else { pane.run(modelData.action, modelData.value || ""); choices.close() }
                 }
             }

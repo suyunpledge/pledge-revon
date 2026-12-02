@@ -9,14 +9,14 @@ from revon.artifacts import summary as artifact_summary
 
 from revon.execution_guard import ExecutionGuard
 from revon.planning import task_planning_level
-from revon import todos
+from revon import decisions, todos
 from revon.secrets import redact
 from revon_client import ChatMessage, CompletionResult, GatewayError, GenerationCancelled, ModelStreamInterrupted, call_gateway_tool
 from work_tools import prepare_calls, invoke
 from revon.toolwire import visual_message
 from revon.tools import rank_tool_matches
 from .visual_tools import REFERENCE
-from . import productivity_tools, work_acceptance as acceptance
+from . import productivity_tools, question_turn, work_acceptance as acceptance
 
 
 TOOL_LABELS = {
@@ -36,7 +36,7 @@ TOOL_LABELS = {
     'office_apply': '提交办公编辑', 'office_export': '导出办公文件',
     'view_image': '查看图片', 'office_render': '渲染办公页面', 'read_pdf': '阅读 PDF',
     'run_check': '运行项目验证', 'enter_work': '切换至 Work',
-    'update_todos': '更新待办清单',
+    'update_todos': '更新待办清单', decisions.NAME: '提问与决策',
     'computer_observe': '读取窗口控件', 'computer_screenshot': '截取窗口画面',
     'computer_vision': '分析窗口画面', 'computer_click': '窗口鼠标操作',
     'computer_type': '输入文字', 'computer_key': '发送按键', 'computer_act': '操作后台控件',
@@ -111,7 +111,7 @@ TOOL_CONTEXT = ('需要工具时，通过本轮提供的函数接口调用最匹
                 '已经有成功的文件回执时，沿用该附件并继续剩余步骤。'
                 '单行读取结果的行号在元数据中，引用原文时保留内容本身。')
 MEDIA_CONTEXT = ('生成图片或视频前，把用户原话中的硬性要求和你自行补充的创作细节分开。'
-                 '先核对各项要求是否兼容（例如宽高比要与像素宽高相符）。有冲突就直接回复一个让用户二选一的问题，'
+                 '先核对各项要求是否兼容（例如宽高比要与像素宽高相符）。有冲突先用提问工具确认取舍，无法调用时在回复中询问，'
                  '本轮不调用生成工具。要求兼容则直接生成。VisFunc 只核验用户指定的约束。'
                  '例如用户只要求 A 在 B 上方，objects 中仅填 id、label 和指定的颜色，省略 count；'
                  '即使你决定画一个 A，也只写进 prompt。')
@@ -169,6 +169,15 @@ def preview_receipt(name, response):
     meta = result.get('meta')
     value = result.get('error') or result.get('content') or result.get('result')
     detail = str(redact(value)) if isinstance(value, (str, int, float)) else ''
+    if name == decisions.NAME and result.get('ok') and isinstance(meta, dict):
+        try:
+            answer = json.loads(detail)
+        except ValueError:
+            answer = None
+        if isinstance(answer, dict) and isinstance(answer.get('answer'), str):
+            source = {'user': '用户回答', 'planning_model': '规划模型决策',
+                      'current_model': '当前模型决策'}.get(meta.get('source'), '决策回答')
+            detail = ' · '.join(filter(None, (source, meta.get('model')))) + '\n' + answer['answer']
     if isinstance(meta, dict) and meta.get('policy_source') == 'gateway' and meta.get('error_code') == 'policy_denied':
         detail = (f"网关策略拒绝 · {meta.get('policy_mode')} / {meta.get('sandbox')}，读取范围 {meta.get('read_scope')}。\n"
                   + detail)
@@ -252,7 +261,8 @@ def model_tool_result(name, response, readers=()):
 def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint, status, next_round,
         receipt=None, system_context='', mcp=None, temperature=0.7, tool_filter=None, tools_enabled=True,
         chat_mcp=None, enter_work=None, max_turns=MAX_TURNS, attachment_folder=None, progress=None,
-        on_todos=None, resuming=False, turn_context='', work_environment='', direct_svg=False, on_usage=None):
+        on_todos=None, resuming=False, turn_context='', work_environment='', direct_svg=False,
+        on_usage=None, on_question=None):
     def stage(kind, label):
         if progress is not None:
             progress(kind, label)
@@ -269,7 +279,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             except GatewayError:
                 status('网关未开放工具，正在生成对话…')
         tools = tool_schemas(gateway_tools, local) if authorize is not None else []
-        tools = [row for row in tools if row['function']['name'] not in (ENTER_WORK, UPDATE_TODOS, todos.NAME)]
+        tools = [row for row in tools if row['function']['name'] not in (
+            ENTER_WORK, UPDATE_TODOS, todos.NAME, decisions.NAME, 'keystone_' + decisions.NAME)]
         if tool_filter is not None:
             tools = [row for row in tools if tool_filter(row['function'].get('name'))]
         # Keep the user's selected desktop search engine and function-capable calculator
@@ -281,6 +292,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         tools = [row for row in tools if row['function']['name'] not in duplicates]
         if chat_mode and enter_work is not None:
             tools.append(WORK_HANDOFF)
+        if on_question is not None:
+            tools.append(decisions.SCHEMA)
         if on_todos is not None:
             tools.append({'type': 'function', 'function': {'name': UPDATE_TODOS,
                           'description': TODO_GUIDANCE, 'parameters': todos.SCHEMA}})
@@ -392,6 +405,9 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         for row in tools or ():
             fn = row['function']
             name = fn['name']
+            if name == decisions.NAME:
+                offered.append(row)
+                continue
             visual = mcp_tools.get(name, (None, None))[1] == ('visual', name.removeprefix('keystone_'))
             if checks and checks.get('observe_only') and mcp_tools.get(name, (None, None))[1] not in acceptance.READ_ONLY_OBSERVERS:
                 continue
@@ -412,6 +428,18 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
     # A receipt can change between calls. Freeze the offered schemas for the
     # turn; resolve current file paths at dispatch, just before authorization.
     offered_tools = model_tools()
+
+    def resolve_question(pending):
+        stage('question', '正在等待决策回答')
+        callback = on_question if tools_enabled else None
+        answer = question_turn.resolve(pending, messages, callback, cancel)
+        checkpoint(copy.deepcopy(messages))
+        if receipt is not None:
+            receipt(decisions.NAME, answer)
+        next_round()
+        if guard.observe(decisions.NAME, json.loads(pending[1]['function']['arguments']),
+                         answer['ok'], pending[2].content):
+            raise GatewayError('模型反复提出相同问题，没有取得进展。')
 
     def read_edit_audit(edit):
         paths = {k: edit[k] for k in ('source', 'target', 'mask')}
@@ -459,6 +487,9 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             return finish(CompletionResult(''))
 
     if resuming:
+        pending = question_turn.pending_for_resume(messages)
+        if pending is not None:
+            resolve_question(pending)
         # Check the current artifact before letting the model act on historical
         # receipts. This observation stays local and does not rewrite the prefix.
         edit = checks.get('edit') if checks else None
@@ -588,6 +619,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                               for row in tools or ())
         context = '\n'.join(part for part in (system_context, guidance, TOOL_CONTEXT if tools else '',
                             MEDIA_CONTEXT if media_available else '',
+                            decisions.GUIDANCE if on_question is not None and tools_enabled else '',
                             TODO_GUIDANCE if on_todos and tools else '') if part)
         current = execution_messages()
         if context:
@@ -611,7 +643,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                                + '\n'.join(dict.fromkeys(r['text'] for r in checks['requirements'])))
                 continue
             return finish(result)
-        if authorize is None and enter_work is None and on_todos is None:
+        if authorize is None and enter_work is None and on_todos is None and on_question is None:
             raise GatewayError('当前连接没有工具执行权限。')
         calls = prepare_calls(result.tool_calls, model=getattr(result, 'model', '') or model)
         available = {row['function']['name'] for row in offered_tools or []}
@@ -620,7 +652,9 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             name = function['name']
             if name not in available and f'keystone_{name}' in available:
                 function['name'] = f'keystone_{name}'
-        if (checks and not checks.get('pixel_request') and acceptance.RESTORE in available
+        question = next((c for c in calls if c['function']['name'] == decisions.NAME
+                         and decisions.NAME in available), None)
+        if (question is None and checks and not checks.get('pixel_request') and acceptance.RESTORE in available
                 and any(c['function']['name'] == acceptance.RESTORE for c in calls)):
             # The model can discover a repair from evidence even when the wording
             # is unfamiliar. A proposal cannot grant itself a coordinate or write.
@@ -639,6 +673,11 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         messages.append(ChatMessage('assistant', result.text, tool_calls=calls,
                                     reasoning_content=result.reasoning_content,
                                     responses_replay=getattr(result, 'responses_replay', None)))
+        if question is not None:
+            pending = question_turn.record_pending(messages, question)
+            checkpoint(copy.deepcopy(messages))
+            resolve_question(pending)
+            continue
         stopped, switch_reason = None, ''
         image_review = ''
         office_followup = False

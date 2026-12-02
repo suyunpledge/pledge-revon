@@ -24,6 +24,7 @@ from .model_rows import ModelRows
 from .local_tools import LocalTools
 from .media_models import MediaModels
 from .office_controller import OfficeController
+from .decision_dialogs import DecisionDialogs
 from .store import SessionStore
 
 PAGES = {'chat': 'Work 对话', 'development': 'Coding', 'task': '任务', 'files': '文件与项目',
@@ -69,6 +70,7 @@ class WorkbenchController(QObject):
     def __init__(self, home, *, demo=False, parent=None):
         super().__init__(parent)
         self.home, self.demo = Path(home), demo
+        self._decisions = DecisionDialogs(self.home, self, demo=demo)
         self._mcp = McpCatalog(self.home, self, demo=demo)
         self._search = SearchService(self.home, self, demo=demo)
         self._wallpaper = Wallpaper(self.home, self)
@@ -183,6 +185,7 @@ class WorkbenchController(QObject):
     status = Property(str, lambda s: s._status, notify=changed)
     workspace = Property(str, lambda s: s._workspace, notify=changed)
     office = Property(QObject, lambda s: s._office, constant=True)
+    decisions = Property(QObject, lambda s: s._decisions, constant=True)
     permission = Property(str, lambda s: s._profile, notify=changed)
     permissionLabel = Property(str, lambda s: LABELS[s._profile], notify=changed)
     approvals = Property('QVariantList', lambda s: s._pending, notify=changed)
@@ -657,6 +660,10 @@ class WorkbenchController(QObject):
             self.toggleFiles()
         elif kind == 'permissions':
             self.permissionRequested.emit()
+        elif kind == 'decision_question':
+            self._decisions.from_host(row)
+        elif kind == 'decision_finished':
+            self._decisions.finish_host(row['id'])
         elif kind == 'approval':
             self._pending.append({'id': row['id'], 'title': row['title'], 'detail': row['detail'], 'source': 'host'})
             self.changed.emit()
@@ -707,6 +714,7 @@ class WorkbenchController(QObject):
             self.changed.emit()
 
     def _finished(self, exit_code, exit_status):
+        self._decisions.clear_host()
         self._timeout.stop()
         self._set_native_ready(False)
         self._service_ready = False
@@ -883,6 +891,7 @@ class WorkbenchController(QObject):
 
     def shutdown(self):
         self._closing = True
+        self._decisions.shutdown()
         self._mcp.shutdown()
         self._local_tools.shutdown()
         self._media_models.shutdown()

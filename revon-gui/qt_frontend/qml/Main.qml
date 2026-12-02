@@ -38,7 +38,7 @@ ApplicationWindow {
         if (chatVisible) Qt.callLater(focusWorkComposer)
     }
     function focusWorkComposer() {
-        if (chatVisible && !onboarding.opened && !localToolSetup.opened && !mediaModels.opened && !toolCatalog.opened && !modelEditor.opened) {
+        if (chatVisible && !onboarding.opened && !localToolSetup.opened && !mediaModels.opened && !toolCatalog.opened && !modelEditor.opened && !decisionDialogs.opened) {
             if (!active || !visible || visibility === Window.Minimized) {
                 composerFocusPending = true
                 return
@@ -784,7 +784,7 @@ ApplicationWindow {
                         GlassButton {
                             id: optionsButton
                             material: window.material; glyph: "list-checks"; text: window.columnWidth > 600 ? "规划" : ""
-                            selected: options.opened; tip: "事前规划与外观"; onClicked: options.open()
+                            selected: options.opened; tip: "任务决策、事前规划与外观"; onClicked: options.open()
                         }
                         Item { Layout.fillWidth: true }
                         GlassButton { objectName: "attachButton"; material: window.material; glyph: "paperclip"; quiet: true; tip: "添加文本附件"; enabled: !controller.busy; onClicked: files.open() }
@@ -1036,6 +1036,12 @@ ApplicationWindow {
                 width: optionsScroll.availableWidth
                 spacing: 12
                 Text { text: "对话选项"; color: "#eef1f4"; font.pixelSize: 16; font.weight: Font.DemiBold }
+                GlassButton {
+                    objectName: "chatDecisionMode"; width: parent.width; material: window.material
+                    text: "任务决策 · " + workbench.decisions.modeLabel
+                    leftAligned: true; enabled: !controller.busy && !workbench.busy
+                    onClicked: { options.close(); decisionDialogs.showModes() }
+                }
                 Text { text: "事前规划"; color: Theme.textSecondary; font.pixelSize: 12 }
                 Row {
                     spacing: 7
@@ -1534,7 +1540,9 @@ ApplicationWindow {
         width: Math.max(0, window.codingWidth - 12); height: nativePage.height - 12
         sourceComponent: CodingPanel {
             material: window.material
+            decisionDialogOpen: decisionDialogs.opened
             onPermissionRequested: permissionPopup.open()
+            onDecisionModeRequested: decisionDialogs.showModes()
             onPlannerKeyRequested: plannerKey.open()
             Component.onCompleted: if (visible) Qt.callLater(focusComposer)
         }
@@ -1609,6 +1617,10 @@ ApplicationWindow {
             }
             Text { width: parent.width; text: "沙箱采用 revon 工具与路径限制。权限不替代网站登录和连接器授权。"; wrapMode: Text.Wrap; color: Theme.textMuted; font.pixelSize: Theme.captionSize }
         }
+    }
+    DecisionDialogs {
+        id: decisionDialogs; material: window.material; service: workbench.decisions
+        approvalsPending: workbench.approvals.length > 0
     }
     // Approval: an opaque card over a scrim (content must not bleed through the
     // command being approved), the risky action as the solid primary, and keys that
@@ -1705,10 +1717,10 @@ ApplicationWindow {
             }
         }
     }
-    Shortcut { sequence: "Ctrl+N"; enabled: window.chatVisible && !reviseMessage.opened && !onboarding.opened; onActivated: controller.newSession() }
-    Shortcut { sequence: "Ctrl+K"; enabled: !reviseMessage.opened && !onboarding.opened && !commandPalette.opened; onActivated: window.openPalette("") }
-    Shortcut { sequence: "Ctrl+L"; enabled: !reviseMessage.opened && !onboarding.opened; onActivated: { if (!window.chatVisible) workbench.navigate("chat"); Qt.callLater(window.focusWorkComposer) } }
-    Shortcut { sequence: "Alt+Left"; enabled: !window.chatVisible && !onboarding.opened; onActivated: workbench.navigate("chat") }
+    Shortcut { sequence: "Ctrl+N"; enabled: window.chatVisible && !decisionDialogs.opened && !reviseMessage.opened && !onboarding.opened; onActivated: controller.newSession() }
+    Shortcut { sequence: "Ctrl+K"; enabled: !decisionDialogs.opened && !reviseMessage.opened && !onboarding.opened && !commandPalette.opened; onActivated: window.openPalette("") }
+    Shortcut { sequence: "Ctrl+L"; enabled: !decisionDialogs.opened && !reviseMessage.opened && !onboarding.opened; onActivated: { if (!window.chatVisible) workbench.navigate("chat"); Qt.callLater(window.focusWorkComposer) } }
+    Shortcut { sequence: "Alt+Left"; enabled: !window.chatVisible && !decisionDialogs.opened && !onboarding.opened; onActivated: workbench.navigate("chat") }
     CommandPalette {
         id: commandPalette
         parent: Overlay.overlay
@@ -1745,6 +1757,8 @@ ApplicationWindow {
         add("桌面宠物…", "命令", "sparkles", () => petSettings.open(), "pet desktop 宠物")
         add(workbench.pets.enabled ? "隐藏桌面宠物" : "显示桌面宠物", "命令", "sparkles", () => workbench.pets.toggle(), "pet toggle show hide 宠物")
         add("事前规划与外观", "命令", "sliders-horizontal", () => options.open(), "planning glass appearance 规划")
+        if (!controller.busy && !workbench.busy)
+            add("任务决策", "命令", "list-checks", () => decisionDialogs.showModes(), "decision 自主 用户 提问")
         add("连接与外观", "命令", "settings-2", () => settings.open(), "gateway connection settings")
         add("重新运行首次引导", "命令", "sparkles", () => onboarding.showGuide(), "welcome guide onboarding language")
         const pages = [["task", "任务", "list-checks"], ["files", "文件与项目", "folder"], ["tools", "工具与插件", "blocks"],
@@ -1771,7 +1785,7 @@ ApplicationWindow {
         }
         return out
     }
-    Shortcut { sequence: "Escape"; enabled: controller.busy && workbench.approvals.length === 0 && !options.opened && !settings.opened && !wallpaperSettings.opened && !petSettings.opened && !searchPanel.opened && !modelMenu.opened && !effortPicker.opened && !modelEditor.opened && !onboarding.opened && !localToolSetup.opened && !mediaModels.opened && !toolCatalog.opened; onActivated: controller.stop() }
+    Shortcut { sequence: "Escape"; enabled: controller.busy && !decisionDialogs.opened && workbench.approvals.length === 0 && !options.opened && !settings.opened && !wallpaperSettings.opened && !petSettings.opened && !searchPanel.opened && !modelMenu.opened && !effortPicker.opened && !modelEditor.opened && !onboarding.opened && !localToolSetup.opened && !mediaModels.opened && !toolCatalog.opened; onActivated: controller.stop() }
     Connections {
         target: controller
         function onDraftChanged() { if (editor.text !== controller.draft) editor.text = controller.draft }

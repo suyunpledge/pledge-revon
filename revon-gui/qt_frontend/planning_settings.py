@@ -12,13 +12,18 @@ from phase_client import PhaseClient, apply_planning_key, model_catalog, model_o
 import secret_store
 
 
+def _planner_client(home, rows, pair, client, cancel):
+    if not pair:
+        return client
+    secrets = secret_store.load(path=home / 'secrets.json', strict=True)
+    env = {**os.environ, **secret_store.env_for(secrets)}
+    planner = PhaseClient(rows, pair, env, client.secret_scope, cancel, history_home=home)
+    apply_planning_key(home, pair, planner.router, secrets=secrets)
+    return planner
+
+
 def make_plan(home, rows, pair, client, messages, level, model, cancel, on_usage=None):
-    planner = client
-    if pair:
-        secrets = secret_store.load(path=home / 'secrets.json', strict=True)
-        env = {**os.environ, **secret_store.env_for(secrets)}
-        planner = PhaseClient(rows, pair, env, client.secret_scope, cancel, history_home=home)
-        apply_planning_key(home, pair, planner.router, secrets=secrets)
+    planner = _planner_client(home, rows, pair, client, cancel)
     # Native tool-call blocks from earlier rounds belong to the executor's wire protocol.
     from revon_client import ChatMessage
     history = [ChatMessage(m.role, m.content) for m in messages if m.role in {'user', 'assistant'} and m.content]
@@ -26,6 +31,39 @@ def make_plan(home, rows, pair, client, messages, level, model, cancel, on_usage
     with conversation(getattr(client, 'conversation_id', '') or getattr(client, 'secret_session', '')):
         plan, _ = planner.plan_task(history, level, model=model, cancel_event=cancel, on_usage=on_usage)
     return plan
+
+
+def recent_user_requests(history):
+    previous = []
+    for message in reversed(history):
+        if message.role == 'user':
+            text = message.user_text
+            if text is None and not (message.attachment_names or getattr(message, 'image_keys', ())):
+                text = message.content
+            if isinstance(text, str) and text.strip():
+                previous.append(text)
+                if len(previous) == 3:
+                    break
+    return previous[::-1]
+
+
+def decide_for_task(home, rows, pair, client, messages, model, cancel, on_usage):
+    """Use the selected planning route even when pre-planning is off for this turn."""
+    if pair:
+        planner = _planner_client(home, rows, pair, client, cancel)
+        answer = planner.decide(messages, on_usage)
+        return answer, 'planning_model', pair[1]
+
+    from revon_client import ChatMessage
+    response = client.chat([ChatMessage(**message) for message in messages], model=model,
+                           max_tokens=1024, cancel_event=cancel)
+    on_usage(response.usage or {})
+    choice = ((response.raw or {}).get('choices') or [{}])[0]
+    if response.tool_calls or (choice.get('message') or {}).get('tool_calls'):
+        raise ValueError('决策模型返回了工具调用，请重新回答问题。')
+    if choice.get('finish_reason') in {'length', 'max_tokens'}:
+        raise ValueError('决策模型的回答不完整。')
+    return client.secret_scope.protect_text(response.text), 'current_model', response.model or model
 
 
 class PlanningSettings(QObject):

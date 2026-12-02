@@ -120,6 +120,14 @@ class PhaseClient:
             return plan, usage
         return self._call(request)
 
+    def decide(self, messages, on_usage):
+        result = self._call(lambda: self.router.complete(
+            self.scope.protect(messages), small=False, max_tokens=1024, cancel_event=self.cancel_event))
+        on_usage({'requests': result.requests})
+        if result.tool_calls or result.finish_reason in {'length', 'max_tokens'}:
+            raise ValueError('决策模型须给出完整的文字回答。')
+        return self.scope.protect_text(result.text)
+
     def review_code(self, code, **_kwargs):
         return self._call(lambda: review_code(code, self.scope, self.router))
 

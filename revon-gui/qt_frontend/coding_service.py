@@ -10,6 +10,8 @@ import uuid
 from revon.development.models import ModelSettingsSource
 from revon.development.runtime import DevelopmentRuntime
 from revon.development.state import ModeState
+from revon.decision_tools import code_decision, install as install_decision_tool
+from revon.decisions import decision_mode
 from revon.secrets import redact
 from .terminal_service import coding_output
 from .coding_project import ProjectContext, install_project_tool
@@ -49,6 +51,7 @@ class CodingService:
             runtime.bridge.agent.action_executor.approver = self.host.approve
             runtime.bridge.agent.interactive_checks = True
             install_project_tool(runtime.bridge.agent, lambda: self._project_context)
+            install_decision_tool(runtime.bridge.agent)
             runtime.bridge.agent.extra_system += (
                 '\nIn the Coding IDE, use ide_context for the active file, selected lines or unsaved text. '
                 'Project-relative file tools also work on unopened files. If a draft is unsaved this turn is read-only.')
@@ -153,12 +156,14 @@ class CodingService:
                 raise ValueError('最多排队三个任务。')
             from config_model import load_user_layer
             from phase_client import planning_selection
-            _, planner = planning_selection(load_user_layer(self.host.home))
+            settings = load_user_layer(self.host.home)
+            _, planner = planning_selection(settings)
             planning = self.state.take_planning(prompt)
             project = self._last_project if action == 'retry' else None
             if project is None:
                 project = ProjectContext.capture(self.host.pages, self.contexts, row.get('focus'))
-            request = (prompt, action == 'delegate', self.model, self.role, planning, project, planner)
+            request = (prompt, action == 'delegate', self.model, self.role, planning, project, planner,
+                       decision_mode(settings))
             if self.host.running:
                 self.queue.append(request)
             else:
@@ -216,7 +221,7 @@ class CodingService:
         self.initialize()
         self.cancel = self.host.cancel
         while request and not self.cancel.is_set():
-            prompt, delegate, label, role, planning, contexts, planner = request
+            prompt, delegate, label, role, planning, contexts, planner, *modes = request
             project = contexts if isinstance(contexts, ProjectContext) else ProjectContext.capture(self.host.pages, contexts)
             if project.boundary.root != self.host.workspace:
                 raise ValueError('Coding 工作区已切换，请在新项目中重新发送任务。')
@@ -233,11 +238,15 @@ class CodingService:
             self.status = '正在只读分析未保存的项目…' if read_only else '正在处理…'
             self.publish()
             self._project_context = project
+            agent = self.runtime.bridge.agent
+            agent.decision_handler = partial(code_decision, agent, mode=modes[0] if modes else 'auto', task=prompt,
+                                             planner=planner, ask_user=self.host.ask_question)
             try:
                 result = self.runtime.run(prompt, explicit_model=self.pair(label), role=role,
                     permission='read-only' if read_only else self.host.permission_mode, planning=planning, planning_model=planner,
                     contexts=project.attachments(), delegate=delegate, cancellation=self.cancel, resume_task=resume_task)
             finally:
+                agent.decision_handler = None
                 self._project_context = None
                 self.host.pages.refresh_documents()
             if self.turn_usage is starting_usage and result.get('usage'):

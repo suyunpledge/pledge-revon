@@ -225,6 +225,7 @@ class Agent:
         self.action_executor = ActionExecutor()
         self.phase_catalog = router
         self.prepare_planning_route = None
+        self.decision_handler = None
         from .tool_surface import ToolSurface
         self._tool_surface = ToolSurface()
         self.policy = policy
@@ -671,6 +672,7 @@ class Agent:
         interactive = getattr(self, 'interactive_checks', False)
         return {
             'image_observer': self._queue_image if router_supports(self.router, self.wire_hint) else None,
+            'decision_handler': self.decision_handler if self.depth == 0 else None,
             'memory': self.memory, 'capabilities': self.capabilities, 'spawn': self._spawn_handler,
             'check_interactive': interactive,
             'check_dialog': self.action_executor.approver if interactive or not self.policy.non_interactive else None,
@@ -2004,6 +2006,7 @@ class Agent:
             native_raw = getattr(completion, "tool_calls", None) or []
             wire = str(getattr(completion, "wire", None) or self.wire_hint)
             native_calls: list[toolwire.ToolCall] = []
+            batch_error = ''
 
             if native_raw:
                 # answer EVERY call the model issued this turn: real models batch
@@ -2012,19 +2015,7 @@ class Agent:
                 try:
                     native_calls = toolwire.normalize_native_calls(native_raw, wire)
                 except ValueError as exc:
-                    format_errors += 1
-                    steps.append(Step(index=len(steps) + 1, note=str(exc)))
-                    self._emit(type="tool_format_error", attempts=format_errors, limit=3, error=str(exc))
-                    if format_errors >= 3:
-                        return self._finish(RunReport(text="[stopped: invalid tool protocol after 3 attempts]",
-                            steps=steps, usage=usage_total, stopped="format_error", events=self.events))
-                    format_refunds = self._refund_format_step(format_refunds)
-                    # No call in this malformed batch ran. Do not replay invalid
-                    # native messages (unmatched IDs make the next request fail).
-                    messages.append({"role": "user", "content":
-                        "Tool call batch rejected before execution: " + str(exc) +
-                        ". Resend valid calls with unique IDs, tool names and JSON object arguments."})
-                    continue
+                    batch_error = str(exc) + ". Resend valid calls with unique IDs, tool names and JSON object arguments."
                 prose = text.strip()
                 # 瘦身 B：tool_call_native 不再单独成事件——wire/call_id 并入
                 # 对应的 tool_call 事件（下方合并），三元拍平为一元
@@ -2074,7 +2065,20 @@ class Agent:
                 calls = [toolwire.ToolCall('', str(one.get('name') or ''),
                          dict(one.get('arguments') or {}), wire=wire) for one in text_calls]
 
-            calls = native_calls if native_calls else calls
+            calls = native_calls if native_raw else calls
+            if self.decision_handler and len(calls) > 1 and any(call.name == 'ask_question' for call in calls):
+                batch_error = "Call ask_question alone, then use the answer before choosing other actions."
+            if batch_error:
+                format_errors += 1
+                steps.append(Step(index=len(steps) + 1, note=batch_error))
+                self._emit(type="tool_format_error", attempts=format_errors, limit=3, error=batch_error)
+                if format_errors >= 3:
+                    return self._finish(RunReport(text="[stopped: invalid tool protocol after 3 attempts]",
+                        steps=steps, usage=usage_total, stopped="format_error", events=self.events))
+                format_refunds = self._refund_format_step(format_refunds)
+                # Nothing was dispatched. Replaying incomplete tool IDs would corrupt the wire history.
+                messages.append({"role": "user", "content": "Tool call batch rejected before execution: " + batch_error})
+                continue
             from .tool_turn import execute_turn
             # A cancellation inside a batch can leave later calls unanswered.
             self._cancel_prefix = None
