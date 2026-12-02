@@ -154,12 +154,18 @@ class StepBudgetTests(unittest.TestCase):
                    TransportError('503'), read('f2.txt'),
                    TransportError('504'), 'never reached']
         router = RaisingRouter(answers)
-        with mock.patch('revon.loop.time.sleep', sleeps.append):
+        with (mock.patch('revon.loop.time.sleep', sleeps.append),
+              mock.patch('revon.request_timing.perf_counter', side_effect=[0, .002, 1, 1.003, 2, 2.004])):
             report = self.agent(router, max_steps=8).run('Read files.')
         self.assertEqual(report.stopped, 'error')
         self.assertEqual(sleeps, [7.0, 10.0, 20.0])
         retries = [e for e in report.events if e['type'] == 'model_retry']
         self.assertEqual([e['retries_left'] for e in retries], [2, 1, 0])
+        measured = [e for e in report.events if e['type'] == 'model_retry_wait']
+        self.assertEqual([(e['wait_seconds'], e['elapsed_ms']) for e in measured],
+                         [(7, 2), (10, 3), (20, 4)])
+        self.assertTrue(all(e['scope'] == 'step' and not e['cancelled'] for e in measured))
+        self.assertNotIn('model_retry_wait', str(router.calls))
         self.assertEqual(sum(1 for s in report.steps if s.tool), 3)
         with mock.patch('revon.loop.time.sleep', sleeps.append):
             sleeps.clear()

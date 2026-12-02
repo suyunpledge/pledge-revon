@@ -53,7 +53,7 @@ from .model import (
     TransportError,
     Usage,
     ModelCancelled,
-    _model_wait,
+    _wait_for_model_retry,
 )
 from .pricing import rate_for
 
@@ -312,7 +312,8 @@ class SmartRouter(ModelRouter):
                     if not exc.retryable:
                         raise
                     if attempt < self.retries_per_provider:
-                        _model_wait(min(0.5 * (2 ** attempt), 4.0), options.get('cancel_event'))
+                        _wait_for_model_retry(min(0.5 * (2 ** attempt), 4.0),
+                                              options.get('cancel_event'), provider_name, model)
         raise TransportError(f"{label}: all tiers failed: {attempts}")
 
     # -- strategies ---------------------------------------------------------
@@ -408,7 +409,8 @@ class SmartRouter(ModelRouter):
                             raise
                         break
                     if attempt < self.retries_per_provider:
-                        _model_wait(min(0.5 * (2 ** attempt), 4.0), options.get('cancel_event'))
+                        _wait_for_model_retry(min(0.5 * (2 ** attempt), 4.0),
+                                              options.get('cancel_event'), provider_name, model)
         # 所有 finisher 失败（可重试穷尽或 fatal）→ 优雅降级：草稿就是答案。
         # draft 持有的是快照；这里取 attempts 的完整活链（草稿+集成事件，各一次）。
         draft.attempts = list(attempts)

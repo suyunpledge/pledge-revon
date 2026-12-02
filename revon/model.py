@@ -105,6 +105,12 @@ def _model_wait(seconds, cancel_event=None):
         time.sleep(seconds)
 
 
+def _wait_for_model_retry(seconds, cancel_event, provider, model):
+    from .request_timing import timed_model_retry
+    with timed_model_retry(seconds, cancel_event, scope='router', provider=provider, model=model):
+        _model_wait(seconds, cancel_event)
+
+
 class RateLimited(TransportError):
     retryable = True
 
@@ -740,7 +746,7 @@ class HttpTransport:
         request = urllib.request.Request(url, data=body, headers=headers, method="POST")
         from .http_transport import RequestCancelled, open_response
         from .request_timing import coding_request
-        from .seed_transport import CHAT_URL, SeedConnectFailed, SeedHeaderInterrupted
+        from .seed_transport import CHAT_URL, MIMO_CHAT_URL, SeedConnectFailed, SeedHeaderInterrupted
         desktop = coding_request.get()
         wire_start = time.monotonic()
         timings = {}
@@ -763,12 +769,26 @@ class HttpTransport:
                     opener = desktop[0].open_coding
                     cancel_options = {'cancel_event': cancel_event, 'timings': timings,
                                       'probe_reuse': options.get('probe_seed_reuse', False)}
+            if desktop and not self._response_opener and url == MIMO_CHAT_URL and provider.wire == 'openai':
+                mimo = desktop[2]
+                route = mimo.route(provider._credential._account_fingerprint)
+                if route is not None:
+                    opener = mimo.open
+                    cancel_options = {'cancel_event': cancel_event, 'timings': timings, 'route': route}
             from .provider_requests import open_recorded
             with open_recorded(opener, request, home=self._history_home, provider_id=provider.name,
                                base_url=provider.base_url, source='direct', timeout=effective_timeout, **cancel_options) as response:
                 headers_ms = round((time.monotonic() - wire_start) * 1000)
                 from .secrets import redact
-                data = response.read(2 * 1024 * 1024 + 1)
+                if desktop and desktop[1]:
+                    read_at = time.monotonic()
+                    first = response.read(1)
+                    if first:
+                        timings['first_body_ms'] = round((time.monotonic() - wire_start) * 1000)
+                    data = first + response.read(2 * 1024 * 1024 + 1 - len(first))
+                    timings['body_ms'] = round((time.monotonic() - read_at) * 1000)
+                else:
+                    data = response.read(2 * 1024 * 1024 + 1)
                 if len(data) > 2 * 1024 * 1024:
                     raise ValueError('Upstream response exceeds 2 MiB')
                 raw = redact(json.loads(data.decode("utf-8", "replace")))
@@ -824,7 +844,8 @@ class HttpTransport:
             if desktop and desktop[1]:
                 desktop[1](type='model_request_timing', model=model, headers_ms=headers_ms,
                            elapsed_ms=round((time.monotonic() - wire_start) * 1000), status=wire_status,
-                           connection=timings.pop('seed_connection', 'default'), **timings)
+                           connection=timings.pop('mimo_connection', None) or timings.pop('seed_connection', 'default'),
+                           **timings)
 
         # usage 归一：各家字段名不一（prompt_cache_hit_tokens /
         # cache_read_input_tokens / prompt_tokens_details.cached_tokens …），
@@ -1045,7 +1066,7 @@ class ModelRouter:
                         # longer backoff than the old 0.5s/4s-cap schedule.
                         wait = min(2.0 * (2 ** attempt), 30.0)
                     if attempt < self.retries_per_provider:
-                        _model_wait(wait, options.get('cancel_event'))
+                        _wait_for_model_retry(wait, options.get('cancel_event'), provider_name, model)
         raise TransportError(f"all providers failed: {attempts}")
 
     def complete_moa(self, messages: list[dict[str, Any]], *, models: Iterable[tuple[str, str]],

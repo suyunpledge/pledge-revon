@@ -644,7 +644,7 @@ class BackendTests(unittest.TestCase):
 
     def test_chat_handoff_withholds_computer_tools_until_qt_switches_mode(self):
         from revon_client import RevonGatewayClient
-        from .conversation import ENTER_WORK
+        from .conversation import ENTER_WORK, WORK_CONTEXT
         from .permissions import authorize
 
         owner = self.controller
@@ -694,6 +694,8 @@ class BackendTests(unittest.TestCase):
             self.assertEqual(messages[slot].role, 'user')
             receipts = messages[slot - 4:slot]
             self.assertEqual([m.tool_call_id for m in receipts], ['t1', 't2', 't3', 't4'])
+            self.assertNotIn(WORK_CONTEXT, messages[0].content)
+            self.assertIn(WORK_CONTEXT, json.loads(receipts[0].content)['content'])
             if len(stages) == 2:
                 self.assertIn('先进入 Work', json.loads(receipts[1].content)['error'])
                 self.assertIn('先进入 Work', json.loads(receipts[2].content)['error'])

@@ -5,6 +5,7 @@ It neither parses provider messages nor grants permissions or retries actions.
 """
 from __future__ import annotations
 from dataclasses import dataclass, field
+from time import perf_counter
 from typing import Any, Callable, TYPE_CHECKING
 
 from .runtime_types import Step
@@ -32,19 +33,26 @@ def execute_turn(calls, *, native: bool, wire: str, steps: list[Step],
 
     group_results = []
     for index, call in enumerate(calls):
+        timing = {}
         if fan_out:
             slot = index % MAX_PARALLEL_CHILDREN
             if slot == 0:
                 if turn.stopped:
                     break
                 group = calls[index:index + MAX_PARALLEL_CHILDREN]
+                start = perf_counter()
                 group_results = run_spawn_group(group, index, invoke, check_cancel)
+                # Emit the joined wall time once, on the first receipt for this group.
+                timing['parallel_group_ms'] = round((perf_counter() - start) * 1000, 3)
+                timing['parallel_group_size'] = len(group)
             result = group_results[slot]
         else:
             if turn.stopped:
                 break
+            start = perf_counter()
             result = (invoke(call.name, call.args, tool_call_id=call.id or '') if native
                       else invoke(call.name, call.args))
+            timing['host_execution_ms'] = round((perf_counter() - start) * 1000, 3)
         step = Step(index=len(steps) + 1, tool=call.name, args=call.args,
                     note=f"native/{wire} id={call.id or '-'}" if native else '')
         step.action_id, step.meta = result.meta['action_id'], dict(result.meta)
@@ -74,7 +82,7 @@ def execute_turn(calls, *, native: bool, wire: str, steps: list[Step],
         emit(type='tool_call', tool=call.name, args=call.args, action_id=step.action_id,
              meta=result.meta, result=step.result[:1500], ok=result.ok,
              decision=step.decision, step=step.index,
-             authorization=result.meta.get('authorization'), **protocol)
+             authorization=result.meta.get('authorization'), **protocol, **timing)
         if result.meta.get('execution_state') == 'unknown':
             turn.stopped = 'unknown_outcome'
         elif fan_out and result.meta.get('error_code') == 'cancelled' and turn.stopped != 'unknown_outcome':

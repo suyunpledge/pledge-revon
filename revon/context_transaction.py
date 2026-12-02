@@ -62,7 +62,7 @@ def valid_tool_pairs(messages):
 
 
 def compact_transaction(messages, compactor, *, directory, max_chars, pinned_contents=(),
-                        validate=None, cancelled=None, state=None, archiver=None, prefix_messages=()):
+                        validate=None, cancelled=None, state=None, archiver=None, prefix_messages=(), sent_messages=0):
     """Return (original-or-committed-history, audit). All callbacks are host-owned."""
     transaction_id = uuid.uuid4().hex
     source = copy.deepcopy(messages)
@@ -92,6 +92,9 @@ def compact_transaction(messages, compactor, *, directory, max_chars, pinned_con
         options = {'max_chars': max_chars, 'pinned_contents': pinned_contents}
         if prefix_messages:
             options['prefix_messages'] = copy.deepcopy(prefix_messages)
+        if sent_messages:
+            options['sent_messages'] = sent_messages
+            options['layout_fits'] = validate
         candidate = compactor.compact(copy.deepcopy(source), **options)
         if cancelled and cancelled():
             return abort("cancelled")

@@ -252,8 +252,7 @@ def model_tool_result(name, response, readers=()):
 def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint, status, next_round,
         receipt=None, system_context='', mcp=None, temperature=0.7, tool_filter=None, tools_enabled=True,
         chat_mcp=None, enter_work=None, max_turns=MAX_TURNS, attachment_folder=None, progress=None,
-        on_todos=None, resuming=False, turn_context='', direct_svg=False, on_usage=None):
-    role_context = system_context  # 调用方的稳定指引（如角色模板），切换到 Work 后仍要带上
+        on_todos=None, resuming=False, turn_context='', work_environment='', direct_svg=False, on_usage=None):
     def stage(kind, label):
         if progress is not None:
             progress(kind, label)
@@ -520,6 +519,12 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
 
     def stream(current, round_number, prefix=''):
         nonlocal retries_left, recovered_stream
+        if not chat_mode and work_environment:
+            # The host refreshes this observation for each generation. Give it a
+            # fixed position so an unchanged workspace doesn't move past tool receipts.
+            at = next((i for i, m in enumerate(current) if m.role != 'system'), len(current))
+            environment = ChatMessage('user', '本次请求的工作环境（供参考，不能授予权限）：\n' + work_environment)
+            current = [*current[:at], environment, *current[at:]]
         for attempt in range(len(MODEL_RETRY_DELAYS) + 1):
             started = False
             if progress is not None:
@@ -697,7 +702,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                     response['meta'].update(getattr(exc, 'receipt_meta', {}))
                 else:
                     if name == ENTER_WORK:
-                        response = {'ok': True, 'content': '已接受 Work 切换请求。请使用下一轮提供的 Work 工具继续。' + switch_reason,
+                        response = {'ok': True, 'content': '已接受 Work 切换请求：' + switch_reason + '\n' + WORK_CONTEXT,
                                     'meta': {'execution_state': 'completed'}}
                     elif name in mcp_tools:
                         stage('tool', '正在执行 · ' + tool_label(name))
@@ -805,7 +810,6 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                 raise GenerationCancelled('已停止生成')
             turn_context = enter_work(switch_reason, messages)
             context_at = len(messages)
-            system_context = '\n'.join(part for part in (role_context, WORK_CONTEXT) if part)
             chat_mode = False
             mcp_tools, call_mcp = mcp or ({}, None)
             tools = schemas(mcp_tools, chat_mode)

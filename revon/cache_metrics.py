@@ -74,6 +74,11 @@ def cache_coverage(requests):
     for bucket in [*totals.values(), prefix]:
         bucket["hit_rate"] = (round(bucket["cached_tokens"] / bucket["input_tokens"], 4)
                               if bucket["input_tokens"] else None)
+    for bucket in totals.values():
+        # Writes and ordinary input both count as unread from cache. Keep missing
+        # receipts distinct from an observed run with zero misses.
+        bucket["uncached_tokens"] = (bucket["input_tokens"] - bucket["cached_tokens"]
+                                     if bucket["requests"] else None)
     return {**totals, "eligible_prefix": prefix, "unknown_requests": unknown,
             "invalid_requests": invalid, "duplicate_observations": duplicate,
             "denominator": "observed input tokens; eligible_prefix excludes declared structural tail"}

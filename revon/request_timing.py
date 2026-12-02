@@ -9,6 +9,7 @@ import ssl
 import urllib.error
 from contextlib import contextmanager
 from contextvars import ContextVar
+from time import perf_counter
 
 MODEL_RESPONSE_TIMEOUT = 600.0
 GATEWAY_RESPONSE_GRACE = 60.0
@@ -23,13 +24,42 @@ SEED_OFFICE_PROGRESS_TIMEOUT = 30.0
 # sessions never inherit another task's socket or timing observer.
 coding_request = ContextVar('coding_request', default=None)
 coding_resume_task = ContextVar('coding_resume_task', default=None)
+_retry_observer = ContextVar('model_retry_observer', default=None)
+
+
+@contextmanager
+def observe_model_retries(observer):
+    token = _retry_observer.set(observer)
+    try:
+        yield
+    finally:
+        _retry_observer.reset(token)
+
+
+@contextmanager
+def timed_model_retry(wait_seconds, cancel_event, **fields):
+    """Report actual backoff even when cancellation interrupts a planned wait."""
+    observer = _retry_observer.get()
+    if observer is None:
+        desktop = coding_request.get()
+        observer = desktop[1] if desktop else None
+    if observer is None:
+        yield
+        return
+    start = perf_counter()
+    try:
+        yield
+    finally:
+        elapsed_ms = round((perf_counter() - start) * 1000, 3)
+        observer(type='model_retry_wait', wait_seconds=wait_seconds, elapsed_ms=elapsed_ms,
+                 cancelled=bool(cancel_event is not None and cancel_event.is_set()), **fields)
 
 
 @contextmanager
 def coding_requests(observer, *, resume_task=None):
-    from .seed_transport import SeedTransport
-    pool = SeedTransport()
-    token = coding_request.set((pool, observer))
+    from .seed_transport import MimoTransport, SeedTransport
+    pool, mimo = SeedTransport(), MimoTransport()
+    token = coding_request.set((pool, observer, mimo))
     resume_token = coding_resume_task.set(resume_task)
     try:
         yield
@@ -37,6 +67,7 @@ def coding_requests(observer, *, resume_task=None):
         coding_resume_task.reset(resume_token)
         coding_request.reset(token)
         pool.close()
+        mimo.close()
 
 
 def publish_coding_usage(completion, *, executor=True):

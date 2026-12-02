@@ -21,7 +21,8 @@ actions — so the run report can explain the invoice instead of just printing i
 
 Cost model
 ----------
-Only the **cacheable prefix** (tools + system) gets cache treatment. The tail
+Only the **cacheable prefix** (tools, system and, on Anthropic's wire, completed
+conversation history) gets cache treatment. The tail
 of the conversation is charged at the full input rate on every call: it is
 different every turn, so it is never read from cache. Pricing the two together
 (as a naive implementation does) understates the cost of long user messages and
@@ -132,17 +133,17 @@ class RequestPlan:
 
 def _cache_series(prefix: int, tail: int, calls: int, *, write_mult: float,
                   read_mult: float, price: float, modifier: float = 1.0,
-                  warm: bool = False) -> float:
+                  warm_tokens: int = 0) -> float:
     """CNY to send the same prompt ``calls`` times with the prefix cached.
 
-    Cold: one write, then ``calls - 1`` reads.
-    Warm: no write, and **all** ``calls`` read — the current call is a read too,
-    which is the whole point of a warm prefix.
+    Cold tokens incur one write, then ``calls - 1`` reads. Already warm tokens
+    are read on the current call as well.
     The tail is uncacheable and pays full price every time.
     """
     p = price * modifier / MILLION
-    reads = calls if warm else max(0, calls - 1)
-    return prefix * p * (write_mult + reads * read_mult) + tail * p * calls
+    write_tokens = prefix - warm_tokens
+    read_tokens = prefix * max(0, calls - 1) + warm_tokens
+    return p * (write_tokens * write_mult + read_tokens * read_mult + tail * calls)
 
 
 def _uncached_series(prefix: int, tail: int, calls: int, *, price: float,
@@ -256,6 +257,10 @@ class VendorAdapter:
                 if not (isinstance(m, dict) and m.get("role") == "system")]
         return estimate_tokens(tail)
 
+    def _cache_segments(self, payload, messages):
+        """Estimated static prefix, reusable conversation history and fresh input."""
+        return self.prefix_tokens(payload, messages), 0, self.tail_tokens(payload, messages)
+
     def extra_actions(self, ctx: PlanContext, plan: RequestPlan,
                       prefix_tokens: int) -> None:
         """Vendor-specific additions to the plan."""
@@ -264,8 +269,8 @@ class VendorAdapter:
     def plan(self, payload: dict[str, Any], messages: list[dict[str, Any]],
              ctx: PlanContext) -> RequestPlan:
         profile = self.profile
-        prefix = self.prefix_tokens(payload, messages)
-        tail = self.tail_tokens(payload, messages)
+        static, history, tail = self._cache_segments(payload, messages)
+        prefix = static + history
         est = prefix + tail
         price = ctx.base_input or 0.0
 
@@ -333,14 +338,12 @@ class VendorAdapter:
         write_mult = _write_multiplier(profile, ttl)
         bps = self.breakpoint_count(payload)
 
-        if ctx.warm:
-            cached = _cache_series(prefix, tail, calls, write_mult=0.0,
-                                   read_mult=profile.cache_read_multiplier,
-                                   price=price, modifier=modifier, warm=True)
-        else:
-            cached = _cache_series(prefix, tail, calls, write_mult=write_mult,
-                                   read_mult=profile.cache_read_multiplier,
-                                   price=price, modifier=modifier)
+        # The warmth fingerprint covers the static layers only. Another conversation
+        # or a new compaction boundary must pay its own first history write.
+        warm_tokens = static if ctx.warm and (not history or static >= profile.min_cache_tokens) else 0
+        cached = _cache_series(prefix, tail, calls, write_mult=write_mult,
+                               read_mult=profile.cache_read_multiplier, warm_tokens=warm_tokens,
+                               price=price, modifier=modifier)
 
         candidates: list[tuple[str, float, int, str]] = [
             (f"cache-{ttl}", cached, bps, ttl)]
@@ -470,6 +473,39 @@ class AnthropicAdapter(VendorAdapter):
     breakpoint placement *is* the product."""
 
     vendor_id = "anthropic"
+
+    def _cache_segments(self, payload, messages):
+        # Work on the final wire array. On direct calls the original system
+        # messages have already been folded into the top-level system field.
+        chat = payload.get("messages", messages)
+        static = self.prefix_tokens(payload, chat)
+        history = pending = 0
+        for index, message in enumerate(chat):
+            if message.get("role") == "system":
+                continue
+            pending += self._content_tokens(message.get("content", ""))
+            if message.get("role") == "assistant" and index < len(chat) - 1:
+                history += pending
+                pending = 0
+        return static, history, pending
+
+    @staticmethod
+    def _content_tokens(content):
+        """Estimate text carried by native messages, including tool arguments and receipts."""
+        if isinstance(content, str):
+            return estimate_text(content)
+        tokens = 0
+        for block in content if isinstance(content, list) else ():
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind == "text":
+                tokens += estimate_text(block.get("text", ""))
+            elif kind == "tool_result":
+                tokens += AnthropicAdapter._content_tokens(block.get("content", ""))
+            elif kind == "tool_use":
+                tokens += estimate_text(json.dumps(block.get("input", {}), ensure_ascii=False))
+        return tokens
 
     def extra_actions(self, ctx: PlanContext, plan: RequestPlan, prefix_tokens: int) -> None:
         plan.notes.append(

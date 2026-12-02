@@ -8,7 +8,8 @@ LABEL = 'Tool observations (unverified; earlier results may be stale): '
 SOURCE_LABEL = 'Observed JSON fields (file is the source; value is the observed scalar. If absent, read the file): '
 SOURCE_BUDGET = 420
 _MISSING = object()
-WRITES = {'write_file', 'edit_file', 'apply_patch', 'delete_file', 'edit_config', 'notebook_edit'}
+WRITES = {'write_file', 'edit_file', 'apply_patch', 'delete_file', 'edit_config', 'notebook_edit',
+          'rollback', 'checkpoint_restore', 'restore_selection_pixel'}
 
 
 def _excerpt(value, limit=230):
@@ -31,14 +32,19 @@ def _eviction(rows):
                 next((i for i, r in enumerate(rows) if not _important(r)), 0))
 
 
-def _add(rows, row):
+def _supersede(rows, tool, target):
     # A later edit invalidates prior check observations. Keep ordering; a
     # successful tool response is not a proof of the user's task completion.
-    if row['tool'] in WRITES:
+    if tool in WRITES:
         rows[:] = [r for r in rows if not _verification(r['tool'])
-                   and not (r['tool'] in WRITES and r.get('target') == row.get('target'))]
-    elif _verification(row['tool']):
-        rows[:] = [r for r in rows if r['tool'] != row['tool']]
+                   and not ((r['tool'] in WRITES or r.get('target'))
+                            and (not target or r.get('target') == target))]
+    elif _verification(tool):
+        rows[:] = [r for r in rows if r['tool'] != tool]
+
+
+def _add(rows, row):
+    _supersede(rows, row['tool'], row.get('target'))
     rows.append(row)
     while len(rows) > 6:
         rows.pop(_eviction(rows))
@@ -67,7 +73,7 @@ def _previous(content):
     return []
 
 
-def excerpt_messages(head, readers=()):
+def excerpt_messages(head, readers=(), *, following=()):
     calls, rows = {}, []
     refs = {}
     field_sources = {}
@@ -113,13 +119,16 @@ def excerpt_messages(head, readers=()):
         if identifier:
             calls[identifier] = (str(name or 'tool')[:64], target, requested)
 
-    def observe(identifier, output, name=None, *, failed=False):
+    def observe(identifier, output, name=None, *, failed=False, later=False):
         tool, target, requested = calls.pop(identifier, (str(name or 'tool')[:64], '', None))
+        if tool in WRITES:
+            for key in [key for key, entry in field_sources.items() if not target or entry['file'] == target]:
+                del field_sources[key]
+        if later:
+            _supersede(rows, tool, target)
+            return
         if not failed:
             retain(retained_output_id(output, requested))
-            if tool in WRITES and target:
-                for key in [key for key, entry in field_sources.items() if entry['file'] == target]:
-                    del field_sources[key]
             if tool == 'read_file' and target and isinstance(output, str) and output.lstrip().startswith('{'):
                 try:
                     document = json.loads(output)
@@ -128,28 +137,33 @@ def excerpt_messages(head, readers=()):
                             index_field(key, target, value)
                 except (ValueError, RecursionError):
                     pass
-        row = {'tool': tool, 'output': _excerpt(output)}
+        rendered = _excerpt(output)
+        if failed and not rendered.startswith('[error]'):
+            rendered = _excerpt('[error] ' + rendered)
+        row = {'tool': tool, 'output': rendered}
         if target:
             row['target'] = _excerpt(target, 93)
         _add(rows, row)
 
-    for message in head:
+    def visit(message, *, later=False):
         role = message.get('role')
         content = message.get('content', '')
         blocks = content if isinstance(content, list) else []
         if role == 'user':
-            for row in _previous(content):
-                _add(rows, dict(row))
-            for handle in previous_handles(content):
-                retain(handle)
-            sources = _prior_json(content, SOURCE_LABEL, SOURCE_BUDGET)
-            if isinstance(sources, dict):
-                for key, entry in sources.items():
-                    if isinstance(entry, dict):
-                        index_field(key, entry.get('file'), entry.get('value', _MISSING))
+            if not later:
+                for row in _previous(content):
+                    _add(rows, dict(row))
+                for handle in previous_handles(content):
+                    retain(handle)
+                sources = _prior_json(content, SOURCE_LABEL, SOURCE_BUDGET)
+                if isinstance(sources, dict):
+                    for key, entry in sources.items():
+                        if isinstance(entry, dict):
+                            index_field(key, entry.get('file'), entry.get('value', _MISSING))
             for block in blocks:
                 if isinstance(block, dict) and block.get('type') == 'tool_result':
-                    observe(block.get('tool_use_id'), block.get('content', ''), failed=block.get('is_error', False))
+                    observe(block.get('tool_use_id'), block.get('content', ''), failed=block.get('is_error', False),
+                            later=later)
         elif role == 'assistant':
             for call in message.get('tool_calls') or []:
                 function = call.get('function') or call
@@ -159,7 +173,13 @@ def excerpt_messages(head, readers=()):
                     remember(block.get('id'), block.get('name'), block.get('input', {}))
         elif role == 'tool':
             observe(message.get('tool_call_id'), content, message.get('name'),
-                    failed=isinstance(content, str) and content.startswith('[error] '))
+                    failed=isinstance(content, str) and content.startswith('[error] '), later=later)
+
+    for message in head:
+        visit(message)
+    had_observations = bool(rows)
+    for message in following:
+        visit(message, later=True)
     if rows:
         def encoded():
             return json.dumps(rows, ensure_ascii=False, separators=(',', ':'))
@@ -171,10 +191,14 @@ def excerpt_messages(head, readers=()):
                     rows[0][key] = _excerpt(rows[0][key], max(16, len(rows[0][key])//2))
                     break
         flat = LABEL + encoded()
+    elif had_observations:
+        flat = 'Earlier tool observations superseded; see later results.'
     else:
         flat = ' '.join(str(m.get('role', '')) + ': ' + _excerpt(m.get('content', ''), 140)
                         for m in head[-4:])[:800]
     suffix = '\n' + reference_label(readers) + ', '.join(refs) if refs else ''
     if field_sources:
         suffix += '\n' + SOURCE_LABEL + json.dumps(field_sources, ensure_ascii=False)
-    return f'[compacted {len(head)} earlier messages; unverified excerpts]\n{flat}' + suffix
+    # The archive records the precise coverage. Identical observations should
+    # have identical wire bytes even when their source message counts differ.
+    return '[compacted history; unverified excerpts]\n' + flat + suffix

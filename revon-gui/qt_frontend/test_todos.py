@@ -413,7 +413,25 @@ class DesktopTodoTests(unittest.TestCase):
         self.assertEqual(len([r for r in self.chat.messages.rows if r.get('todos')]), 1)
         self.assertEqual(self.chat.messages.rows[-1]['todos'], items('pending', 'pending'))
 
+    def test_work_followup_reuses_the_previous_request_including_tool_receipts(self):
+        self.chat.work_environment = lambda: '系统 Windows，工作区 fixture，桌面权限 manual。'
+        self.updates = [items('in_progress', 'pending'), items('completed', 'in_progress')]
+        self.send('work')
+        until(lambda: not self.chat.busy)
+        self.assertFalse(self.chat.error, self.chat.error)
+        previous = self.requests[-1][2]
+        self.assertEqual(sum(m['role'] == 'tool' for m in previous['messages']), 2)
+        self.chat.draft = '汇总刚才的进度'
+        self.chat.send()
+        until(lambda: not self.chat.busy)
+        self.assertFalse(self.chat.error, self.chat.error)
+        followup = self.requests[-1][2]
+        self.assertEqual(followup['messages'][:len(previous['messages'])], previous['messages'])
+        self.assertEqual(followup['messages'][-1]['content'], '汇总刚才的进度')
+        self.assertEqual(followup['tools'], previous['tools'])
+
     def test_continue_after_tool_checkpoint_preserves_receipts_plan_and_draft(self):
+        self.chat.work_environment = lambda: '系统 Windows，工作区 fixture，桌面权限 manual。'
         self.enable_planner()
         self.plan_text = ['malformed', json.dumps({'tasks': TASKS})]
         self.updates = [items('completed', 'pending')]
@@ -434,6 +452,9 @@ class DesktopTodoTests(unittest.TestCase):
         self.assertEqual(self.chat.draft, '下一条的草稿')
         self.assertEqual([r[0] for r in self.requests], ['planner', 'planner', 'writer', 'writer', 'writer'])
         messages = self.requests[-1][2]['messages']
+        interrupted = self.requests[-2][2]['messages']
+        self.assertEqual(messages[:len(interrupted)], interrupted)
+        self.assertEqual(self.requests[-1][2]['tools'], self.requests[-2][2]['tools'])
         self.assertEqual([m['role'] for m in messages][-3:], ['assistant', 'tool', 'user'])
         self.assertIn('completed', messages[-1]['content'])
         self.assertFalse(self.chat._history[0].interrupted)

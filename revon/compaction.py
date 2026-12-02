@@ -17,6 +17,28 @@ from typing import Any, Callable
 import json
 
 
+def _tool_result(message):
+    blocks = message.get("content")
+    return message.get("role") == "tool" or (isinstance(blocks, list) and any(
+        isinstance(block, dict) and block.get("type") == "tool_result" for block in blocks))
+
+
+def _only_file_inspections(messages):
+    """An optional cached read must yield to writes, checks and opaque plugin actions."""
+    reads = {'read_file', 'read_range', 'file_outline', 'grep', 'list_dir', 'find_files',
+             'artifact_read', 'artifact_grep'}
+    for message in messages:
+        if message.get('role') != 'assistant':
+            continue
+        calls = [call.get('function') or call for call in (message.get('tool_calls') or ())]
+        content = message.get('content')
+        if isinstance(content, list):
+            calls.extend(b for b in content if isinstance(b, dict) and b.get('type') == 'tool_use')
+        if not calls or any(call.get('name') not in reads for call in calls):
+            return False
+    return True
+
+
 class ContextBudget:
     """Compaction policy: keep a recent tail, summarise the rest.
 
@@ -42,13 +64,15 @@ class ContextBudget:
 
     def compact(self, messages: list[dict[str, Any]], summariser=None,
                 *, max_chars: int | None = None,
-                pinned_contents: tuple[str, ...] = (), prefix_messages=()) -> list[dict[str, Any]]:
+                pinned_contents: tuple[str, ...] = (), prefix_messages=(),
+                sent_messages: int = 0,
+                layout_fits: Callable[[list[dict[str, Any]]], bool] | None = None) -> list[dict[str, Any]]:
         """Keep system/task/plan and recent complete tool exchanges.
 
-        Compaction changes the earlier prefix and can invalidate provider
-        cache entries. Subsequent appends can reuse the new prefix, but a
-        preserved tail alone is not proof of a cache hit. This deterministic
-        excerpt summary is lossy; it does not invent verified file outcomes.
+        With a host prefix, replace discarded history at its original position.
+        An opening tool exchange may remain verbatim when it was already sent,
+        the route accepts it, and the alternative costs no extra context space.
+        The excerpt is lossy and carries observations as unverified data.
         """
         gate = self.should_compact if max_chars is None else (lambda msgs: self.size(msgs) > max_chars)
         if not gate(messages):
@@ -91,41 +115,38 @@ class ContextBudget:
                   if m.get("role") not in ("system", "developer", "tool")
                   and not m.get("tool_call_id") and not m.get("tool_calls")
                   and isinstance(m.get("content"), str) and m["content"] in pin_set]
-        rest = [m for m in body if m.get("role") not in ("system", "developer") and m not in pinned]
+        protected = {id(m) for m in [*system, *pinned]}
+        rest = [m for m in body if id(m) not in protected]
         if not rest:
             return messages
         cut = max(0, len(rest) - max(1, self.keep_tail))
         # pi-style valid cut points: never retain an orphan native tool result.
         # Keep the entire assistant call + result group, including batched calls.
-        while cut > 0:
-            message = rest[cut]
-            content = message.get("content")
-            result_block = isinstance(content, list) and any(
-                isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
-            if message.get("role") != "tool" and not result_block:
-                break
+        while cut > 0 and _tool_result(rest[cut]):
             cut -= 1
-        def build(at):
-            head, tail = rest[:at], rest[at:]
+
+        def build(at, keep=0):
+            head, tail = rest[keep:at], rest[at:]
             if not head:
                 return messages
             if summariser is not None:
                 summary = summariser(head)
             else:
-                summary = self._excerpt(head, self.artifact_readers() if self.artifact_readers else ())
+                summary = self._excerpt(head, self.artifact_readers() if self.artifact_readers else (), following=tail)
             if prefix_messages:
-                # 保留源消息的相对顺序，尤其不把本轮任务提升到历史前方。
-                # 摘要位于任务之前，避免路由器把摘要误认成最新用户任务。
-                protected = {id(m) for m in [*system, *pinned]}
+                # Replace the deleted interval in place. In particular, a task or
+                # plan already at the front stays reusable on every compression.
                 retained, cursor = [], 0
                 for message in body:
                     if id(message) in protected:
                         retained.append(message)
                     else:
-                        if cursor >= at:
+                        if cursor == keep:
+                            retained.append({'role': 'user', 'content': summary})
+                        if cursor < keep or cursor >= at:
                             retained.append(message)
                         cursor += 1
-                return [*prefix, {'role': 'user', 'content': summary}, *retained]
+                return [*prefix, *retained]
             return [*prefix, *system, *pinned, {"role": "user", "content": summary}, *tail]
 
         candidate = build(cut)
@@ -142,12 +163,41 @@ class ContextBudget:
                 while cut < last and not valid_tool_pairs(rest[cut:]):
                     cut += 1
                 candidate = build(cut)
+            if sent_messages and summariser is None and cut:
+                window = self._opening_exchange_window(rest, cut, last, messages[:sent_messages])
+                if window:
+                    end, keep = window
+                    anchored = build(end, keep)
+                    if self.size(anchored) <= self.size(candidate) and (not layout_fits or layout_fits(anchored)):
+                        candidate = anchored
         return candidate
 
+    def _opening_exchange_window(self, rest, cut, last, sent):
+        """Keep one sent opening exchange in place with a budget-neutral cut in the middle."""
+        from .context_transaction import valid_tool_pairs
+
+        # The last two thirds of the configured recent tail stay verbatim;
+        # align backwards if the proposed boundary crosses a batched result.
+        end = min(last, len(rest) - max(2, self.keep_tail - self.keep_tail // 3))
+        while end > cut and _tool_result(rest[end]):
+            end -= 1
+        if end <= cut:
+            return None
+        keep = 1
+        while keep < cut and _tool_result(rest[keep]):
+            keep += 1
+        opening = rest[:keep]
+        if keep == 1 or not valid_tool_pairs(opening) or not _only_file_inspections(rest):
+            return None
+        sent_ids = {id(m) for m in sent}
+        if all(id(m) in sent_ids for m in opening) and self.size(opening) <= self.size(rest[cut:end]):
+            return end, keep
+        return None
+
     @staticmethod
-    def _excerpt(head, readers=()):
+    def _excerpt(head, readers=(), *, following=()):
         from .compaction_notes import excerpt_messages
-        return excerpt_messages(head, readers)
+        return excerpt_messages(head, readers, following=following)
 
 
 __all__ = ["ContextBudget"]

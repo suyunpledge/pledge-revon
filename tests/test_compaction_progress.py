@@ -27,6 +27,66 @@ def group(name, output, path='', wire='openai'):
 
 
 class CompactionProgressTests(unittest.TestCase):
+    def test_partially_sent_batch_cannot_be_pinned_as_a_completed_read(self):
+        prefix = [{'role': 'system', 'content': 'Agent'}]
+        task = {'role': 'user', 'content': 'Review all fixtures.'}
+        for wire in ('openai', 'anthropic'):
+            with self.subTest(wire=wire):
+                a = group('read_file', 'first small text', 'one.txt', wire)
+                b = group('read_range', 'second small text', 'two.txt', wire)
+                if wire == 'openai':
+                    a[0]['tool_calls'] += b[0]['tool_calls']
+                    opening = [a[0], a[1], b[1]]
+                else:
+                    a[0]['content'] += b[0]['content']
+                    a[1]['content'] += b[1]['content']
+                    opening = a
+                later = sum((group('read_file', str(i) * 1800, f'{i}.txt', wire) for i in range(8)), [])
+                source = [*prefix, task, *opening, *later]
+                budget = ContextBudget(max_chars=8000)
+                options = {'pinned_contents': (task['content'],), 'prefix_messages': prefix}
+                sent = 2 + len(opening)
+                full = budget.compact(source, sent_messages=sent, **options)
+                partial = budget.compact(source, sent_messages=sent-1, **options)
+                self.assertEqual(full[:sent], source[:sent])
+                self.assertEqual(partial, budget.compact(source, **options))
+                self.assertTrue(all(valid_tool_pairs(out) for out in (full, partial)))
+
+    def test_old_pass_cannot_outlive_a_new_failure_or_rollback_after_the_summary_boundary(self):
+        prefix = [{'role': 'system', 'content': 'Agent'}]
+        objective = {'role': 'user', 'content': 'Keep the original. Verify the final edit.'}
+        for wire in ('openai', 'anthropic'):
+            for result in ('failure', 'rollback'):
+                with self.subTest(wire=wire, result=result):
+                    old = group('run_check', 'PASSED_OLD', wire=wire)
+                    reads = sum((group('read_file', 'filler ' * 340, f'{i}.txt', wire)
+                                 for i in range(8)), [])
+                    last = group('run_check', 'FAILED_NEW', wire=wire) if result == 'failure' else (
+                        group('checkpoint_restore', 'RESTORED_DIFFERENT_BYTES', wire=wire))
+                    if result == 'failure':
+                        if wire == 'anthropic':
+                            last[-1]['content'][0]['is_error'] = True
+                        else:
+                            last[-1]['content'] = '[error] FAILED_NEW'
+                    source = [*prefix, objective, *old, *reads, *last]
+                    projected = ContextBudget(max_chars=6000).compact(source, prefix_messages=prefix,
+                        pinned_contents=(objective['content'],), sent_messages=len(source) - len(last))
+                    self.assertEqual(projected[:2], [*prefix, objective])
+                    self.assertEqual(projected[-len(last):], last)
+                    self.assertNotIn('PASSED_OLD', str(projected))
+                    self.assertTrue(valid_tool_pairs(projected))
+                    summary = ContextBudget._excerpt(projected)
+                    self.assertNotIn('PASSED_OLD', summary)
+                    self.assertIn('[error] FAILED_NEW' if result == 'failure' else 'RESTORED_DIFFERENT_BYTES', summary)
+
+    def test_superseded_json_scalar_is_removed_when_retained_tail_changes_the_file(self):
+        old = group('read_file', '{"verdict":"PASSED_OLD"}', 'result.json')
+        for later in (group('write_file', 'changed', 'result.json'),
+                      group('apply_patch', 'patched several files')):
+            summary = ContextBudget._excerpt(old, following=later)
+            self.assertNotIn('PASSED_OLD', summary)
+            self.assertNotIn('verdict', summary)
+
     def test_small_file_field_sources_survive_multiple_compactions(self):
         for wire in ('openai', 'anthropic'):
             summary = ContextBudget._excerpt(group('read_file', '{"sample_id":17}', 'first.json', wire))

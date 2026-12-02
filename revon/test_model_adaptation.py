@@ -111,6 +111,56 @@ class ModelAdaptationTests(unittest.TestCase):
                     + estimate_tokens(payload["messages"])) / 1000000
         self.assertAlmostEqual(plan.est_cost, expected)
 
+    def test_anthropic_completed_tool_history_enables_rolling_marker_on_wire(self):
+        from .gateway import GatewayConfig
+        captured = []
+        def opener(request, **kwargs):
+            captured.append(json.loads(request.data))
+            return io.BytesIO(b'{"content":[{"type":"text","text":"ok"}],"usage":{}}')
+        transport = supply.HttpTransport(response_opener=opener)
+        provider = self.provider(expected_calls=4)
+        messages = [
+            {"role": "system", "content": "Review changes."},
+            {"role": "user", "content": "read report"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "call1", "name": "read",
+                                               "input": {"path": "review.txt"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call1",
+                                          "content": [{"type": "text", "text": "review line\n" * 1800}]}]},
+            {"role": "assistant", "content": "Reviewed."},
+            {"role": "user", "content": "Continue."},
+        ]
+        _, _, metadata = transport.complete(provider, provider.default_model, messages)
+        body = captured[-1]
+        self.assertEqual(body["messages"][-1]["content"][-1]["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(body["messages"][-1]["content"][-1]["text"], "Continue.")
+        self.assertEqual(body["messages"][:-1], messages[1:-1])
+        config = GatewayConfig(upstream=provider.base_url, api_key="", models=[provider.default_model],
+                               wire="anthropic", upstream_wire="anthropic")
+        config.cache_warmth = CacheWarmth()
+        original = {**body, "messages": messages[1:], "system": messages[0]["content"]}
+        forwarded, gateway, _ = config.prepare_request(original)
+        self.assertEqual(forwarded["messages"], body["messages"])
+        self.assertEqual(metadata["plan"]["est_tokens"], gateway["est_tokens"])
+        self.assertGreater(gateway["est_tokens"], 7500)
+
+    def test_anthropic_fresh_input_and_namespace_warmth_do_not_fake_history_reuse(self):
+        profile = PROFILES["anthropic"]
+        adapter = adapter_for(profile)
+        ctx = PlanContext(profile, base_input=1, calls_expected=1, warm=True)
+        payload = {"system": "s", "messages": [{"role": "user", "content": "x" * 8000},
+                                                {"role": "assistant", "content": "ok"},
+                                                {"role": "user", "content": "next"}]}
+        plan = adapter.plan(payload, payload["messages"], ctx)
+        self.assertFalse(plan.cache_control)
+        self.assertEqual(plan.est_cost, plan.baseline_cost)
+        ctx.calls_expected = 4
+        self.assertTrue(adapter.plan(payload, payload["messages"], ctx).cache_control)
+        ctx.cache_control = "off"
+        self.assertFalse(adapter.plan(payload, payload["messages"], ctx).cache_control)
+        ctx.cache_control = "auto"
+        payload["messages"] = payload["messages"][:1]
+        self.assertFalse(adapter.plan(payload, payload["messages"], ctx).cache_control)
+
     def test_long_ttl_prices_the_actual_write_premium(self):
         payload = self.payload()
         adapter = adapter_for(PROFILES["anthropic"])

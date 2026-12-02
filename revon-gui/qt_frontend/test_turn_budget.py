@@ -41,6 +41,24 @@ def drive(client, **options):
 
 
 class TurnBudgetTests(unittest.TestCase):
+    def test_work_environment_is_current_and_is_not_exposed_in_chat(self):
+        client = Client()
+        _, _, checkpoints = drive(client, work_environment='workspace-A, manual', max_turns=1)
+        for request in client.requests:
+            self.assertEqual(sum('workspace-A' in m.content for m in request), 1)
+        self.assertFalse(any('workspace-A' in m.content for m in checkpoints[-1]))
+        changed = Client()
+        run(changed, [*checkpoints[-1], ChatMessage('assistant', 'first answer'), ChatMessage('user', 'next')],
+            model='test', effort=None, cancel=threading.Event(), authorize=lambda *_: None,
+            chunk=lambda _: None, checkpoint=lambda _: None, status=lambda _: None, next_round=lambda: None,
+            work_environment='workspace-B, read-only', max_turns=1)
+        for request in changed.requests:
+            self.assertFalse(any('workspace-A' in m.content for m in request))
+            self.assertTrue(any('workspace-B, read-only' in m.content for m in request))
+        chat = Client()
+        drive(chat, work_environment='workspace-B, read-only', chat_mcp=({}, None), max_turns=1)
+        self.assertFalse(any('workspace-B' in m.content for request in chat.requests for m in request))
+
     def test_desktop_duplicate_is_removed_only_when_preferred_tool_is_enabled(self):
         class Surface(Client):
             def list_tools(self, **_):

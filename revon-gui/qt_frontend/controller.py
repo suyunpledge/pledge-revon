@@ -1068,8 +1068,8 @@ class ChatController(QObject):
         # 角色指引整轮会话不变：走系统上下文（稳定前缀、可缓存）；工作台背景才是逐轮的轮次上下文。
         def work_context(history):
             if self.work_context is None:
-                return '\n'.join(part for part in (environment, thought[0], change_notice) if part)
-            return '\n'.join(part for part in (environment, thought[0], change_notice,
+                return '\n'.join(part for part in (thought[0], change_notice) if part)
+            return '\n'.join(part for part in (thought[0], change_notice,
                                                 self.work_context(history, model, cancel, update_status)) if part)
 
         def enter_work(reason, history):
@@ -1134,7 +1134,8 @@ class ChatController(QObject):
                            if chat_mode else work_context(messages))
                 result = run(client, messages, model=model, effort=effort,
                     cancel=cancel, authorize=authorize, tool_filter=tool_filter, tools_enabled=tools_enabled,
-                    turn_context=context, system_context=system_context, mcp=connection, temperature=temperature,
+                    turn_context=context, work_environment=environment, system_context=system_context,
+                    mcp=connection, temperature=temperature,
                     chat_mcp=chat_connection, enter_work=enter_work if chat_mode else None,
                     max_turns=max_turns, attachment_folder=self.store.folder, progress=progress,
                     on_todos=show_todos if authorize is not None else None,

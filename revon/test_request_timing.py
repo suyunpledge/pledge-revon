@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from .model import Provider, HttpTransport, ModelRouter, BadRequest, ModelCancelled, RateLimited
-from .request_timing import request_timeout, gateway_client_timeout
+from .request_timing import request_timeout, gateway_client_timeout, observe_model_retries
 from .secret_http import iter_model_sse, SecretSSEFilter
 from .gateway import GatewayConfig, serve
 from .cache_state import CacheWarmth
@@ -99,9 +99,13 @@ class ModelTimeoutTests(unittest.TestCase):
                 raise RateLimited('slow down', retry_after=30)
         transport = Transport()
         router = ModelRouter([Provider('p', 'https://example.invalid', default_model='stub')], transport=transport)
-        with self.assertRaises(ModelCancelled):
+        waits = []
+        with (self.assertRaises(ModelCancelled), observe_model_retries(lambda **row: waits.append(row)),
+              patch('revon.request_timing.perf_counter', side_effect=[1, 1.004])):
             router.complete([], cancel_event=event)
         self.assertEqual(transport.calls, 1)
+        self.assertEqual(waits, [dict(type='model_retry_wait', scope='router', provider='p', model='stub',
+                                      wait_seconds=30, elapsed_ms=4.0, cancelled=True)])
 
     def test_premium_cancellation_is_not_downgraded_to_successful_draft(self):
         from .routing import SmartRouter, RoutingConfig

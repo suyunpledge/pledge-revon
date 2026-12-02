@@ -153,8 +153,9 @@ class GatewayConfig:
         self.upstream_wire = upstream_wire    # wire the *upstream* speaks
         self.model_map = model_map or {}
         self.proxy = proxy
-        from .seed_transport import SeedTransport
+        from .seed_transport import MimoTransport, SeedTransport
         self.seed_transport = SeedTransport()
+        self.mimo_transport = MimoTransport()
         self.gateway_token = gateway_token    # trusted gateway authentication only
         if gateway_token:
             from .secrets import _remember
@@ -324,6 +325,7 @@ class GatewayConfig:
 
     def close_runtime(self):
         self.seed_transport.close()
+        self.mimo_transport.close()
         with self._context_lock:
             for ctx in self._contexts.values():
                 ctx.session.close()
@@ -987,13 +989,18 @@ def build_handler(cfg: GatewayConfig):
             request = urllib.request.Request(url, data=body or None, headers=headers, method=self.command)
             try:
                 from .request_timing import request_timeout, SEED_OFFICE_PROGRESS_TIMEOUT
-                from .seed_transport import CHAT_URL
+                from .seed_transport import CHAT_URL, MIMO_CHAT_URL
                 timeout = request_timeout(cfg.provider_options.get('requestTimeout', 0))
                 timings = {}
                 seed = (url == CHAT_URL and self.command == 'POST' and provider is not None
                         and provider.wire == 'openai' and payload.get('model') == 'doubao-seed-evolving')
                 from .provider_requests import open_recorded
-                if seed and not cfg.proxy:
+                mimo_route = None
+                if url == MIMO_CHAT_URL and self.command == 'POST' and provider and provider.wire == 'openai':
+                    mimo_route = cfg.mimo_transport.route(provider._credential._account_fingerprint, cfg.proxy)
+                if mimo_route is not None:
+                    opener, options = cfg.mimo_transport.open, {'timings': timings, 'route': mimo_route}
+                elif seed and not cfg.proxy:
                     opener, options = cfg.seed_transport.open, {'timings': timings}
                 else:
                     opener, options = open_upstream, {'proxy': cfg.proxy}
@@ -1009,7 +1016,7 @@ def build_handler(cfg: GatewayConfig):
                         self.send_response(response.status)
                         self.send_header("Content-Type", ctype)
                         if timings:
-                            self.send_header("Server-Timing", timings['seed_connection'])
+                            self.send_header("Server-Timing", timings.get('mimo_connection') or timings['seed_connection'])
                         # close on completion, otherwise the client waits for the stream to end forever
                         self.send_header("Cache-Control", "no-cache")
                         self.send_header("Connection", "close")

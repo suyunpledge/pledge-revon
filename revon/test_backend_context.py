@@ -290,6 +290,10 @@ class CacheCoverageTests(unittest.TestCase):
         self.assertEqual(metrics["all_observed"]["input_tokens"], 3 * 362)
         self.assertEqual(metrics["rebuild"]["requests"], 1)
         self.assertEqual(metrics["non_rebuild"]["requests"], 2)
+        self.assertEqual(metrics["rebuild"]["uncached_tokens"], 234)
+        self.assertEqual(metrics["non_rebuild"]["uncached_tokens"], 468)
+        self.assertEqual(metrics["all_observed"]["uncached_tokens"], 702)
+        self.assertIsNone(cache_coverage([])["all_observed"]["uncached_tokens"])
 
     def test_unknown_invalid_and_duplicates_are_explicit(self):
         row = self.request(request_id="r", attempt_id="a")

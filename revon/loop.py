@@ -31,7 +31,7 @@ from .checkpoint import CheckpointStore
 from .local_service import resolve_thinking_mode, service_from_config, thinking_token_cap
 from .memory import ContextBudget, MemoryStore  # noqa: F401
 from .model import Completion, ModelRouter, ReconnectSeed, TransportError, _safe_count
-from .request_timing import publish_coding_usage
+from .request_timing import observe_model_retries, publish_coding_usage, timed_model_retry
 from .protocol import PROTOCOL_VERSION
 from . import projector
 from .pricing import CostLedger, cost_of, rate_for
@@ -1055,6 +1055,7 @@ class Agent:
         return {**preview_budget(messages, tools, provider, model), "provider": name, "model": model}
 
     def _compact_history(self, messages, pinned, tools, budget):
+        start = time.perf_counter()
         from .context_transaction import compact_transaction
         # Match the protected representation already present in messages.
         # Raw task strings containing secrets must not lose their pin after
@@ -1089,13 +1090,15 @@ class Agent:
         candidate, audit = compact_transaction(
             messages, self.compactor, directory=self.home / "context-archives", max_chars=target,
             pinned_contents=pinned, state=state,
-            prefix_messages=prefix,
+            prefix_messages=prefix, sent_messages=self._prefix_sent,
             cancelled=lambda: bool(self.cancellation_event and self.cancellation_event.is_set()),
             validate=lambda value: self._request_context_budget(value, tools).get("fits", True))
-        audit.update(target_chars=target, preserved_prefix_messages=len(prefix))
+        shared = next((i for i, (old, new) in enumerate(zip(messages, candidate)) if old != new),
+                      min(len(messages), len(candidate)))
+        audit.update(target_chars=target, preserved_prefix_messages=shared)
         # The audit is host metadata; it never changes the model's cache prefix.
         if audit["committed"] or not self._compaction_noop_reported:
-            self._emit(type="compaction", **audit)
+            self._emit(type="compaction", elapsed_ms=round((time.perf_counter() - start) * 1000, 3), **audit)
         if audit["committed"]:
             self._context_revision += 1
             self._context_transaction_id = audit["transaction_id"]
@@ -1473,7 +1476,7 @@ class Agent:
             self._run_scope = False
             self._check_cancel()
             from .opencode import conversation
-            with conversation(self._provider_conversation):
+            with conversation(self._provider_conversation), observe_model_retries(self._emit):
                 return self._run(task, history=history)
         except RunCancelled:
             report = self._finish(RunReport(text='[cancelled: inspect files and diff before continuing]',
@@ -1919,11 +1922,12 @@ class Agent:
                             self._emit(type="model_retry", wait_seconds=wait, step=index,
                                        retries_left=self._model_retries_left,
                                        error=str(_retry_exc)[:200])
-                            if self.cancellation_event is not None:
-                                self.cancellation_event.wait(wait)
-                                self._check_cancel()
-                            else:
-                                time.sleep(wait)
+                            with timed_model_retry(wait, self.cancellation_event, scope='step', step=index):
+                                if self.cancellation_event is not None:
+                                    self.cancellation_event.wait(wait)
+                                    self._check_cancel()
+                                else:
+                                    time.sleep(wait)
                             continue
                         raise
             except TransportError as exc:
