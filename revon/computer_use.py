@@ -19,19 +19,22 @@ NATIVE_ACTIONS = ('click', 'type_text')
 BACKGROUND_ACTIONS = (*NATIVE_ACTIONS, 'expand', 'collapse')
 
 
-def _contradicts_readback(verification, before, after):
-    if not after:
+def _confirms_readback(action, verification, before, after):
+    """An Invoke can close the form. Stateful receipts need the same control in the final tree."""
+    if action != 'type_text' and verification not in (
+            'toggle_readback', 'select_readback', 'expand_readback', 'collapse_readback', 'already_in_state'):
+        return True
+    if after is None or before.get('class') != after.get('class'):
         return False
+    if action == 'type_text':
+        # Drivers with private value witnesses also check the final value in _capture.
+        return True
     if verification == 'toggle_readback':
-        return 'checked' in after and after['checked'] == before.get('checked')
-    if verification == 'already_in_state':
-        return 'selected' in before and 'selected' in after and before['selected'] != after['selected']
-    expected = {'select_readback': ('selected', True), 'expand_readback': ('expand_state', 1),
-                'collapse_readback': ('expand_state', 0)}
-    if verification in expected:
-        key, value = expected[verification]
-        return key in after and after[key] != value
-    return False
+        return after.get('checked') in (0, 1, 2) and after['checked'] != before.get('checked')
+    expected = {'select_readback': ('selected', True), 'already_in_state': ('selected', True),
+                'expand_readback': ('expand_state', 1), 'collapse_readback': ('expand_state', 0)}
+    key, value = expected[verification]
+    return after.get(key) == value
 
 
 class _ControlTrace:
@@ -132,8 +135,8 @@ class ComputerSession:
                 digests = state.pop('_value_digests', {})
                 if expected_value is not None:
                     ref, value = expected_value
-                    if ref in digests and digests[ref] != hashlib.sha256(value.encode('utf-8', 'surrogatepass')).hexdigest():
-                        raise ValueError('控件读回后文本又发生变化，请重新核对。')
+                    if digests.get(ref) != hashlib.sha256(value.encode('utf-8', 'surrogatepass')).hexdigest():
+                        raise ValueError('最新观察未能确认同一控件的文本，请重新核对。')
         else:
             state = self.driver.observe()
         # Capture only JSON contracts; never silently stringify native handles.
@@ -156,8 +159,9 @@ class ComputerSession:
             observation['input_mode'] = 'background'
         if not state['elements'] or state.get('truncated'):
             # Browsers, Electron and Office draw their own controls; this list cannot see them.
-            observation['hint'] = ('No further background actions are available in this observation. '
-                                   'Do not use foreground input.' if background else
+            observation['hint'] = (('Partial background tree. Use only listed refs and follow next_offset when present.'
+                                    if state['elements'] else 'No background actions are available in this observation. '
+                                    'Do not use foreground input.') if background else
                                    'Native control list is empty or partial for this window. '
                                    'Where available, use computer_screenshot(list_controls=true) or '
                                    'computer_screenshot(target="visible label") for local VisFunc recognition.')
@@ -181,28 +185,30 @@ class ComputerSession:
             raise ValueError('Control page changed. Read again from offset 0.')
         page = []
         payload = {**payload, 'state': {**payload['state'], 'elements': page}, 'offset': offset}
-        # Budget the complete serialized receipt so artifact retention never replaces
-        # actionable refs with a plain-text preview. The revision covers all pages.
+        # Measure each protected row once. Account for the comma and cursor digits
+        # with this encoder's exact separators so the final receipt stays inline.
+        size = len(encode(payload))
+        if size > limit:
+            raise ValueError('Control observation metadata exceeds the inline receipt budget')
         for index in range(offset, len(rows)):
-            payload['next_offset'] = index + 1
-            if index + 1 == len(rows):
-                del payload['next_offset']
-            page.append(rows[index])
-            if len(encode(payload)) > limit:
-                page.pop()
+            end = index + 1
+            cursor_size = len(',"next_offset":') + len(str(end)) if end < len(rows) else 0
+            size += bool(page) + len(encode(rows[index]))
+            if size + cursor_size > limit:
                 if not page:
                     raise ValueError('A control exceeds the inline receipt budget')
                 payload['next_offset'] = index
                 break
+            page.append(rows[index])
         return encode(payload)
 
     def observe(self, ctx, *, background=False, offset=0, observation_id=None):
         trace = _ControlTrace('page' if offset else 'observe') if background else None
         try:
-            with self.operation(ctx.cancellation):
+            with self.operation(ctx.cancellation) as token:
                 if trace:
                     trace.next('page' if offset else 'observe')
-                result = self._observe(ctx, background, offset, observation_id)
+                result = self._observe(ctx, background, offset, observation_id, token)
         except LockCancelled as exc:
             result = self._failure('cancelled', str(exc))
         return trace.finish(result) if trace else result
@@ -218,7 +224,7 @@ class ComputerSession:
                     return element
             raise ValueError('当前观察中没有可操作的对应控件。')
 
-    def _observe(self, ctx, background, offset, observation_id):
+    def _observe(self, ctx, background, offset, observation_id, token):
         with self._lock:
             if self._revoked.is_set():
                 return self._failure('capability_revoked', 'Computer capability was revoked')
@@ -236,13 +242,16 @@ class ComputerSession:
                 else:
                     self._observations.pop(ctx.secret_scope, None)
                     observation = self._capture(ctx.secret_scope, background)
-                if self._revoked.is_set() or ctx.cancellation is not None and ctx.cancellation.is_set():
-                    self._observations.pop(ctx.secret_scope, None)
-                    return self._failure('cancelled', 'Computer observation cancelled')
-                return ToolResult(True, self._receipt(ctx, observation, offset),
-                                  meta={'execution_state': 'completed'})
+                if token.is_set():
+                    raise LockCancelled('Computer observation cancelled')
+                receipt = self._receipt(ctx, observation, offset)
+                if token.is_set():
+                    raise LockCancelled('Computer observation cancelled')
+                return ToolResult(True, receipt, meta={'execution_state': 'completed'})
             except Exception as exc:
                 self._observations.pop(ctx.secret_scope, None)
+                if token.is_set():
+                    return self._failure('cancelled', 'Computer observation cancelled')
                 return self._failure('observation_failed', str(exc))
 
     def act(self, args, ctx, *, background=False, approve=None):
@@ -293,8 +302,13 @@ class ComputerSession:
                 # Approval may wait while the target moves, navigates or changes.
                 if trace:
                     trace.next('revalidate')
+                expected_value = None
                 with self._snapshot(background) as (current, dispatch):
                     if background and '_value_digests' in current:
+                        if args['action'] == 'type_text':
+                            if args['ref'] not in current['_value_digests']:
+                                return self._failure('stale_observation', '控件的文本已不可核验，请重新观察。')
+                            expected_value = args['ref'], args['text']
                         current = {k: v for k, v in current.items() if k != '_value_digests'}
                     digest = hashlib.sha256(json.dumps(current, sort_keys=True, allow_nan=False).encode()).hexdigest()
                     if digest != before['revision']:
@@ -322,13 +336,13 @@ class ComputerSession:
                 # Cancellation after dispatch must not hide possible effects.
                 if trace:
                     trace.next('observe_after')
-                expected_value = (args['ref'], args['text']) if background and args['action'] == 'type_text' else None
-                after = None if token.is_set() else self._capture(ctx.secret_scope, background, expected_value=expected_value)
-                if after is None or token.is_set():
-                    self._observations.pop(ctx.secret_scope, None)
-                    if not dispatched:
-                        return self._failure('cancelled', 'Computer action cancelled without dispatch')
-                    return self._failure('cancelled_after_dispatch', 'Action may have completed; observe before continuing', unknown=True)
+                if token.is_set():
+                    raise LockCancelled('Computer action cancelled')
+                if not dispatched and self.clock() - before['captured_at'] > self.ttl:
+                    raise TimeoutError('Observation expired during control readback')
+                after = self._capture(ctx.secret_scope, background, expected_value=expected_value)
+                if token.is_set():
+                    raise LockCancelled('Computer action cancelled')
                 verification = 'post_observation'
                 if background:
                     if readback == 'already_in_state':
@@ -339,18 +353,21 @@ class ComputerSession:
                         verification = readback or 'dispatched_with_post_observation'
                     final_element = next((row for row in after['state']['elements'] if row['ref'] == args['ref']), None)
                     trace.state('after', final_element)
-                    if _contradicts_readback(readback, element, final_element):
+                    if not _confirms_readback(args['action'], readback, element, final_element):
                         self._observations.pop(ctx.secret_scope, None)
                         if not dispatched:
                             return self._failure('stale_observation', '控件状态已变化，请重新观察。')
                         return self._failure('computer_outcome_unknown',
-                            '控件读回后一度符合要求，但新的观察显示状态又发生变化。请核对目标，避免重复操作。', unknown=True)
+                            '最新观察未能确认同一控件仍符合要求。请核对目标，避免重复操作。', unknown=True)
                 meta = {
                     'execution_state': 'completed', 'verification': verification,
                     'changed': after['revision'] != before['revision']}
                 if background and args['action'] == 'type_text' and readback == 'scroll_into_view':
                     meta['readback_refresh'] = readback
-                return ToolResult(True, self._receipt(ctx, after), meta=meta)
+                receipt = self._receipt(ctx, after)
+                if token.is_set():
+                    raise LockCancelled('Computer action cancelled')
+                return ToolResult(True, receipt, meta=meta)
             except Exception as exc:
                 self._observations.pop(ctx.secret_scope, None)
                 if not dispatched:
@@ -361,6 +378,8 @@ class ComputerSession:
                     if self.clock() - before['captured_at'] > self.ttl:
                         return self._failure('stale_observation', 'Observation expired; observe again')
                     return self._failure('preparation_failed', str(exc))
+                if token.is_set():
+                    return self._failure('cancelled_after_dispatch', 'Action may have completed; observe before continuing', unknown=True)
                 return self._failure('computer_outcome_unknown', str(exc), unknown=True)
 
 

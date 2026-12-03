@@ -20,6 +20,7 @@ from qt_frontend.coding_service import CodingService
 from qt_frontend.run_service import RunService
 from qt_frontend.terminal_service import TerminalService
 from revon.compat import desktop_config
+from revon.computer_coordinates import INPUT_NAMES
 
 
 class ServiceHost:
@@ -83,13 +84,14 @@ class ServiceHost:
             schemas.extend(lane.schemas())
         self.emit('service_tools', schemas=schemas, computerGrant=lane.session.grant_id if lane else '')
 
-    def work(self, fn, *, cancel_event=None):
+    def work(self, fn, *, cancel_event=None, call_id=''):
         with self.lock:
             if self.closed.is_set():
                 raise RuntimeError('服务已关闭。')
             if self.running:
                 raise RuntimeError('请等待当前操作结束。')
             self.running = True
+            self.active_call = call_id
             # Arm the worker's stop button at admission, before the thread starts.
             self.cancel = cancel_event if cancel_event is not None else threading.Event()
             self.cancel.clear()
@@ -102,6 +104,7 @@ class ServiceHost:
             finally:
                 with self.lock:
                     self.running = False
+                    self.active_call = ''
                     # A Coding request can arrive while another operation owns
                     # the worker, or just as the previous task finishes.
                     if not self.closed.is_set():
@@ -179,6 +182,9 @@ class ServiceHost:
         if self.pages.unsaved:
             raise ValueError('请先保存或放弃当前项目的编辑内容。')
         self.coding.close()
+        revoke_computer = target.root != self.workspace and self.pages.computer is not None
+        if revoke_computer:
+            self.pages.computer.close()
         with self.lock:
             self.terminal.close()
             self.workspace = target.root
@@ -194,6 +200,10 @@ class ServiceHost:
             self.pages.boundary, self.pages.directory = target, ''
             self.pages.documents.clear()
             self.pages.active_document = ''
+        if revoke_computer:
+            self.publish_tools()
+            if self.page == 'computer':
+                self.pages.publish('computer')
         prefs = SessionStore.read(desktop_config(self.home), {})
         SessionStore.atomic(desktop_config(self.home), {**prefs, 'project_workspace': str(target.root)})
         self.gateway.workspace = target.root
@@ -248,29 +258,41 @@ class ServiceHost:
             self.pages.update_document(row['path'], row['text'], row['version'])
         elif command == 'call_tool':
             def invoke():
-                self.active_call = row['id']
                 try:
+                    if self.cancel.is_set():
+                        self.emit('call_result', id=row['id'], result={'ok': False, 'error': '操作已取消',
+                                  'meta': {'error_code': 'cancelled', 'execution_state': 'not_started'}})
+                        return
                     name, args = row['name'], row['arguments']
                     if name.startswith('computer_'):
+                        from qt_frontend.computer_service import InactiveWindowGrant
                         computer = self.pages.computer
-                        if not computer:
-                            raise PermissionError('请先选择窗口并截图。')
-                        result = computer.call(name, args, grant=row.get('computerGrant') or '')
+                        try:
+                            if not computer:
+                                raise InactiveWindowGrant('请先选择目标窗口。')
+                            result = computer.call(name, args, grant=row.get('computerGrant') or '')
+                        except InactiveWindowGrant as exc:
+                            result = {'ok': False, 'error': str(exc),
+                                      'meta': {'error_code': 'inactive_window_grant', 'execution_state': 'not_started'}}
                     else:
                         result = self.pages.connectors.invoke(name, args, self.policy(),
                             approve=self.approve, cancel_event=self.cancel, agent=True)
                     self.emit('call_result', id=row['id'], result=result)
                 except Exception as exc:
-                    self.emit('call_result', id=row['id'], result={'ok': False, 'error': str(redact(str(exc)))})
-                finally:
-                    self.active_call = ''
+                    result = {'ok': False, 'error': str(redact(str(exc)))}
+                    if row['name'].startswith('computer_'):
+                        possible_input = row['name'] in INPUT_NAMES or row['name'] == 'computer_act'
+                        result['meta'] = {'execution_state': 'unknown' if possible_input else 'not_started'}
+                    self.emit('call_result', id=row['id'], result=result)
             try:
-                self.work(invoke)
+                self.work(invoke, call_id=row['id'])
             except Exception as exc:
-                self.emit('call_result', id=row['id'], result={'ok': False, 'error': str(redact(str(exc)))})
+                self.emit('call_result', id=row['id'], result={'ok': False, 'error': str(redact(str(exc))),
+                          'meta': {'execution_state': 'not_started'}})
         elif command == 'cancel_call':
-            if row.get('id') == self.active_call:
-                self.cancel.set()
+            with self.lock:
+                if self.active_call and row.get('id') == self.active_call:
+                    self.cancel.set()
         elif command == 'computer_settings':
             if self.pages.computer:
                 self.pages.computer.settings_changed(row.get('values'))

@@ -94,6 +94,29 @@ def mock_com(window):
 
 
 class BackgroundTreeTests(unittest.TestCase):
+    def test_edge_document_must_still_be_active_after_scan_and_at_dispatch(self):
+        for swapped_during_scan in (True, False):
+            with self.subTest(swapped_during_scan=swapped_during_scan):
+                window, page, replacement = Mock(), Mock(), Mock()
+                page.GetRuntimeId.return_value = (10,)
+                replacement.GetRuntimeId.return_value = (11,)
+                button = Node('submit', 42)
+                button.CurrentProcessId, button.CurrentIsPassword, button.CurrentIsEnabled = 17, False, True
+                button.CurrentControlType = button.CachedControlType
+                button.GetCurrentPattern = Mock()
+                invoke = button.GetCurrentPattern.return_value.QueryInterface.return_value.Invoke
+                page.BuildUpdatedCache.return_value = Node(children=[button])
+                guard = Mock()
+                sequence = [page, replacement] if swapped_during_scan else [page, page, replacement]
+                with mock_com(window), patch.object(background, '_edge_document', side_effect=sequence):
+                    with self.assertRaisesRegex(ValueError, '网页已变化'):
+                        with contextmanager(background._snapshot)(93, 17, edge_page=True) as (state, dispatch):
+                            self.assertFalse(swapped_during_scan)
+                            self.assertEqual(state['document_ref'], (10,))
+                            dispatch('uia:42', 'click', '', guard)
+                invoke.assert_not_called()
+                guard.assert_not_called()
+
     def test_provider_order_nesting_and_bounded_lookahead(self):
         sibling = Node('last', 2)
         deep = Node('inner', 1)

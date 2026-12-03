@@ -11,21 +11,35 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import time
 import zlib
 
 
 def _chunk(kind, data):
-    return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    crc = zlib.crc32(data, zlib.crc32(kind))
+    return b''.join((struct.pack('>I', len(data)), kind, data, struct.pack('>I', crc)))
+
+
+def _compress_rows(rgba, stride, level, limit):
+    """Filter type zero per row. Stop as soon as this level cannot meet the wire limit."""
+    source = memoryview(rgba)
+    encoder = zlib.compressobj(level)
+    data = bytearray()
+    for start in range(0, len(source), stride):
+        data.extend(encoder.compress(b'\0' + source[start:start+stride]))
+        if len(data) > limit:
+            return None
+    data.extend(encoder.flush())
+    return data if len(data) <= limit else None
 
 
 def _encode_png(width, height, rgba, *, local_preview=False):
-    scan = b''.join(b'\0' + rgba[y*width*4:(y+1)*width*4] for y in range(height))
-    data = zlib.compress(scan, 3 if local_preview else 6)
     # Signature, IHDR, IDAT and IEND add 57 bytes to the compressed pixels.
     limit = 8 * 1024 * 1024 - 57
-    if local_preview and len(data) > limit:
-        data = zlib.compress(scan, 6)
-    if len(data) > limit:
+    data = _compress_rows(rgba, width*4, 3 if local_preview else 6, limit)
+    if local_preview and data is None:
+        data = _compress_rows(rgba, width*4, 6, limit)
+    if data is None:
         raise ValueError('Screenshot exceeds 8 MiB')
     header = struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0)
     return b'\x89PNG\r\n\x1a\n' + _chunk(b'IHDR', header) + _chunk(b'IDAT', data) + _chunk(b'IEND', b'')
@@ -75,19 +89,22 @@ def _capture(window, process_id, *, local_preview=False):
         if not g.GdiFlush(): raise OSError('Screenshot drawing did not flush')
         driver._validate()
         after = w.RECT(); u.GetWindowRect(window, c.byref(after))
-        if bytes(after) != bytes(rect) or driver.geometry() != geometry:
+        if (geometry['rect'] != [rect.left, rect.top, rect.right, rect.bottom]
+                or bytes(after) != bytes(rect) or driver.geometry() != geometry):
             raise ValueError('Window moved during capture; retry preview')
         raw = c.string_at(bits, width*height*4)
         rgba = bytearray(len(raw))
         rgba[0::4], rgba[1::4], rgba[2::4], rgba[3::4] = raw[2::4], raw[1::4], raw[0::4], b'\xff'*(width*height)
+        del raw
         png = _encode_png(width, height, rgba, local_preview=local_preview)
         cl,ct,cr,cb = geometry['client_rect']
         left,top = cl-rect.left,ct-rect.top
         if not (0 <= left < cr-rect.left <= width and 0 <= top < cb-rect.top <= height):
             raise ValueError('Client geometry is outside the captured image')
         client_hash = hashlib.sha256()
+        pixels = memoryview(rgba)
         for row in range(top,cb-rect.top):
-            client_hash.update(rgba[(row*width+left)*4:(row*width+cr-rect.left)*4])
+            client_hash.update(pixels[(row*width+left)*4:(row*width+cr-rect.left)*4])
         return {'png':png, 'width':width, 'height':height, **geometry,
                 'client_sha256':client_hash.hexdigest()}
     finally:
@@ -110,34 +127,46 @@ def capture_window(window, process_id, *, cancelled=None, timeout=6, inspect=Non
         cwd=root, env=env, stdin=subprocess.DEVNULL if request is None else subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    import time
     deadline = time.monotonic() + timeout
     try:
         while True:
             if cancelled is not None and cancelled.is_set(): raise RuntimeError('Capture cancelled')
-            if time.monotonic() >= deadline: raise TimeoutError('Window capture exceeded time budget')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0: raise TimeoutError('Window capture exceeded time budget')
             try:
-                data, error = process.communicate(input=request, timeout=.1)
+                data, error = process.communicate(input=request, timeout=min(.1, remaining))
                 break
             except subprocess.TimeoutExpired:
                 request = None  # communicate resumes its existing pipes on the next poll
+        if cancelled is not None and cancelled.is_set(): raise RuntimeError('Capture cancelled')
+        if time.monotonic() >= deadline: raise TimeoutError('Window capture exceeded time budget')
         if process.returncode != 0:
             raise RuntimeError(error.decode('utf-8', 'replace')[-500:])
         if len(data) < 4: raise ValueError('Incomplete capture metadata')
         size = struct.unpack('>I',data[:4])[0]
-        if not 0 < size <= (131072 if inspect is not None else 4096): raise ValueError('Invalid capture metadata size')
+        if not 0 < size <= min(len(data) - 4, 131072 if inspect is not None else 4096):
+            raise ValueError('Invalid capture metadata size')
         metadata = json.loads(data[4:4+size])
         data = data[4+size:]
-        if not data.startswith(b'\x89PNG\r\n\x1a\n') or len(data) > 8*1024*1024:
+        # The private worker emits exactly IHDR, IDAT, IEND. Reject a partial or
+        # corrupted receipt before publishing the image or arming its coordinates.
+        if (not 57 < len(data) <= 8*1024*1024 or not data.startswith(b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR')
+                or not data.endswith(_chunk(b'IEND', b'')) or data[37:41] != b'IDAT'
+                or struct.unpack_from('>I', data, 33)[0] != len(data) - 57
+                or zlib.crc32(data[12:29]) != struct.unpack_from('>I', data, 29)[0]
+                or zlib.crc32(memoryview(data)[37:-16]) != struct.unpack_from('>I', data, len(data) - 16)[0]):
             raise ValueError('Capture returned an invalid PNG')
         width, height = struct.unpack('>II', data[16:24])
-        if metadata['width'] != width or metadata['height'] != height:
+        if (not isinstance(metadata, dict) or not 0 < width * height <= 16000000
+                or metadata.get('width') != width or metadata.get('height') != height):
             raise ValueError('Capture metadata and PNG dimensions differ')
         return {**metadata, 'png': data, 'sha256': hashlib.sha256(data).hexdigest(),
                 'target': f'win32:{int(process_id)}:{int(window)}'}
     finally:
-        if process.poll() is None: process.kill()
-        process.communicate()
+        if process.returncode is None:
+            if process.poll() is None:
+                process.kill()
+            process.communicate()
 
 
 if __name__ == '__main__':

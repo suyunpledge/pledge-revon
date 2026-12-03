@@ -67,6 +67,51 @@ class CoordinateTests(unittest.TestCase):
         self.assertNotEqual(json.loads(result['content'])['observation_id'],frame['observation_id'])
         self.assertFalse(lane.call('computer_click',self.args(frame))['ok'])
 
+    def test_old_ref_leaves_newer_observation_usable_for_pointer_and_keyboard(self):
+        self.driver.activate_for_keyboard = Mock()
+        self.driver.keyboard_input = Mock()
+        lane = self.lane()
+        old = self.observe(lane)
+        current = self.observe(lane)
+        self.assertFalse(lane.call('computer_click', self.args(old))['ok'])
+        key_args = {'key': 'enter', 'reason': 'confirm field', 'observation_id': old['observation_id']}
+        self.assertFalse(lane.call('computer_key', key_args)['ok'])
+        self.assertTrue(lane.call('computer_key', {**key_args, 'observation_id': current['observation_id']})['ok'])
+        self.driver.keyboard_input.assert_called_once()
+        self.assertFalse(self.driver.sent)
+
+    def test_expired_approval_never_activates_window(self):
+        self.driver.activate_for_click = Mock()
+        self.driver.activate_for_keyboard = Mock()
+        self.driver.keyboard_input = Mock()
+        tick = [1.]
+        self.computer.clock = lambda: tick[0]
+        def late_approval(*_):
+            tick[0] += self.computer.ttl + 1
+            return True
+        self.approve.side_effect = late_approval
+        lane = self.lane()
+        for name in ('computer_click', 'computer_key'):
+            frame = self.observe(lane)
+            args = self.args(frame) if name == 'computer_click' else {
+                'key': 'enter', 'reason': 'confirm field', 'observation_id': frame['observation_id']}
+            result = lane.call(name, args)
+            self.assertEqual(result['meta']['error_code'], 'stale_observation')
+        self.driver.activate_for_click.assert_not_called()
+        self.driver.activate_for_keyboard.assert_not_called()
+        self.assertFalse(self.driver.sent)
+        self.driver.keyboard_input.assert_not_called()
+
+    def test_missing_or_replaced_post_observation_is_unknown_and_cannot_chain(self):
+        for after in ({'client_sha256': 'wrong'}, {**self.driver.screenshot(), 'target': 'fixture:other'}):
+            self.driver.observed_screenshot = lambda **kwargs: self.driver.screenshot()
+            lane = self.lane()
+            frame = self.observe(lane)
+            self.driver.observed_screenshot = Mock(return_value=after)
+            result = lane.call('computer_click', self.args(frame))
+            self.assertEqual(result['meta']['execution_state'], 'unknown')
+            self.assertNotIn(self.scope, self.computer.visual.observations)
+
     def test_dense_window_returns_chainable_observations_for_reads_and_clicks(self):
         controls = [{'label': 'field ' + str(i) + 'x'*70, 'id': 'container.'*12 + str(i),
                      'role': 'edit', 'enabled': True} for i in range(64)]
@@ -147,8 +192,11 @@ class CoordinateTests(unittest.TestCase):
         original=self.driver.coordinate_click
         def clicked(*args,**kwargs):original(*args,**kwargs);self.cancel.set()
         self.driver.coordinate_click=clicked
+        self.driver.observed_screenshot = Mock(side_effect=AssertionError('cancelled readback must not start'))
         result=lane.call('computer_click',self.args(frame))
         self.assertEqual(result['meta']['execution_state'],'unknown')
+        self.assertEqual(result['meta']['error_code'],'cancelled_after_dispatch')
+        self.driver.observed_screenshot.assert_not_called()
         self.assertEqual(len(self.driver.sent),1)
 
     def test_target_cancellation_supports_router_wait(self):

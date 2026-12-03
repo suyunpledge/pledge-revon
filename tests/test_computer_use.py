@@ -131,6 +131,23 @@ class ComputerTests(unittest.TestCase):
         args.update(offset=fresh['next_offset'], observation_id=fresh['observation_id'])
         self.assertEqual(self.registry.invoke('computer_observe', args, self.ctx).meta['error_code'], 'stale_observation')
 
+    def test_page_size_accounts_for_unicode_escapes_and_cursor_digit_boundaries(self):
+        from types import SimpleNamespace
+        rows = [{'ref': str(i), 'name': '会话 "a"\n', 'actions': ['click']} for i in range(105)]
+        state = {'state': {'elements': rows}, 'input_mode': 'background'}
+        ctx = SimpleNamespace(secret_scope=SimpleNamespace(protect=lambda value: value), extras={})
+        def encoded_page(offset, end):
+            page = {**state, 'state': {'elements': rows[offset:end]}, 'offset': offset}
+            if end < len(rows):
+                page['next_offset'] = end
+            return json.dumps(page, ensure_ascii=False, separators=(',', ':'))
+        for offset, end in ((0, 9), (0, 10), (95, 99), (95, 100), (95, 105)):
+            for delta in (0, -1):
+                with self.subTest(offset=offset, end=end, delta=delta):
+                    ctx.extras['artifact_inline_limit'] = len(encoded_page(offset, end)) + delta
+                    receipt = ComputerSession._receipt(ctx, state, offset)
+                    self.assertEqual(receipt, encoded_page(offset, end + delta))
+
     def test_stale_state_and_expiry_do_not_send_input(self):
         observation = self.observe(); self.driver.text = 'external edit'
         self.assertEqual(self.act(observation).meta['error_code'], 'stale_observation')
@@ -187,6 +204,71 @@ class ComputerTests(unittest.TestCase):
         self.assertNotIn('hello', json.dumps(result.as_dict()))
         self.assertEqual(self.driver.inputs, ['hello'])
 
+    def test_stateful_receipt_requires_current_ref_role_and_final_evidence(self):
+        initial = {'ref': 'option', 'class': 'radio_button', 'selected': False, 'actions': ['click']}
+        for final in (None, {**initial, 'class': 'list_item', 'selected': True},
+                      {k: v for k, v in initial.items() if k != 'selected'}):
+            with self.subTest(final=final):
+                captures = iter([[initial], [initial], [final] if final else []])
+                writes = []
+                @contextmanager
+                def controls():
+                    def dispatch(ref, action, text, before_input):
+                        before_input()
+                        writes.append(ref)
+                        return 'select_readback'
+                    yield {'elements': next(captures)}, dispatch
+                self.driver.background_controls = controls
+                observation = self.session.observe(self.ctx, background=True)
+                args = {'ref': 'option', 'action': 'click', 'observation_id': json.loads(observation.content)['observation_id']}
+                result = self.session.act(args, self.ctx, background=True)
+                self.assertEqual(result.meta['execution_state'], 'unknown')
+                self.assertEqual(self.session.act(args, self.ctx, background=True).meta['error_code'], 'stale_observation')
+                self.assertEqual(writes, ['option'])
+
+    def test_missing_final_private_witness_is_unknown_even_if_edit_still_listed(self):
+        import hashlib
+        initial = {'elements': [{'ref': 'edit', 'class': 'edit', 'actions': ['type_text']}],
+                   '_value_digests': {'edit': hashlib.sha256(b'old').hexdigest()}}
+        for final in ({'elements': initial['elements']}, {**initial, '_value_digests': {}}):
+            with self.subTest(final_fields=list(final)):
+                snapshots = iter((initial, initial, final))
+                @contextmanager
+                def controls():
+                    def dispatch(ref, action, text, before_input):
+                        before_input()
+                    yield next(snapshots), dispatch
+                self.driver.background_controls = controls
+                state = json.loads(self.session.observe(self.ctx, background=True).content)
+                result = self.session.act({'ref': 'edit', 'action': 'type_text', 'text': 'new',
+                    'observation_id': state['observation_id']}, self.ctx, background=True)
+                self.assertEqual(result.meta['execution_state'], 'unknown')
+                self.assertTrue(result.meta['control_trace']['dispatched'])
+
+    def test_button_can_close_form_while_noop_selection_must_still_be_observable(self):
+        for evidence, role, should_dispatch in (('dispatched_with_post_observation', 'button', True),
+                                                ('already_in_state', 'radio_button', False)):
+            with self.subTest(evidence=evidence):
+                row = {'ref': 'target', 'class': role, 'selected': True, 'actions': ['click']}
+                captures = iter([[row], [row], []])
+                @contextmanager
+                def controls():
+                    def dispatch(ref, action, text, before_input):
+                        if should_dispatch:
+                            before_input()
+                        return evidence
+                    yield {'elements': next(captures)}, dispatch
+                self.driver.background_controls = controls
+                state = json.loads(self.session.observe(self.ctx, background=True).content)
+                result = self.session.act({'ref': 'target', 'action': 'click', 'observation_id': state['observation_id']},
+                                          self.ctx, background=True)
+                self.assertEqual(result.ok, should_dispatch)
+                self.assertEqual(result.meta['control_trace']['dispatched'], should_dispatch)
+                if should_dispatch:
+                    self.assertEqual(result.meta['verification'], evidence)
+                else:
+                    self.assertEqual(result.meta['error_code'], 'stale_observation')
+
     def test_revocation_at_dispatch_stops_post_action_reads_and_replay(self):
         from unittest.mock import Mock
         observed = self.observe()
@@ -198,6 +280,28 @@ class ComputerTests(unittest.TestCase):
         self.driver.observe.assert_called_once()  # pre-dispatch revalidation only
         self.assertFalse(self.act(observed).ok)
         self.driver.act.assert_called_once()
+
+    def test_withdrawn_grant_cannot_publish_a_receipt_or_a_new_ref(self):
+        from unittest.mock import patch
+        def revoke_during_serialization(*args):
+            self.session.revoke()
+            return 'stale private receipt'
+
+        ref = self.observe()
+        with patch.object(self.session, '_receipt', side_effect=revoke_during_serialization):
+            result = self.act(ref)
+        self.assertEqual(result.meta['error_code'], 'cancelled_after_dispatch')
+        self.assertEqual(result.meta['execution_state'], 'unknown')
+        self.assertFalse(result.content)
+        self.assertNotIn(self.ctx.secret_scope, self.session._observations)
+        self.assertEqual(self.driver.inputs, ['hello'])
+
+        fresh = ComputerSession(self.driver)
+        with patch.object(fresh, '_receipt', side_effect=lambda *_: fresh.revoke() or 'stale private receipt'):
+            result = fresh.observe(self.ctx)
+        self.assertEqual(result.meta['error_code'], 'cancelled')
+        self.assertFalse(result.content)
+        self.assertNotIn(self.ctx.secret_scope, fresh._observations)
 
     def test_approval_denial_and_change_during_approval(self):
         observation = self.observe(); self.session.approve = None

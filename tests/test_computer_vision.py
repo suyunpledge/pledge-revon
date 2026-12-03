@@ -68,9 +68,31 @@ class VisionTests(unittest.TestCase):
         self.assertEqual(zlib.decompress(preview[41:41+size]), b'\0' + pixels)
         compact = zlib.compress(b'\0' + pixels, 6)
         reference = fixture_png()
-        with patch('revon.computer_capture.zlib.compress', side_effect=[bytes(8*1024*1024), compact]) as encode:
+        with patch('revon.computer_capture._compress_rows', side_effect=[None, compact]) as encode:
             self.assertEqual(_encode_png(2, 1, pixels, local_preview=True), reference)
-        self.assertEqual([args[1] for args, _ in encode.call_args_list], [3, 6])
+        self.assertEqual([args[2] for args, _ in encode.call_args_list], [3, 6])
+
+    def test_capture_rejects_late_or_damaged_worker_output(self):
+        metadata = json.dumps({'width': 2, 'height': 1}).encode()
+        header = struct.pack('>I', len(metadata)) + metadata
+        png = fixture_png()
+        process = Mock(returncode=0)
+        with patch('revon.computer_capture.subprocess.Popen', return_value=process):
+            for bad in (png[:24], png[:-1], png[:42] + bytes([png[42] ^ 1]) + png[43:]):
+                process.communicate.return_value = (header + bad, b'')
+                with self.assertRaisesRegex(ValueError, 'invalid PNG'):
+                    capture_window(1, 2)
+            process.communicate.return_value = (header + png, b'')
+            with patch('revon.computer_capture.time.monotonic', side_effect=[0, .01, 1.5]):
+                with self.assertRaises(TimeoutError):
+                    capture_window(1, 2, timeout=1)
+            cancel = threading.Event()
+            def finish(**kwargs):
+                cancel.set()
+                return header + png, b''
+            process.communicate.side_effect = finish
+            with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+                capture_window(1, 2, cancelled=cancel)
 
     def test_local_capture_has_receipt_and_no_pixels_in_journal(self):
         lane = self.lane(False, mode=Mode.READ_ONLY, sandbox=Sandbox.READ_ONLY)

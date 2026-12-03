@@ -115,10 +115,12 @@ def load_bgr(image: bytes | str | Path) -> Any:
             raise ValueError("screen text needs a single-frame image")
         with ImageOps.exif_transpose(source) as oriented, oriented.convert("RGBA") as rgba:
             pixels = np.asarray(rgba)
+    # Windows capture emits opaque RGBA. Skip full-frame 16-bit blending buffers.
+    if (pixels[:, :, 3] == 255).all():
+        return cv2.cvtColor(pixels, cv2.COLOR_RGBA2BGR)
     rgb = pixels[:, :, :3].astype(np.uint16)
     alpha = pixels[:, :, 3:4].astype(np.uint16)
-    if (alpha < 255).any():
-        rgb = (rgb * alpha + 255 * (255 - alpha) + 127) // 255
+    rgb = (rgb * alpha + 255 * (255 - alpha) + 127) // 255
     return cv2.cvtColor(rgb.astype(np.uint8), cv2.COLOR_RGB2BGR)
 
 

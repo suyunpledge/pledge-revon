@@ -374,12 +374,18 @@ def list_elements(
     count = found.Length
     truncated = count > max_elements
     for i in range(min(count, max_elements)):
-        element = found.GetElement(i)
-        if process_id is not None:
-            if (_cached(element, _PROPERTIES["process_id"]) != process_id
-                    or _cached(element, _PROPERTIES["password"]) != False):
-                continue
-        item = _describe(element, include_value=process_id is None)
+        try:
+            element = found.GetElement(i)
+            if process_id is not None:
+                if (_cached(element, _PROPERTIES["process_id"]) != process_id
+                        or _cached(element, _PROPERTIES["password"]) != False):
+                    continue
+            item = _describe(element, include_value=process_id is None)
+        except Exception:
+            # Providers can lose one child during enumeration or return an invalid
+            # rectangle. The remaining nodes are useful, but cannot prove uniqueness.
+            truncated = True
+            continue
         if item is not None and (region is None or _intersects(item["bbox_px"], region)):
             items.append(item)
     items.sort(key=lambda e: (e["bbox_px"][1], e["bbox_px"][0]))

@@ -438,6 +438,24 @@ class WorkbenchTests(unittest.TestCase):
         until(lambda: toggle.isVisible() and '(1)' in toggle.property('text'))
         self.assertEqual(visible_steps(), [])
 
+    def test_screen_input_cancelled_before_send_or_missing_its_service_receipt(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        send = Mock()
+        client = SimpleNamespace(_closing=False, _service_calls={}, _serviceCommand=send)
+        cancel = threading.Event()
+        cancel.set()
+        result = WorkbenchController.call_service(client, 'computer_act', {}, cancel, 'grant')
+        send.emit.assert_not_called()
+        self.assertEqual(result['meta']['execution_state'], 'not_started')
+
+        cancel.clear()
+        # _finished wakes the waiting thread when the child exits before sending a receipt.
+        send.emit.side_effect = lambda request: client._service_calls[request['id']]['done'].set()
+        result = WorkbenchController.call_service(client, 'computer_act', {}, cancel, 'grant')
+        self.assertEqual(result['meta']['execution_state'], 'unknown')
+        self.assertFalse(client._service_calls)
+
     def test_computer_preview_maps_only_image_pixels_and_disarms_on_refresh(self):
         from unittest.mock import patch
         from PySide6.QtCore import QPointF

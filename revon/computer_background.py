@@ -195,6 +195,11 @@ def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
             document_id = tuple(window.GetRuntimeId())
             if verify_document:
                 verify_document(document_id)
+
+            def check_document():
+                active = _edge_document(browser, client, uia, pid)
+                if tuple(active.GetRuntimeId()) != document_id:
+                    raise ValueError('Edge 当前网页已变化，请重新核对目标网页。')
         properties = ('RuntimeId', 'Name', 'ControlType', 'ProcessId', 'IsEnabled', 'IsPassword',
                       'IsInvokePatternAvailable', 'IsTogglePatternAvailable',
                       'IsSelectionItemPatternAvailable', 'IsValuePatternAvailable',
@@ -271,6 +276,9 @@ def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
                  '_value_revision': hashlib.sha256(json.dumps(list(values.items())).encode()).hexdigest(),
                  '_value_digests': values}
         if edge_page:
+            # Building a large tree may outlive the active tab. Do not publish a
+            # tree for a document that ceased being selected during enumeration.
+            check_document()
             state['document_ref'] = document_id
 
         def dispatch(ref, action, text, before_input):
@@ -282,21 +290,27 @@ def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
                        'value': 'Value', 'expand': 'ExpandCollapse', 'collapse': 'ExpandCollapse'}[op]
             raw = element.GetCurrentPattern(getattr(uia, 'UIA_' + pattern + 'PatternId'))
             handle = raw.QueryInterface(getattr(uia, 'IUIAutomation' + pattern + 'Pattern'))
+
+            def start_input():
+                if edge_page:
+                    check_document()
+                if (element.CurrentProcessId != pid or element.CurrentIsPassword
+                        or not element.CurrentIsEnabled or element.CurrentControlType != element.CachedControlType):
+                    raise ValueError('目标控件已变化，请重新观察。')
+                before_input()
+
             def refresh():
-                current = _edge_document(browser, client, uia, pid)
-                if tuple(current.GetRuntimeId()) != document_id or element.CurrentIsPassword or not element.CurrentIsEnabled:
-                    raise ValueError('网页或控件已变化，请核对操作结果。')
                 raw_scroll = element.GetCurrentPattern(uia.UIA_ScrollItemPatternId)
                 if not raw_scroll:
                     return False
                 scroll = raw_scroll.QueryInterface(uia.IUIAutomationScrollItemPattern)
-                before_input()
+                start_input()
                 scroll.ScrollIntoView()
                 return True
 
             refresh_state = refresh if edge_page else None
             if op == 'value':
-                return _set_value(handle, text, before_input, observed_digest=values[ref], refresh=refresh_state)
+                return _set_value(handle, text, start_input, observed_digest=values[ref], refresh=refresh_state)
             state_field = {'toggle': 'checked', 'select': 'selected',
                            'expand': 'expand_state', 'collapse': 'expand_state'}.get(op)
             observed = row.get(state_field)
@@ -306,7 +320,7 @@ def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
                 raw_toggle = element.GetCurrentPattern(uia.UIA_TogglePatternId)
                 if raw_toggle:
                     radio_toggle = raw_toggle.QueryInterface(uia.IUIAutomationTogglePattern)
-            return _act_on_pattern(handle, op, observed, before_input, radio_toggle=radio_toggle,
+            return _act_on_pattern(handle, op, observed, start_input, radio_toggle=radio_toggle,
                                    refresh=refresh_state)
 
         yield state, dispatch

@@ -184,11 +184,11 @@ class WindowsControlDriver:
         self.u.SendMessageTimeoutW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM,
                                              w.UINT, w.UINT, c.POINTER(c.c_size_t)]
         self.u.SendMessageTimeoutW.restype = w.LPARAM
-        self._validate()
+        self._validate_identity()
 
     def background_controls(self):
         from .computer_background import window_controls
-        self._validate()
+        self._validate_identity()
         if self.edge_page:
             return window_controls(self.window, self.process_id, edge_page=True, verify_document=self._verify_edge_document)
         return window_controls(self.window, self.process_id)
@@ -302,10 +302,10 @@ class WindowsControlDriver:
         self.u.GetGUIThreadInfo.argtypes=[w.DWORD,c.POINTER(_ThreadInfo)]
         self.u.SendInput.argtypes=[w.UINT,c.POINTER(_Input),c.c_int];self.u.SendInput.restype=w.UINT
 
-    def _input_thread(self):
+    def _input_thread(self, thread_id=0):
         info = _ThreadInfo()
         info.size = c.sizeof(info)
-        if not self.u.GetGUIThreadInfo(0, c.byref(info)):
+        if not self.u.GetGUIThreadInfo(thread_id, c.byref(info)):
             raise CoordinateNotStarted('Foreground input thread unavailable on this desktop; no input was sent')
         return info
 
@@ -318,7 +318,32 @@ class WindowsControlDriver:
                 self.u.SendInput(1,c.byref(event),c.sizeof(_Input))
             raise RuntimeError(f'Native input outcome unknown: {sent}/{len(events)} input events inserted; do not replay')
 
-    def keyboard_input(self, frame, events, *, cancelled=None):
+    def _scoped_keyboard_target(self, info):
+        if info.active != self.window or not (info.focus or info.menu):
+            return None
+        for hwnd in (info.focus, info.menu):
+            if hwnd and hwnd != self.window:
+                owner = w.DWORD()
+                self.u.GetWindowThreadProcessId(hwnd, c.byref(owner))
+                if owner.value != self.process_id or not self.u.IsChild(self.window, hwnd):
+                    return None
+        return int(info.focus or 0), int(info.menu or 0)
+
+    def keyboard_target(self):
+        """Optional screenshot witness, from the selected window's own input queue."""
+        if getattr(self, 'edge_page', False):
+            return None
+        owner = w.DWORD()
+        thread_id = self.u.GetWindowThreadProcessId(self.window, c.byref(owner))
+        if not thread_id or owner.value != self.process_id:
+            return None
+        self._declare_input()
+        try:
+            return self._scoped_keyboard_target(self._input_thread(thread_id))
+        except CoordinateNotStarted:
+            return None
+
+    def keyboard_input(self, frame, events, *, cancelled=None, expected_target=None):
         """Approved keystrokes for the foreground selected window only (see keyboard_events)."""
         if self.geometry() != {k:frame[k] for k in ('rect','client_rect','dpi')}:
             raise CoordinateNotStarted('Window geometry changed; capture again')
@@ -334,6 +359,11 @@ class WindowsControlDriver:
         # Keyboard navigation inside the selected window's menu is supported.
         if info.capture or info.move:
             raise CoordinateNotStarted('Desktop has mouse capture or a window move in progress')
+        current = self._scoped_keyboard_target(info)
+        if current is None or expected_target is not None and current != expected_target:
+            raise CoordinateNotStarted('Keyboard focus or menu owner changed; observe the selected window again')
+        if self.u.GetForegroundWindow() != self.window:
+            raise CoordinateNotStarted('Selected window lost foreground before keyboard input')
         if cancelled is not None and cancelled.is_set(): raise CoordinateNotStarted('Input cancelled before dispatch')
         self._send(events,_release_keys)
 
@@ -368,6 +398,8 @@ class WindowsControlDriver:
             x,y=round((sx-left)*65535/(width-1)),round((sy-top)*65535/(height-1))
             move=Input(0,Union(mouse=Mouse(x,y,0,0xC001,0,0)))
             if action.startswith('scroll'):
+                if self.u.GetForegroundWindow() != self.window:
+                    raise CoordinateNotStarted('Selected window is not in front; wheel routing is ambiguous')
                 notches=max(1,min(10,int(amount)))*(1 if action=='scroll_up' else -1)
                 events=[move,Input(0,Union(mouse=Mouse(0,0,(notches*120)&0xFFFFFFFF,0x0800,0,0)))]
             else:
@@ -377,6 +409,11 @@ class WindowsControlDriver:
             self._send(events,_release_buttons)
 
     def _validate(self):
+        if getattr(self, 'edge_page', False):
+            raise PermissionError('当前授权仅限所选 Edge 网页控件。整窗截图或输入需要单独绑定窗口。')
+        self._validate_identity()
+
+    def _validate_identity(self):
         owner = w.DWORD()
         if not self.u.IsWindow(self.window):
             raise ValueError('Selected window no longer exists')
@@ -413,6 +450,7 @@ class WindowsControlDriver:
 
     def locate_control(self, frame, element):
         """Map a previously observed native control to a verified screenshot pixel."""
+        self._validate()
         window = int(element['ref'])
         owner = w.DWORD()
         self.u.GetWindowThreadProcessId(window, c.byref(owner))

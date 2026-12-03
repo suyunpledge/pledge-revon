@@ -255,7 +255,7 @@ class WorkspaceService:
             if self.computer is None:
                 from .computer_service import ComputerService
                 self.computer = ComputerService(self.host)
-            data.update(self.computer.view())
+            data.update(self.computer.view(rows))
         return data
 
     def action(self, page, action, values):
@@ -419,10 +419,17 @@ class WorkspaceService:
         elif page == 'connector_accounts':
             self.account_action(action, values)
         elif page == 'computer':
-            self.computer.action(action, values)
+            try:
+                self.computer.action(action, values)
+            finally:
+                # A failed rebind can have already revoked the old window.
+                self.host.publish_tools()
+                self.publish(page)
+                self.host.status()
+            return
         if action == 'save':
             self.host.emit('saved', page=page)
-        if page in {'connector_accounts', 'computer'}:
+        if page == 'connector_accounts':
             self.host.publish_tools()
         self.publish(page)
         self.host.status()

@@ -640,6 +640,85 @@ class NativeServiceTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             service.action('authorize_background', {})
 
+    def test_page_grant_only_offers_document_controls_and_expires_on_project_switch(self):
+        from .computer_service import ComputerService
+        service = self.host.pages.computer = ComputerService(self.host)
+        self.host.profile = 'full'
+        self.host.page = 'computer'
+        service.windows = [{'window': 7, 'process_id': 2, 'title': 'Browser', 'edge': True}]
+        with patch('qt_frontend.computer_service.WindowsControlDriver') as make:
+            driver = make.return_value
+            driver.target_id = 'owned-page'
+            driver.edge_page = True
+            service.action('bind_edge_page', {'id': '7'})
+            service.settings_changed({'clicks': True, 'consent': True})
+            names = {s['function']['name'] for s in service.lane.schemas()}
+            self.assertEqual(names, {'computer_observe', 'computer_act'})
+            self.assertFalse(service.lane.consent)
+            self.assertTrue({'capture', 'local', 'analyze'}.isdisjoint(x['key'] for x in service.view()['actions']))
+            self.assertFalse(service.call('computer_screenshot', {})['ok'])
+            with self.assertRaises(PermissionError):
+                service.settings_changed({'inputMode': 'foreground', 'clicks': True})
+            with self.assertRaises(PermissionError):
+                service.lane.capture()
+            driver.screenshot.assert_not_called()
+            driver.inspect_screenshot.assert_not_called()
+            grant = service.session
+            new_project = self.root / 'other'
+            new_project.mkdir()
+            self.host.set_workspace(str(new_project))
+            self.assertTrue(grant.revoked.is_set())
+            self.assertIsNone(service.lane)
+            self.assertEqual(service.view()['controlSteps'], [])
+            self.host.command({'command': 'call_tool', 'name': 'computer_act', 'id': 'late',
+                               'arguments': {}, 'computerGrant': grant.grant_id})
+            self.host.worker.join(3)
+            result = next(row['result'] for kind, row in self.events if kind == 'call_result' and row['id'] == 'late')
+            self.assertEqual(result['meta']['execution_state'], 'not_started')
+
+    def test_revoke_while_binding_slow_document_does_not_republish_grant(self):
+        from contextlib import contextmanager
+        from .computer_service import ComputerService
+        service = self.host.pages.computer = ComputerService(self.host)
+        self.host.profile = 'full'
+        service.windows = [{'window': 7, 'process_id': 2, 'title': 'Browser', 'edge': True}]
+        entered, release, revoked = threading.Event(), threading.Event(), threading.Event()
+        @contextmanager
+        def pin_document():
+            entered.set()
+            release.wait(5)
+            yield
+        with patch('qt_frontend.computer_service.WindowsControlDriver') as make:
+            make.return_value.background_controls.side_effect = pin_document
+            self.host.command({'command': 'page_action', 'page': 'computer', 'action': 'bind_edge_page', 'values': {'id': '7'}})
+            self.assertTrue(entered.wait(2))
+            def revoke():
+                self.host.command({'command': 'page_action', 'page': 'computer', 'action': 'revoke'})
+                revoked.set()
+            closer = threading.Thread(target=revoke)
+            closer.start()
+            try:
+                self.assertTrue(revoked.wait(2), 'revocation waited for the accessibility provider')
+            finally:
+                release.set()
+                closer.join(3)
+                self.host.worker.join(3)
+        self.assertIsNone(service.lane)
+        self.assertIsNone(service.session)
+        self.assertFalse(any(row['computerGrant'] for kind, row in self.events if kind == 'service_tools'))
+
+    def test_stop_immediately_after_call_admission_prevents_dispatch(self):
+        with patch.object(threading.Thread, 'start', autospec=True):
+            self.host.command({'command': 'call_tool', 'id': 'admitted', 'name': 'computer_act',
+                               'arguments': {}, 'computerGrant': 'grant'})
+            self.host.command({'command': 'cancel_call', 'id': 'other'})
+            self.assertFalse(self.host.cancel.is_set())
+            self.host.command({'command': 'cancel_call', 'id': 'admitted'})
+        self.host.worker.start()
+        self.host.worker.join(3)
+        result = next(row['result'] for kind, row in self.events if kind == 'call_result')
+        self.assertEqual(result['meta'], {'error_code': 'cancelled', 'execution_state': 'not_started'})
+
     def test_manual_computer_capture_waits_for_host_approval(self):
         from revon.computer_use import ComputerSession
         from .computer_service import ComputerService
@@ -685,6 +764,8 @@ class NativeServiceTests(unittest.TestCase):
         self.assertEqual(requests, [('computer_screenshot', {}, before) for before in (0, 0, 1, 1)])
         current = service.view()
         self.assertTrue(current['observationId'])
+        self.assertFalse(service.frame['clickable'])
+        self.assertNotIn(service.scope, service.session.visual.observations)
         self.assertTrue(any(kind == 'page' and row['data'].get('observationId') == current['observationId']
                             for kind, row in self.events))
         with self.assertRaisesRegex(PermissionError, '后台模式'):

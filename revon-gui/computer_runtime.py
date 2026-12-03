@@ -14,10 +14,13 @@ class ComputerLane:
         self.session, self.scope = session, scope
         self.cancel = TargetCancellation(cancel, session.revoked)
         self.rows, self.selection, self.environment = rows, selection, environment
-        self.consent = consent
+        self.page_only = getattr(session.driver, 'edge_page', False) is True
         if input_mode not in {'background', 'foreground'}:
             raise ValueError('未知的窗口输入方式。')
         self.background = input_mode == 'background'
+        if self.page_only and not self.background:
+            raise ValueError('网页授权仅支持后台控件。前台输入需要重新选择整个窗口。')
+        self.consent = consent and not self.page_only
         self.clicks, self.approve = clicks, approve
         self.last_frame = None
         registry = ToolRegistry()
@@ -101,8 +104,12 @@ class ComputerLane:
                     'reason':reason},
                     'required':['observation_id','key','reason'],'additionalProperties':False}),
                 trusted=True,effect=ToolEffect.DELEGATED_WRITE,requires=('computer',))
-        # Selection is an explicit read grant. Existing denies/asks/sandbox remain authoritative.
-        policy = replace(policy, allow=tuple(policy.allow) + tuple(READ_NAMES))
+        if self.page_only:
+            # PrintWindow captures the whole browser. Only UIA is scoped to the pinned document.
+            registry.unregister('computer_screenshot')
+            registry.unregister('computer_vision')
+        reads = ('computer_observe',) if self.page_only else tuple(READ_NAMES)
+        policy = replace(policy, allow=tuple(policy.allow) + reads)
         self.ctx = create_execution_context(home=home, workspace=workspace, policy=policy,
             registry=registry, cancellation=self.cancel, secret_scope=scope,
             capabilities={'computer': session}, agent='work-computer')
@@ -114,6 +121,8 @@ class ComputerLane:
 
     def capture(self, control=None, inspect=None, *, observe=False):
         self.check()
+        if self.page_only:
+            raise PermissionError('网页授权仅允许读取已绑定页面的控件。截图需要重新选择整个窗口。')
         if self.background and control:
             raise ValueError('后台模式请使用 computer_observe 和 computer_act 操作控件。')
         with self.session.operation(self.cancel):
@@ -129,7 +138,7 @@ class ComputerLane:
                 frame = driver.screenshot(cancelled=self.cancel)
             if element is not None:
                 frame['point'] = self.session.driver.locate_control(frame, element)
-            frame = self.session.visual.remember(frame,self.scope)
+            frame = self.session.visual.remember(frame, self.scope, allow_input=not self.background)
         self.check()
         return frame
 

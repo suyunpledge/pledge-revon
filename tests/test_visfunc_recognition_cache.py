@@ -1,4 +1,6 @@
 import unittest
+import importlib.util
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import Mock, PropertyMock, patch
 
@@ -7,6 +9,43 @@ from revon._vendor.visfunc import ui_elements as uia
 
 
 class RecognitionCacheTests(unittest.TestCase):
+    def test_disappearing_child_keeps_the_other_controls_without_claiming_uniqueness(self):
+        def item(index):
+            if index:
+                raise OSError('UIA child was removed')
+            return Mock()
+        found = SimpleNamespace(Length=2, GetElement=item)
+        window = Mock(CurrentNativeWindowHandle=17, CurrentProcessId=12)
+        row = {'name': 'Review', 'control_type': 'button', 'enabled': True, 'center_px': [25, 36],
+               'bbox_px': [10, 20, 40, 52]}
+        def property_value(element, prop):
+            return 12 if prop == uia._PROPERTIES['process_id'] else False
+        with patch.object(uia, '_client'), patch.object(uia, '_window', return_value=window), \
+                patch.object(uia, '_descendants', return_value=found), patch.object(uia, '_cached', property_value), \
+                patch.object(uia, '_describe', return_value=row):
+            tree = uia.list_elements(hwnd=17, process_id=12)
+        self.assertEqual(tree['elements'], [row])
+        self.assertTrue(tree['truncated'])
+        frame = {'rect': [0, 0, 100, 100], 'client_rect': [0, 0, 100, 100]}
+        with patch.object(uia, 'list_elements', return_value=tree):
+            result = computer_visfunc.inspect_window(SimpleNamespace(window=17, process_id=12), frame,
+                                                    {'target': 'Review'})
+        self.assertEqual(result['status'], 'partial')
+        self.assertNotIn('point', result)
+
+    @unittest.skipUnless(all(importlib.util.find_spec(n) for n in ('PIL', 'numpy', 'cv2')), 'OCR image libraries')
+    def test_ocr_opaque_and_transparent_pixels_match_white_compositing(self):
+        from PIL import Image
+        from revon._vendor.visfunc.screen_text import load_bgr
+        for alpha in ((255, 255, 255), (0, 127, 255)):
+            pixels = [(7, 18, 239, a) for a in alpha]
+            expected = [[(c*a + 255*(255-a) + 127)//255 for c in (b, g, r)] for r, g, b, a in pixels]
+            image = Image.new('RGBA', (3, 1))
+            image.putdata(pixels)
+            out = BytesIO()
+            image.save(out, 'PNG')
+            self.assertEqual(load_bgr(out.getvalue()).tolist(), [expected])
+
     def test_scoped_scan_filters_private_controls_and_does_not_read_field_values(self):
         calls = []
 

@@ -5,7 +5,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'revon-gui'))
 from computer_panel import ComputerLane, NAMES
@@ -54,6 +54,16 @@ class LaneCase(unittest.TestCase):
 
 
 class KeyboardSessionTests(LaneCase):
+    def test_screenshot_pins_known_native_keyboard_focus_privately_until_dispatch(self):
+        self.driver.keyboard_target = Mock(return_value=(12, 0))
+        self.driver.keyboard_input = Mock()
+        lane = self.lane()
+        frame = json.loads(lane.call('computer_screenshot', {})['content'])
+        self.assertNotIn('keyboard_target', frame)
+        result = lane.call('computer_key', {'observation_id': frame['observation_id'], 'key': 'enter', 'reason': 'submit'})
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(self.driver.keyboard_input.call_args.kwargs['expected_target'], (12, 0))
+
     def test_type_then_enter_chains_on_post_input_observations(self):
         lane=self.lane();oid=self.shot(lane)
         typed=lane.call('computer_type',{'observation_id':oid,'text':'你好 VERIFY','reason':'fill search'})
@@ -196,7 +206,10 @@ class NativeInputTests(unittest.TestCase):
 
     def test_keyboard_menu_mode_is_allowed_and_partial_input_releases_modifiers(self):
         driver=native()
-        def info(thread,p): p._obj.menu=5; return 1
+        def info(thread,p):
+            p._obj.active=driver.window
+            p._obj.menu=driver.window
+            return 1
         driver.u.GetGUIThreadInfo.side_effect=info
         driver.u.SendInput.side_effect=lambda n,*a:n
         driver.keyboard_input(FRAME,keyboard_events(key='down'))
@@ -204,6 +217,42 @@ class NativeInputTests(unittest.TestCase):
         with self.assertRaises(RuntimeError): driver.keyboard_input(FRAME,keyboard_events(key='ctrl+s'))
         released=[driver.u.SendInput.call_args_list[i].args[1]._obj.value.key for i in (2,3)]
         self.assertEqual([(k.vk,k.flags) for k in released],[(ord('S'),2),(0x11,2)])
+
+    def test_foreign_or_changed_keyboard_target_blocks_send_even_in_bound_foreground(self):
+        for focus, menu, active, pid, descendant, expected in (
+            (2, 0, 1, 99, True, None), (2, 0, 1, 42, False, None),
+            (1, 9, 1, 42, False, None), (2, 0, 7, 42, True, None),
+            (2, 0, 1, 42, True, (3, 0)), (0, 0, 1, 42, True, None),
+        ):
+            with self.subTest(focus=focus, menu=menu, active=active, expected=expected):
+                driver = native()
+                driver.u.GetWindowThreadProcessId.side_effect = lambda hwnd, p: setattr(p._obj, 'value', 42 if hwnd == 1 else pid)
+                driver.u.IsChild.side_effect = lambda root, hwnd: hwnd == 2 and descendant
+                def info(thread, p):
+                    p._obj.focus, p._obj.menu, p._obj.active = focus, menu, active
+                    return 1
+                driver.u.GetGUIThreadInfo.side_effect = info
+                with self.assertRaises(CoordinateNotStarted):
+                    driver.keyboard_input(FRAME, keyboard_events(key='enter'), expected_target=expected)
+                driver.u.SendInput.assert_not_called()
+
+    def test_wheel_requires_confirmed_foreground_even_if_hit_test_matches(self):
+        driver = native(foreground=7)
+        driver.prepare_coordinate = Mock(return_value=self.prepared)
+        with self.assertRaisesRegex(CoordinateNotStarted, 'wheel'):
+            driver.coordinate_click(self.prepared, FRAME, action='scroll_down')
+        driver.u.SendInput.assert_not_called()
+
+    def test_page_scoped_edge_grant_rejects_whole_window_entry_points(self):
+        driver = native()
+        driver.edge_page = True
+        with patch('revon.computer_capture.capture_window') as capture:
+            for read in (driver.screenshot, driver.observed_screenshot, lambda: driver.inspect_screenshot({'list_controls': True}),
+                         driver.observe, driver.activate_for_click, lambda: driver.act('1', 'click')):
+                with self.assertRaises(PermissionError):
+                    read()
+            capture.assert_not_called()
+            driver.u.SendInput.assert_not_called()
 
     def test_observe_is_partial_instead_of_failing(self):
         driver=native();driver._validate=lambda:None;driver.callback_type=lambda f:f

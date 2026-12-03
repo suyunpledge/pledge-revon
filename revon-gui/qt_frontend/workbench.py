@@ -239,6 +239,9 @@ class WorkbenchController(QObject):
         return tools
 
     def call_service(self, name, arguments, cancel, grant=''):
+        if self._closing or cancel.is_set():
+            return {'ok': False, 'error': '操作已取消',
+                    'meta': {'error_code': 'cancelled', 'execution_state': 'not_started'}}
         identifier = uuid.uuid4().hex
         waiter = {'done': threading.Event(), 'result': None}
         self._service_calls[identifier] = waiter
@@ -249,7 +252,8 @@ class WorkbenchController(QObject):
                 if self._closing or cancel.is_set():
                     self._serviceCommand.emit({'command': 'cancel_call', 'id': identifier})
                     return {'ok': False, 'error': '操作已取消', 'meta': {'execution_state': 'unknown'}}
-            return waiter['result'] or {'ok': False, 'error': '后台服务已停止'}
+            return waiter['result'] or {'ok': False, 'error': '后台服务已停止，未收到操作回执',
+                                        'meta': {'execution_state': 'unknown'}}
         finally:
             self._service_calls.pop(identifier, None)
 
@@ -755,7 +759,7 @@ class WorkbenchController(QObject):
         self._set_native_ready(False)
         self._service_ready = False
         self._service_tools = []
-        for waiter in self._service_calls.values():
+        for waiter in tuple(self._service_calls.values()):
             waiter['done'].set()
         self._busy = False
         for session in self._terminals.values():
@@ -936,7 +940,7 @@ class WorkbenchController(QObject):
         self._wallpaper.shutdown()
         for waiter in self._waiters.values():
             waiter['done'].set()
-        for waiter in self._service_calls.values():
+        for waiter in tuple(self._service_calls.values()):
             waiter['done'].set()
         self._send({'command': 'close'})
         if not self._process.waitForFinished(10000):

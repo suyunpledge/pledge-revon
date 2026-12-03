@@ -23,6 +23,10 @@ from .control_trace import describe_control_step
 CONTROL_LABELS = {'type_text': '设置文本', 'click': '执行', 'expand': '展开菜单', 'collapse': '收起菜单'}
 
 
+class InactiveWindowGrant(PermissionError):
+    """Rejected before the executor was called."""
+
+
 def _control_subtitle(item):
     parts = [item['class']]
     checked = {0: '未勾选', 1: '已勾选', 2: '部分勾选'}.get(item.get('checked'))
@@ -72,14 +76,24 @@ class ComputerService:
         self.input_mode = 'background'
         self.automatic_session = None
         self._grant_lock = threading.RLock()
+        self._binding = None
         self._steps = deque(maxlen=20)
+        self._image = None
 
-    def view(self):
+    def view(self, model_rows=None):
+        if model_rows is None:
+            model_rows = load_user_layer(self.host.home)
         with self._grant_lock:
-            steps = list(reversed(self._steps))
-        models = model_options(load_user_layer(self.host.home))
-        actions = [button('windows', '刷新窗口'), button('capture', '截图'), button('local', '本地识别 / 定位'),
-                   button('analyze', '视觉模型分析')]
+            return self._view(model_rows)
+
+    def _view(self, model_rows):
+        steps = list(reversed(self._steps))
+        page_only = self.session is not None and getattr(self.session.driver, 'edge_page', False) is True
+        models = [] if page_only else model_options(model_rows)
+        actions = [button('windows', '刷新窗口')]
+        if not page_only:
+            actions.extend([button('capture', '截图'), button('local', '本地识别 / 定位'),
+                           button('analyze', '视觉模型分析')])
         rows = []
         can_launch_edge = os.name == 'nt' and self.host.profile != 'sandbox' and self.input_mode == 'background'
         if can_launch_edge:
@@ -104,16 +118,21 @@ class ComputerService:
                 '后台输入默认逐次确认。坐标和快捷键需选择前台输入。')
         if self.controls and not self.controls['state']['elements']:
             hint += ' 此窗口当前未提供可操作的后台控件。'
-        return dict(hint=(f'已绑定「{self.target}」。{hint}'
-                          if self.target else '刷新并选择要操作的窗口。'),
-            fields=[field('model', '视觉模型', models[0]['value'] if models else '', 'choice', models),
+        if page_only:
+            hint += ' 当前仅授权此网页的控件。截图或前台输入需要重新选择整个窗口。'
+        fields = [field('model', '视觉模型', models[0]['value'] if models else '', 'choice', models),
                 field('backgroundUrl', '独立后台 Edge 的页面地址'),
                 field('consent', '允许把所选窗口截图发送给视觉模型', bool(self.lane and self.lane.consent), 'bool'),
                 field('inputMode', '操作方式', self.input_mode, 'choice', [
                     {'label': '后台控件操作', 'value': 'background'}, {'label': '前台鼠标与键盘', 'value': 'foreground'}]),
                 field('clicks', '允许向所选窗口输入', bool(self.lane and self.lane.clicks), 'bool'),
                 field('question', '分析问题', kind='multiline'), field('target', '定位目标（可选）'),
-                field('text', '要输入的文字（后台设置会替换整个字段）'), field('key', '前台快捷键，例如 ctrl+s')],
+                field('text', '要输入的文字（后台设置会替换整个字段）'), field('key', '前台快捷键，例如 ctrl+s')]
+        if page_only:
+            fields = [definition for definition in fields if definition['key'] in {'backgroundUrl', 'clicks', 'text'}]
+        return dict(hint=(f'已绑定「{self.target}」。{hint}'
+                          if self.target else '刷新并选择要操作的窗口。'),
+            fields=fields,
             actions=actions + [button('revoke', '撤销窗口授权')],
             rows=rows + [dict(id=str(w['window']), title=w['title'], subtitle=f"PID {w['process_id']}",
                 actions=([button('bind_edge_page', '选择 Edge 网页')] if can_launch_edge and w.get('edge') else [])
@@ -125,12 +144,14 @@ class ComputerService:
     def image(self):
         if not self.frame:
             return ''
-        png = self.frame['png']
-        return 'data:image/png;base64,' + (base64.b64encode(png).decode() if isinstance(png, bytes) else png)
+        if self._image is None:
+            png = self.frame['png']
+            self._image = 'data:image/png;base64,' + (base64.b64encode(png).decode() if isinstance(png, bytes) else png)
+        return self._image
 
     def _lane(self, values):
-        consent = values.get('consent') is True
         session = self.session
+        consent = values.get('consent') is True and getattr(session.driver, 'edge_page', False) is not True
         def approve_input(target, args, frame, token):
             if token.is_set():
                 return False
@@ -165,22 +186,36 @@ class ComputerService:
             self.close()
             return
         if action in {'bind', 'bind_edge_page'}:
-            row = next(w for w in self.windows if str(w['window']) == values['id'])
+            row = next((w for w in self.windows if str(w['window']) == values.get('id')), None)
+            if row is None:
+                raise ValueError('窗口列表已变化，请刷新后重新选择。')
             if action == 'bind_edge_page' and (self.host.profile == 'sandbox' or self.input_mode != 'background' or not row.get('edge')):
                 raise PermissionError('请选择普通 Edge 网页。')
             with self._grant_lock:
                 self.close()
-                self.scope = SecretScope()
+                binding = self._binding = object()
+                cancel = self.host.cancel
+            try:
                 driver = (WindowsControlDriver(row['window'], row['process_id'], edge_page=True)
                           if action == 'bind_edge_page' else WindowsControlDriver(row['window'], row['process_id']))
                 if action == 'bind_edge_page':
-                    # Pin the document the user selected before granting model access.
+                    # Slow providers must not block the revoke button.
                     with driver.background_controls():
                         pass
-                self.session = ComputerSession(driver, ttl=90)
-                self.target = row['title']
-                self.lane = self._lane({})
-                self.host.emit('form_values', page='computer', values={'consent': False, 'clicks': False, 'inputMode': self.input_mode})
+                with self._grant_lock:
+                    if self._binding is not binding or cancel.is_set():
+                        raise PermissionError('窗口绑定已取消，请重新选择。')
+                    self.scope = SecretScope()
+                    self.session = ComputerSession(driver, ttl=90)
+                    self.target = row['title']
+                    self.lane = self._lane({})
+                    self._binding = None
+                    self.host.emit('form_values', page='computer', values={'consent': False, 'clicks': False, 'inputMode': self.input_mode})
+            except Exception:
+                with self._grant_lock:
+                    if self._binding is binding:
+                        self.close()
+                raise
             return
         if self.session is None:
             raise ValueError('请先选择目标窗口。')
@@ -260,9 +295,9 @@ class ComputerService:
     def call(self, name, args, *, grant=None, publish=True):
         lane = self.lane
         if lane is None:
-            raise PermissionError('请先选择窗口并截图。')
+            raise InactiveWindowGrant('请先选择目标窗口。')
         if grant is not None and grant != lane.session.grant_id:
-            raise PermissionError('窗口授权已变化，请为新目标发起新一轮操作。')
+            raise InactiveWindowGrant('窗口授权已变化，请为新目标发起新一轮操作。')
         lane.cancel = TargetCancellation(self.host.cancel, lane.session.revoked)
         lane.ctx = replace(lane.ctx, cancellation=lane.cancel)
         visual = name in INPUT_NAMES or name in {'computer_screenshot', 'computer_vision'}
@@ -281,10 +316,19 @@ class ComputerService:
                 step = describe_control_step(result)
                 if step:
                     self._steps.append(datetime.now().strftime('%H:%M:%S') + '  ' + step)
-                self.controls = json.loads(result['content']) if result.get('ok') else None
+                self.controls = None
+                if result.get('ok'):
+                    try:
+                        receipt = json.loads(result.get('content') or '')
+                    except (ValueError, TypeError):
+                        receipt = None  # A retained receipt has no inline refs for the panel.
+                    if (isinstance(receipt, dict) and isinstance(receipt.get('state'), dict)
+                            and isinstance(receipt['state'].get('elements'), list)):
+                        self.controls = receipt
                 if name == 'computer_act':
-                    self.frame = self.point = None
+                    self.frame = self.point = self._image = None
             if visual:
+                self._image = None
                 self.frame = lane.last_frame if result.get('ok') else None
                 point = (self.frame or {}).get('point')
                 self.point = point if point and point.get('found') is True else None
@@ -294,6 +338,10 @@ class ComputerService:
 
     def settings_changed(self, values=None, *, automatic=False):
         with self._grant_lock:
+            self._binding = None
+            if (values and values.get('inputMode') == 'foreground' and self.session
+                    and getattr(self.session.driver, 'edge_page', False) is True):
+                raise PermissionError('网页授权仅支持后台控件。前台输入需要重新选择整个窗口。')
             self._steps.clear()
             if self.session:
                 driver = self.session.driver
@@ -301,7 +349,7 @@ class ComputerService:
                 self.session = ComputerSession(driver, ttl=90)
             self.automatic_session = self.session if automatic else None
             self.frame = self.lane = None
-            self.point = self.controls = None
+            self.point = self.controls = self._image = None
             if values is not None:
                 self.input_mode = 'foreground' if values.get('inputMode') == 'foreground' else 'background'
                 if self.session:
@@ -313,12 +361,13 @@ class ComputerService:
 
     def close(self):
         with self._grant_lock:
+            self._binding = None
             self._steps.clear()
             if self.session:
                 self.session.revoke()
             self.automatic_session = self.session = self.frame = self.lane = None
             self.target = ''
-            self.point = self.controls = None
+            self.point = self.controls = self._image = None
             self.input_mode = 'background'
             self.host.pages.results.pop('computer', None)
             self.scope.close()
