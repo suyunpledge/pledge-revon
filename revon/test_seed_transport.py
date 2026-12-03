@@ -1,13 +1,18 @@
 """Exercise real HTTP framing on loopback with the TLS connection factory replaced."""
 import http.client
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import socket
+import ssl
 import threading
+from time import monotonic
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
-from .seed_transport import CHAT_URL, CONNECT_TIMEOUT, SeedConnectFailed, SeedHeaderInterrupted, SeedTransport
+from .seed_transport import (AGENT_PLAN_CHAT_URL, CHAT_URL, CONNECT_TIMEOUT, HOST, SeedConnectFailed,
+                             SeedHeaderInterrupted, SeedTransport, open_agent_plan)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -57,6 +62,107 @@ class SeedTransportTests(unittest.TestCase):
 
     def open(self, status=200, timeout=90, timings=None):
         return self.pool.open(Request(CHAT_URL, data=str(status).encode()), timeout=timeout, timings=timings)
+
+    @contextmanager
+    def agent_plan_peer(self, *, failure=None, delay=0):
+        address = socket.getaddrinfo(*self.server.server_address, type=socket.SOCK_STREAM)
+        attempts = []
+        def handshake(context, sock, *, server_hostname):
+            self.assertTrue(context.check_hostname)
+            self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+            self.assertEqual(server_hostname, HOST)
+            attempts.append(sock)
+            if len(attempts) == 1 and failure is not None:
+                raise failure
+            if delay:
+                threading.Event().wait(delay)
+            return sock  # Use the real socket for HTTP after the synthetic TLS handshake.
+        with (patch('socket.getaddrinfo', return_value=address),
+              patch.object(ssl.SSLContext, 'wrap_socket', handshake)):
+            yield attempts
+
+    def test_agent_plan_recovers_only_before_post_and_retains_body_budget(self):
+        request = Request(AGENT_PLAN_CHAT_URL, data=b'200')
+        with self.agent_plan_peer(failure=ssl.SSLEOFError()) as attempts:
+            with open_agent_plan(request, timeout=90) as response:
+                self.assertEqual(response.fp.raw._sock.gettimeout(), 90)
+                self.assertEqual(response.read(), b'data: [DONE]\n\n')
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(attempts[0].fileno(), -1)
+        self.assertEqual(self.server.bodies, [b'200'])
+
+    def test_agent_plan_deducts_handshake_time_from_the_first_progress_budget(self):
+        req = Request(AGENT_PLAN_CHAT_URL, data=b'200')
+        with self.agent_plan_peer(delay=.15), open_agent_plan(
+                req, timeout=2, first_progress_deadline=monotonic()+1) as response:
+            self.assertGreater(response.fp.raw._sock.gettimeout(), 0)
+            self.assertLess(response.fp.raw._sock.gettimeout(), .9)
+            self.assertEqual(response.read(), b'data: [DONE]\n\n')
+        with self.agent_plan_peer(delay=.15), self.assertRaises(URLError):
+            open_agent_plan(req, timeout=.08)
+        self.assertEqual(self.server.bodies, [b'200'])
+
+    def test_each_agent_plan_handshake_can_use_the_full_connect_limit(self):
+        req = Request(AGENT_PLAN_CHAT_URL, data=b'200')
+        samples = []
+        clock = [100.0]
+        timings = {}
+        def handshake(context, sock, *, server_hostname):
+            samples.append(sock.gettimeout())
+            if len(samples) == 1:
+                clock[0] += .2
+                raise ssl.SSLEOFError()
+            return sock
+        with (self.agent_plan_peer(), patch('revon.seed_transport.CONNECT_TIMEOUT', .35),
+              patch('revon.seed_transport.monotonic', side_effect=lambda: clock[0]),
+              patch.object(ssl.SSLContext, 'wrap_socket', handshake),
+              open_agent_plan(req, timeout=3, timings=timings) as response):
+            self.assertEqual(response.read(), b'data: [DONE]\n\n')
+        self.assertEqual(len(samples), 2)
+        for timeout in samples:
+            self.assertAlmostEqual(timeout, .35, places=6)
+        self.assertEqual(timings, {'seed_connect_attempts': 2, 'seed_connection': 'seed_connect;dur=200'})
+
+    def test_agent_plan_rejects_invalid_route_and_certificate_before_sending(self):
+        req = Request(AGENT_PLAN_CHAT_URL, data=b'200')
+        tunneled = Request(AGENT_PLAN_CHAT_URL, data=b'200')
+        tunneled.set_proxy('localhost:9000', 'https')
+        timings = {}
+        with self.agent_plan_peer(failure=ssl.SSLCertVerificationError()) as attempts:
+            for bad in (Request(CHAT_URL, data=b'200'), Request(AGENT_PLAN_CHAT_URL), tunneled):
+                with self.assertRaises(ValueError):
+                    open_agent_plan(bad, timeout=2)
+            self.assertFalse(attempts)
+            with self.assertRaises(URLError) as error:
+                open_agent_plan(req, timeout=2, timings=timings)
+            self.assertIsInstance(error.exception.reason, ssl.SSLCertVerificationError)
+            self.assertEqual(timings['seed_connect_attempts'], 1)
+            self.assertRegex(timings['seed_connection'], r'^seed_connect_failed;dur=\d+$')
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(attempts[0].fileno(), -1)
+        self.assertEqual(self.server.bodies, [])
+
+    def test_agent_plan_http_errors_remain_readable_and_redirects_never_replay(self):
+        with self.agent_plan_peer() as attempts:
+            with self.assertRaises(HTTPError) as error:
+                open_agent_plan(Request(AGENT_PLAN_CHAT_URL, data=b'403'), timeout=3)
+            with error.exception as reply:
+                self.assertEqual(reply.status, 403)
+                self.assertEqual(reply.read(), b'rejected')
+            with self.assertRaises(PermissionError):
+                open_agent_plan(Request(AGENT_PLAN_CHAT_URL, data=b'302'), timeout=3)
+            self.assertEqual(len(attempts), 2)
+        self.assertEqual(self.server.bodies, [b'403', b'302'])
+
+    def test_agent_plan_does_not_retry_if_connection_drops_after_post(self):
+        def disconnect(handler):
+            self.server.bodies.append(handler.rfile.read(int(handler.headers['Content-Length'])))
+            handler.close_connection = True
+        with (self.agent_plan_peer() as attempts, patch.object(Handler, 'do_POST', disconnect),
+              self.assertRaises((URLError, http.client.RemoteDisconnected))):
+            open_agent_plan(Request(AGENT_PLAN_CHAT_URL, data=b'200'), timeout=2)
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(self.server.bodies, [b'200'])
 
     def test_short_connect_long_read_and_reuse_after_sse_marker(self):
         for timeout in (90, 45):

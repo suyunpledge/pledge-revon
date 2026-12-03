@@ -19,6 +19,28 @@ STREAM_FINISH_GRACE = 5.0
 # First, retryable Seed Office continuations get this long between productive SSE
 # deltas. The next attempt keeps the provider's ordinary inactivity limit.
 SEED_OFFICE_PROGRESS_TIMEOUT = 30.0
+# A retryable Agent Plan tool continuation can wait this long for its first
+# useful delta. After that, only gaps in useful output are bounded.
+SEED_CONTINUATION_FIRST_PROGRESS_TIMEOUT = 30.0
+SEED_INITIAL_FIRST_PROGRESS_TIMEOUT = 60.0
+SEED_STREAM_IDLE_TIMEOUT = 45.0
+
+
+def seed_stream_limits(url, payload, policy, timeout):
+    """Return startup and inter-delta limits for replayable local-function requests."""
+    from .seed_transport import AGENT_PLAN_CHAT_URL
+    if (url != AGENT_PLAN_CHAT_URL or policy not in ('initial', 'continuation', 'idle')
+            or payload.get('stream') is not True or not str(payload.get('model')).startswith('doubao-seed-')
+            or any(not isinstance(tool, dict) or tool.get('type') != 'function' for tool in payload.get('tools') or [])):
+        return None, None
+    idle = min(timeout, SEED_STREAM_IDLE_TIMEOUT)
+    if policy == 'initial':
+        return min(timeout, SEED_INITIAL_FIRST_PROGRESS_TIMEOUT), idle
+    messages = payload.get('messages') or []
+    if policy == 'continuation' and messages and messages[-1].get('role') == 'tool':
+        return min(timeout, SEED_CONTINUATION_FIRST_PROGRESS_TIMEOUT), idle
+    return None, idle
+
 
 # Scoped to one desktop Coding worker. Routers shared with planners and child
 # sessions never inherit another task's socket or timing observer.

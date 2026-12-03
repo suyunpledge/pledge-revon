@@ -83,6 +83,8 @@ class StreamRecoveryTests(unittest.TestCase):
         with patch('revon_client.open_response', side_effect=reply) as opened:
             result = self.drive()
         bodies = [json.loads(call.args[0].data) for call in opened.call_args_list]
+        markers = [call.args[0].get_header('X-revon-stream-wait') for call in opened.call_args_list]
+        self.assertEqual(markers, ['initial', 'idle', 'continuation', 'idle', 'continuation'])
         self.assertEqual(bodies[0], bodies[1])
         self.assertEqual(bodies[2], bodies[3])
         self.assertEqual(result.text, ''.join(self.text))
@@ -107,11 +109,65 @@ class StreamRecoveryTests(unittest.TestCase):
         repeat()
         self.assertEqual(len(list(self.folder.rglob('*.docx'))), 2)
 
+    def test_recovered_write_batch_reuses_only_matching_completed_appends(self):
+        self.options.pop('chat_mcp')
+        schema = {'type': 'function', 'function': {'name': 'keystone_write_file'}}
+        def append_call(call_id, path, content, index):
+            args = {'path': path, 'append': True, 'content': content}
+            return {'id': call_id, 'type': 'function', 'index': index,
+                    'function': {'name': 'keystone_write_file', 'arguments': json.dumps(args)}}
+        def write(_name, args):
+            with (self.folder / args['path']).open('a', encoding='utf-8') as out:
+                out.write(args['content'])
+            return {'ok': True, 'content': 'written', 'meta': {'execution_state': 'completed'}}
+
+        first = [append_call('a', 'a.txt', 'A', 0), append_call('b', 'b.txt', 'B', 1)]
+        retry = [append_call('new-a', 'a.txt', 'A', 0), append_call('new-b', 'b.txt', 'C', 1)]
+        replies = [frame({'tool_calls': first}, 'tool_calls'), ConnectionResetError(),
+                   frame({'tool_calls': retry}, 'tool_calls'), frame({'content': 'done'}, 'stop')]
+        with (patch.object(self.client, 'list_tools', return_value=[schema]),
+              patch.object(self.client, 'call_tool', side_effect=write) as dispatched,
+              patch('revon_client.open_response', side_effect=replies)):
+            self.assertEqual(self.drive().text, 'done')
+            self.assertEqual(dispatched.call_count, 3)
+        receipts = {m.tool_call_id: json.loads(m.content) for m in self.messages if m.role == 'tool'}
+        self.assertTrue(receipts['new-a']['meta']['reused_write'])
+        self.assertNotIn('reused_write', receipts['new-b']['meta'])
+        self.assertEqual((self.folder / 'a.txt').read_text(), 'A')
+        self.assertEqual((self.folder / 'b.txt').read_text(), 'BC')
+
+    def test_resume_reuses_audited_write_only_in_its_original_workspace(self):
+        self.options.pop('chat_mcp')
+        self.options['resuming'] = True
+        schema = {'type': 'function', 'function': {'name': 'keystone_write_file'}}
+        args = {'path': 'report.txt', 'content': 'A', 'append': True}
+        original = {'id': 'original', 'index': 0, 'type': 'function',
+                    'function': {'name': 'keystone_write_file', 'arguments': json.dumps(args)}}
+        saved = {'ok': True, 'content': 'appended', 'meta': {
+            'execution_state': 'completed', 'authorization': 'allow', 'action_id': 'action-1',
+            'request_digest': 'digest-1', 'file_changes': [{'path': str(self.folder / 'report.txt')}]}}
+        for workspace, audited, expected in ((self.folder, True, 0), (self.folder / 'other', True, 1),
+                                             (self.folder, False, 1)):
+            with self.subTest(workspace=workspace, audited=audited):
+                self.options['workspace'] = workspace
+                receipt = saved if audited else {**saved, 'meta': {**saved['meta'], 'authorization': 'deny'}}
+                self.messages = [ChatMessage('user', 'append A'), ChatMessage('assistant', '', tool_calls=[original]),
+                                 ChatMessage('tool', json.dumps(receipt), tool_call_id='original')]
+                replies = [frame({'tool_calls': [{**original, 'id': 'new'}]}, 'tool_calls'),
+                           frame({'content': 'done'}, 'stop')]
+                with (patch.object(self.client, 'list_tools', return_value=[schema]),
+                      patch.object(self.client, 'call_tool', return_value=saved) as dispatched,
+                      patch('revon_client.open_response', side_effect=replies)):
+                    self.assertEqual(self.drive().text, 'done')
+                    self.assertEqual(dispatched.call_count, expected)
+                self.assertEqual(sum(m.role == 'user' for m in self.messages), 1)
+
     def test_exhaustion_cancel_and_fatal_errors(self):
         with patch.object(self.client, 'stream_chat', side_effect=ModelStreamInterrupted('EOF')) as model:
             with self.assertRaises(ModelStreamInterrupted):
                 self.drive()
             self.assertEqual(model.call_count, 3)
+            self.assertEqual([c.kwargs.get('stream_wait') for c in model.call_args_list], ['initial', 'idle', None])
 
         self.options['status'] = lambda _: self.cancel.set()
         with patch.object(self.client, 'stream_chat', side_effect=ModelStreamInterrupted('EOF')) as model:

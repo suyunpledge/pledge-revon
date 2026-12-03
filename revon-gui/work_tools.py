@@ -2,6 +2,44 @@
 import json
 from revon import toolwire
 from revon.secrets import redact
+from revon.decisions import NAME as QUESTION_TOOL
+
+
+def completed_tool_checkpoint(messages):
+    """Return the last complete native batch backed by gateway or desktop receipts."""
+    start = len(messages)
+    while start and messages[start - 1].role == 'tool':
+        start -= 1
+    if not start or start == len(messages) or messages[start - 1].role != 'assistant':
+        return []
+    calls = messages[start - 1].tool_calls
+    if not isinstance(calls, list) or len(calls) != len(messages) - start:
+        return []
+    seen, checkpoint = set(), []
+    for call, reply in zip(calls, messages[start:]):
+        identifier = reply.tool_call_id
+        if (not isinstance(call, dict) or not isinstance(identifier, str) or not identifier
+                or identifier != call.get('id') or identifier in seen):
+            return []
+        seen.add(identifier)
+        try:
+            name = call['function']['name']
+            args = json.loads(call['function']['arguments'])
+            result = json.loads(reply.content)
+            meta = result['meta']
+            if not (result['ok'] is True and isinstance(meta, dict) and meta.get('execution_state') == 'completed'
+                    and isinstance(name, str) and isinstance(args, dict)):
+                return []
+        except (KeyError, TypeError, ValueError):
+            return []
+        gateway = (meta.get('authorization') == 'allow' and
+                   all(isinstance(meta.get(k), str) and meta[k] for k in ('action_id', 'request_digest')))
+        decision = (name == QUESTION_TOOL and reply.decision_state == 'answered'
+                    and meta.get('source') in ('user', 'planning_model', 'current_model'))
+        if not (gateway or decision):
+            return []
+        checkpoint.append((name, args, result))
+    return checkpoint
 
 
 def prepare_calls(rows, *, model=""):

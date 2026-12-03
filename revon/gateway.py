@@ -60,9 +60,13 @@ def _finish_refusal(sock):
 # proxy by default, which turns every upstream hiccup (or a stale proxy port)
 # into a ConnectionRefused that looks like the model is down. Upstream calls are
 # made through an opener with proxying disabled unless the caller opts in.
-def open_upstream(request: urllib.request.Request, timeout: int, *, proxy: str = ""):
+def open_upstream(request: urllib.request.Request, timeout: float, *, proxy: str = "",
+                  first_progress_deadline=None, timings=None):
     """Open upstream with explicit proxy selection and no credential redirects."""
     from .secret_http import open_authenticated
+    from .seed_transport import AGENT_PLAN_CHAT_URL, open_agent_plan
+    if not proxy and request.full_url == AGENT_PLAN_CHAT_URL and request.get_method() == 'POST':
+        return open_agent_plan(request, timeout=timeout, first_progress_deadline=first_progress_deadline, timings=timings)
     return open_authenticated(request, timeout=timeout, proxy=proxy)
 
 
@@ -987,13 +991,21 @@ def build_handler(cfg: GatewayConfig):
 
             cfg.log.write(f"{self.command} {self.path} -> {url} (bytes={len(body)})")
             request = urllib.request.Request(url, data=body or None, headers=headers, method=self.command)
+            first_deadline = None
+            timings = {}
             try:
-                from .request_timing import request_timeout, SEED_OFFICE_PROGRESS_TIMEOUT
-                from .seed_transport import CHAT_URL, MIMO_CHAT_URL
+                from .request_timing import request_timeout, seed_stream_limits, SEED_OFFICE_PROGRESS_TIMEOUT
+                from .seed_transport import AGENT_PLAN_CHAT_URL, CHAT_URL, MIMO_CHAT_URL
                 timeout = request_timeout(cfg.provider_options.get('requestTimeout', 0))
-                timings = {}
                 seed = (url == CHAT_URL and self.command == 'POST' and provider is not None
                         and provider.wire == 'openai' and payload.get('model') == 'doubao-seed-evolving')
+                wait_policy = self.headers.get('X-Revon-Stream-Wait')
+                startup_limit = idle_limit = None
+                if self.command == 'POST' and provider is not None and provider.wire == 'openai':
+                    startup_limit, idle_limit = seed_stream_limits(url, payload, wait_policy, timeout)
+                header_timeout = startup_limit or timeout
+                if startup_limit is not None:
+                    first_deadline = time.monotonic() + startup_limit
                 from .provider_requests import open_recorded
                 mimo_route = None
                 if url == MIMO_CHAT_URL and self.command == 'POST' and provider and provider.wire == 'openai':
@@ -1004,12 +1016,21 @@ def build_handler(cfg: GatewayConfig):
                     opener, options = cfg.seed_transport.open, {'timings': timings}
                 else:
                     opener, options = open_upstream, {'proxy': cfg.proxy}
+                    if not cfg.proxy and url == AGENT_PLAN_CHAT_URL and self.command == 'POST':
+                        options.update(first_progress_deadline=first_deadline, timings=timings)
                 is_model_request = self.command == 'POST' and self.path.split('?')[0].rstrip('/').endswith(
                     ('/chat/completions', '/messages', '/responses'))
                 with open_recorded(opener, request, home=cfg.home if is_model_request else None,
                                    provider_id=cfg.provider_options.get('providerId'), base_url=cfg.upstream,
-                                   source='gateway', timeout=timeout, **options) as response:
+                                   source='gateway', timeout=header_timeout, **options) as response:
                     from .request_execution import UsageObserver
+                    if first_deadline is not None:
+                        from .secret_http import response_socket
+                        elapsed = time.monotonic() - (first_deadline - header_timeout)
+                        cfg.log.write(f"Seed {wait_policy} received headers after {elapsed:.3f}s")
+                        sock = response_socket(response)
+                        if sock is not None:
+                            sock.settimeout(timeout)
                     observer = UsageObserver()
                     ctype = response.headers.get("content-type", "")
                     if "text/event-stream" in ctype:
@@ -1033,7 +1054,9 @@ def build_handler(cfg: GatewayConfig):
                             chunks = openai_responses.stream_chat(response, payload["model"], response_scope)
                         else:
                             chunks = iter_model_sse(response, expected_choices=(payload or {}).get('n', 1),
-                                                    progress_timeout=progress_timeout)
+                                                    progress_timeout=idle_limit or progress_timeout,
+                                                    first_progress_deadline=first_deadline,
+                                                    require_productive_delta=idle_limit is not None)
                         for chunk in chunks:
                             observer.feed(chunk)
                             self.wfile.write(fence.feed(chunk))
@@ -1072,6 +1095,12 @@ def build_handler(cfg: GatewayConfig):
                 self.end_headers()
                 self.wfile.write(data)
             except Exception as exc:
+                if first_deadline is not None and not self._upstream_started:
+                    elapsed = time.monotonic() - (first_deadline - header_timeout)
+                    cfg.log.write(f"Seed {wait_policy} interrupted before streaming after {elapsed:.3f}s")
+                connect = timings.get('seed_connection')
+                if connect and 'seed_connect_attempts' in timings:
+                    cfg.log.write(f"Seed connection: {connect}, handshake attempts={timings['seed_connect_attempts']}")
                 cfg.log.write(f"upstream error: {exc!r}")
                 self._upstream_failure(exc)
 

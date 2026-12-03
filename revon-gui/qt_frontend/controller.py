@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QObject, QPointF, Property, QRectF, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QGuiApplication, QDesktopServices, QTextBlockFormat, QTextCursor, QTransform
 
-from revon_client import ChatMessage, RevonGatewayClient, GenerationCancelled
+from revon_client import ChatMessage, RevonGatewayClient, GenerationCancelled, ModelStreamInterrupted
 from interaction_model import ATTACHMENT_HEADER, MAX_CONTEXT_CHARS, compose_prompt, read_attachment
 from revon.secrets import redact
 from .conversation import preview_receipt
@@ -23,6 +23,7 @@ from .store import SessionStore
 from .tool_settings import WorkToolSettings
 from .planning_settings import PlanningSettings, make_plan
 from phase_client import planning_selection
+from work_tools import completed_tool_checkpoint
 from revon.compat import desktop_config
 
 
@@ -354,6 +355,8 @@ class ChatController(QObject):
             entry["requestModel"] = self._model
         if history is self._history and self._run_error:
             entry["runError"] = self._run_error
+            task = next((m for m in reversed(history) if m.role == 'user'), None)
+            entry['runErrorKind'] = 'checkpoint_interrupted' if task and task.interrupted else 'failed'
         self.store.save_session(entry)
 
     def _leave_session(self):
@@ -501,12 +504,17 @@ class ChatController(QObject):
         self._history = [ChatMessage.from_session_dict(m)
             for m in row["messages"] if isinstance(m, dict) and m.get("role") in ("user", "assistant", "tool")
             and isinstance(m.get("content"), str)]
-        self._messages.reset(self._transcript_rows())
         self._draft = self._saved_draft = self.store.draft(sid)
         self._attachments = []
         self._run_error = row.get('runError') if isinstance(row.get('runError'), str) else ''
         self._error = self._run_error
         last_task = next((m for m in reversed(self._history) if m.role == 'user'), None)
+        if last_task and self._run_error:
+            # Old sessions persisted only the user-visible error string.
+            stream_failure = (row['runErrorKind'] == 'checkpoint_interrupted' if 'runErrorKind' in row
+                              else self._run_error in ('流式连接提前结束，回复尚未完成；请重试。', '上游模型流式连接中断。'))
+            last_task.interrupted = bool(stream_failure and completed_tool_checkpoint(self._history))
+        self._messages.reset(self._transcript_rows())
         if self._run_error:
             self._status = '发送失败'
         elif last_task and last_task.interrupted:
@@ -820,6 +828,8 @@ class ChatController(QObject):
             if self.connected and marked[-1] == len(self._messages.rows) - 1:
                 self._start_generation(resuming=True)
             return
+        if self._run_error:
+            return
         self._send_message('继续完成剩余工作', [], clear_composer=False)
         if self.busy:
             for index in marked:
@@ -958,15 +968,15 @@ class ChatController(QObject):
                 rows.append({'roleName': 'assistant', 'textContent': '已移除对话的文件修改', 'state': 'complete',
                              'changeKey': key, 'changeInfo': self._changes.card(key)})
         latest = next((m for m in reversed(self._history) if m.role == 'user'), None)
-        if latest and latest.interrupted and not retrying:
+        if latest and (latest.interrupted or self._run_error) and not retrying:
             if not rows or rows[-1]['roleName'] == 'user' or rows[-1].get('changeInfo'):
                 rows.append({'roleName': 'assistant', 'textContent': '', 'todos': latest.todos or []})
-            rows[-1].update(state='stopped', continuable=True)
+            rows[-1].update(state='error' if self._run_error else 'stopped', continuable=latest.interrupted)
         return rows
 
     def _start_generation(self, *, resuming=False):
         self._output_files = []
-        self._output_workspace = self.workspace_path() if self.workspace_path else ''
+        self._output_workspace = workspace = self.workspace_path() if self.workspace_path else ''
         self._changes.begin()
         self._generation_seq += 1
         self._generation = generation = self._generation_seq
@@ -1177,7 +1187,7 @@ class ChatController(QObject):
                     max_turns=max_turns, attachment_folder=self.store.folder, progress=progress,
                     on_todos=show_todos if authorize is not None else None,
                     on_question=on_question if decisions is not None else None,
-                    resuming=resuming, direct_svg=direct_svg and messages[task_index].task_plan is None,
+                    resuming=resuming, workspace=workspace, direct_svg=direct_svg and messages[task_index].task_plan is None,
                     on_usage=record_usage,
                     chunk=chunk,
                     checkpoint=lambda history: self._events.message.emit('checkpoint', (generation, history)),
@@ -1192,7 +1202,7 @@ class ChatController(QObject):
             except GenerationCancelled:
                 self._events.message.emit("cancelled", (generation, ""))
             except Exception as exc:
-                self._events.message.emit("failed", (generation, str(redact(str(exc)))))
+                self._events.message.emit("failed", (generation, (str(redact(str(exc))), isinstance(exc, ModelStreamInterrupted))))
         threading.Thread(target=worker, daemon=True, name="revon-Qt-stream").start()
 
     @Slot(str)
@@ -1355,6 +1365,9 @@ class ChatController(QObject):
                 self._stream_timer.start()
             return
         self._flush_stream()
+        stream_failure = False
+        if kind == 'failed' and isinstance(value, tuple):
+            value, stream_failure = value
         replay = None
         if kind == "done":
             if isinstance(value, tuple):
@@ -1365,7 +1378,7 @@ class ChatController(QObject):
             self._history.append(ChatMessage("assistant", self._reply, responses_replay=replay, steps=steps))
         state = "complete" if kind == "done" else "stopped" if kind == "cancelled" else "error"
         task = next(m for m in reversed(self._history) if m.role == 'user')
-        task.interrupted = kind == 'cancelled' or (task.interrupted and kind == 'failed')
+        task.interrupted = kind == 'cancelled' or (stream_failure and bool(completed_tool_checkpoint(self._history)))
         if task.interrupted:
             self._messages.update(self._reply_index, continuable=True)
         self._messages.update(self._reply_index, textContent=self._reply, state=state, steps=steps)

@@ -21,7 +21,12 @@ def open_authenticated(request, *, timeout, proxy=None):
     return urllib.request.build_opener(*handlers).open(request, timeout=timeout)
 
 
-def iter_model_sse(response, *, expected_choices=1, progress_timeout=None):
+def response_socket(response):
+    return getattr(getattr(getattr(response, 'fp', None), 'raw', None), '_sock', None)
+
+
+def iter_model_sse(response, *, expected_choices=1, progress_timeout=None, first_progress_deadline=None,
+                   require_productive_delta=False):
     """Drain trailing usage, but do not turn a completed answer into a timeout.
 
 An unfinished text/reasoning/tool stream still raises. The same POST is never
@@ -33,15 +38,19 @@ replayed and partial tool arguments are never promoted to a complete response.
     completed = False
     finish_deadline = None
     progress_deadline = None
-    sock = getattr(getattr(getattr(response, 'fp', None), 'raw', None), '_sock', None)
+    sock = response_socket(response)
     read_timeout = sock.gettimeout() if sock is not None else None
     while True:
         deadline = finish_deadline if completed else progress_deadline
+        if first_progress_deadline is not None and not completed:
+            deadline = first_progress_deadline
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 if completed:
                     return
+                if first_progress_deadline is not None:
+                    raise TimeoutError('Seed did not start producing a response')
                 raise TimeoutError('Seed stream stopped making progress')
             if sock is not None:
                 sock.settimeout(min(read_timeout, remaining) if read_timeout is not None else remaining)
@@ -50,6 +59,10 @@ replayed and partial tool arguments are never promoted to a complete response.
         except (OSError, urllib.error.URLError) as exc:
             if completed and is_timeout(exc):
                 return
+            if first_progress_deadline is not None and is_timeout(exc):
+                raise TimeoutError('Seed did not start producing a response') from exc
+            if require_productive_delta and progress_deadline is not None and is_timeout(exc):
+                raise TimeoutError('Seed stream stopped making progress') from exc
             raise
         if not line:
             return
@@ -67,8 +80,14 @@ replayed and partial tool arguments are never promoted to a complete response.
                 if isinstance(event, dict):
                     terminal = event.get('type') == 'message_stop'
                     choices = event.get('choices')
-                    if progress_timeout is not None and (progress_deadline is None or
-                            isinstance(choices, list) and any(_choice_progress(c) for c in choices)):
+                    productive = (first_progress_deadline is not None or progress_timeout is not None) and (
+                        isinstance(choices, list) and any(_choice_progress(c) for c in choices))
+                    if first_progress_deadline is not None and productive:
+                        first_progress_deadline = None
+                        if sock is not None:
+                            sock.settimeout(read_timeout)
+                    if progress_timeout is not None and (productive or
+                            (progress_deadline is None and not require_productive_delta)):
                         progress_deadline = time.monotonic() + progress_timeout
                     for choice in choices if isinstance(choices, list) else []:
                         if not isinstance(choice, dict):

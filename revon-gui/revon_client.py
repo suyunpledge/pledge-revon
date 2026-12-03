@@ -512,6 +512,7 @@ class RevonGatewayClient:
                     on_progress: Callable[[str, str], None] | None = None,
                     retryable_office_round: bool = False,
                     disable_thinking: bool = False,
+                    stream_wait: str = '',
                     ) -> CompletionResult:
         def check_cancelled():
             if cancel_event is not None and cancel_event.is_set():
@@ -537,6 +538,8 @@ class RevonGatewayClient:
         full_text_parts: list[str] = []
         if retryable_office_round:
             req.add_header('X-Keystone-Retryable-Office', '1')
+        if stream_wait in ('initial', 'continuation', 'idle'):
+            req.add_header('X-Revon-Stream-Wait', stream_wait)
         reasoning_parts: list[str] = []
         usage = None
         model_name = ""

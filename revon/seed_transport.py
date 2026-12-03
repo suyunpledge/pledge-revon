@@ -3,17 +3,19 @@ from contextlib import contextmanager, ExitStack, nullcontext
 from http.client import HTTPException, HTTPSConnection
 from io import BufferedReader, BytesIO
 import select
+import socket
 import ssl
 from threading import Lock
 from time import monotonic
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import getproxies, proxy_bypass
+from urllib.request import HTTPSHandler, ProxyHandler, build_opener, getproxies, proxy_bypass
 
 
 HOST = 'ark.cn-beijing.volces.com'
 CHAT_PATH = '/api/coding/v3/chat/completions'
 CHAT_URL = 'https://' + HOST + CHAT_PATH
+AGENT_PLAN_CHAT_URL = 'https://' + HOST + '/api/plan/v3/chat/completions'
 MIMO_CHAT_URL = 'https://token-plan-cn.xiaomimimo.com/v1/chat/completions'
 CONNECT_TIMEOUT = 8.0
 # Retryable first attempts have a shorter TCP/TLS deadline. A fresh retry
@@ -31,6 +33,103 @@ class SeedConnectFailed(ConnectionError):
 
 class SeedHeaderInterrupted(ConnectionError):
     """A reused connection returned no complete response headers."""
+
+
+def _time_left(deadline):
+    left = deadline - monotonic()
+    if left <= 0:
+        raise TimeoutError('Seed connection deadline expired')
+    return left
+
+
+class _AgentPlanConnection(HTTPSConnection):
+    """Use one deadline across resolved addresses, TCP and the verified TLS handshake."""
+
+    def _dial(self, address, timeout, source_address):
+        error = None
+        for family, kind, proto, _, addr in socket.getaddrinfo(*address, type=socket.SOCK_STREAM):
+            sock = socket.socket(family, kind, proto)
+            try:
+                sock.settimeout(_time_left(self.dial_deadline))
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(addr)
+                sock.settimeout(_time_left(self.dial_deadline))
+                return sock
+            except OSError as exc:
+                error = exc
+                sock.close()
+                _time_left(self.dial_deadline)
+        raise error or OSError('Could not resolve Seed endpoint')
+
+    def connect(self):
+        self._create_connection = self._dial
+        super().connect()
+
+    def getresponse(self):
+        if self.first_progress_deadline is not None:
+            self.sock.settimeout(min(self.timeout, _time_left(self.first_progress_deadline)))
+        return super().getresponse()
+
+
+class _ConnectedHTTPSHandler(HTTPSHandler):
+    def __init__(self, connection):
+        super().__init__(debuglevel=0)
+        self.connection = connection
+
+    def https_open(self, request):
+        return self.do_open(lambda host, **kwargs: self.connection, request)
+
+
+def open_agent_plan(request, *, timeout, first_progress_deadline=None, timings=None):
+    """On a direct Ark route, retry only a failed handshake before transmitting a POST."""
+    if (request.full_url != AGENT_PLAN_CHAT_URL or request.get_method() != 'POST' or
+            request.host != HOST or request.has_proxy()):
+        raise ValueError('Unexpected direct Seed Agent Plan request')
+    from .request_timing import transient_disconnect
+    from .secret_http import NoCredentialRedirect
+    start = monotonic()
+    deadline = start + min(timeout, 2 * CONNECT_TIMEOUT)
+    if first_progress_deadline is not None:
+        deadline = min(deadline, first_progress_deadline)
+    for attempt in range(2):
+        remaining = _time_left(deadline)
+        budget = min(remaining, CONNECT_TIMEOUT)
+        conn = _AgentPlanConnection(HOST, timeout=budget)
+        conn.set_debuglevel(0)
+        conn.dial_deadline = min(deadline, monotonic() + budget)
+        conn.first_progress_deadline = first_progress_deadline
+        try:
+            conn.connect()
+            _time_left(conn.dial_deadline)
+            if timings is not None:
+                timings['seed_connection'] = f'seed_connect;dur={round((monotonic() - start) * 1000)}'
+                timings['seed_connect_attempts'] = attempt + 1
+            break
+        except OSError as exc:
+            conn.close()
+            if timings is not None:
+                timings['seed_connection'] = f'seed_connect_failed;dur={round((monotonic() - start) * 1000)}'
+                timings['seed_connect_attempts'] = attempt + 1
+            if (attempt or isinstance(exc, ssl.SSLCertVerificationError) or
+                    not transient_disconnect(exc) or monotonic() >= deadline):
+                raise URLError(exc) from exc
+        except BaseException:
+            conn.close()
+            raise
+    # urllib now owns this single connection and its response. Never reconnect on send.
+    conn.auto_open = False
+    conn.timeout = timeout
+    try:
+        conn.sock.settimeout(timeout if first_progress_deadline is None else
+                             min(timeout, _time_left(first_progress_deadline)))
+        opener = build_opener(ProxyHandler({}), NoCredentialRedirect(), _ConnectedHTTPSHandler(conn))
+        return opener.open(request, timeout=timeout)
+    except HTTPError:
+        raise  # Keep the standard HTTPError file object readable by the ledger and caller.
+    except BaseException:
+        conn.close()
+        raise
 
 
 class _ChatTransport:

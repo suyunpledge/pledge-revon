@@ -11,8 +11,9 @@ from revon.execution_guard import ExecutionGuard
 from revon.planning import task_planning_level
 from revon import decisions, todos
 from revon.secrets import redact
-from revon_client import ChatMessage, CompletionResult, GatewayError, GenerationCancelled, ModelStreamInterrupted, call_gateway_tool
-from work_tools import prepare_calls, invoke
+from revon_client import (ChatMessage, CompletionResult, GatewayError, GenerationCancelled,
+                          ModelStreamInterrupted, RevonGatewayClient, call_gateway_tool)
+from work_tools import completed_tool_checkpoint, prepare_calls, invoke
 from revon.toolwire import visual_message
 from revon.tools import rank_tool_matches
 from .visual_tools import REFERENCE
@@ -262,7 +263,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         receipt=None, system_context='', mcp=None, temperature=0.7, tool_filter=None, tools_enabled=True,
         chat_mcp=None, enter_work=None, max_turns=MAX_TURNS, attachment_folder=None, progress=None,
         on_todos=None, resuming=False, turn_context='', work_environment='', direct_svg=False,
-        on_usage=None, on_question=None):
+        on_usage=None, on_question=None, workspace=None):
     def stage(kind, label):
         if progress is not None:
             progress(kind, label)
@@ -344,6 +345,23 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
     retries_left = MAX_GENERATION_RETRIES
     office_followup = False
     completed_creates = {}
+    completed_writes = {}
+    if resuming and workspace:
+        for name, args, result in completed_tool_checkpoint(messages):
+            path = args.get('path')
+            if name != 'keystone_write_file' or not isinstance(path, str):
+                completed_writes.clear()
+                continue
+            changes = result['meta'].get('file_changes') or []
+            if not isinstance(changes, list):
+                continue
+            try:
+                destination = (Path(workspace) / path).resolve()
+                recorded = (Path(c['path']) for c in changes if isinstance(c, dict) and isinstance(c.get('path'), str))
+                if any(p.is_absolute() and p.resolve() == destination for p in recorded):
+                    completed_writes[path] = (args, result)
+            except (ValueError, OSError, RuntimeError):
+                continue
     recovered_stream = False
     resume_at = len(messages)
     context_at = len(messages)
@@ -592,6 +610,11 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                     callbacks['disable_thinking'] = True
                 if office_followup and not chat_mode and attempt == 0 and retries_left:
                     callbacks['retryable_office_round'] = True
+                if isinstance(client, RevonGatewayClient) and attempt < len(MODEL_RETRY_DELAYS) and retries_left:
+                    wait_policy = 'idle'
+                    if attempt == 0:
+                        wait_policy = 'continuation' if current and current[-1].role == 'tool' else 'initial'
+                    callbacks['stream_wait'] = wait_policy
                 result = client.stream_chat(current, model=model, reasoning_effort=effort, temperature=temperature,
                                             on_chunk=emit, cancel_event=cancel, tools=offered_tools, **callbacks)
                 if on_usage:
@@ -672,6 +695,10 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             checkpoint(copy.deepcopy(messages))
             return CompletionResult(question)
         batch_start = len(messages)
+        # Only the immediately preceding batch can be replayed by this retry.
+        # Keep verified gateway receipts local to this run and workspace.
+        retry_writes = completed_writes if recovered_stream or (resuming and turn == 0) else {}
+        completed_writes = {}
         messages.append(ChatMessage('assistant', result.text, tool_calls=calls,
                                     reasoning_content=result.reasoning_content,
                                     responses_replay=getattr(result, 'responses_replay', None)))
@@ -686,6 +713,10 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         for call in calls:
             name = call['function']['name']
             arguments = json.loads(call['function']['arguments'])
+            gateway_write = name == 'keystone_write_file' and name not in mcp_tools
+            if not gateway_write:
+                retry_writes.clear()
+                completed_writes.clear()
             # Pure observers cannot change the artifact that was just checked.
             target = mcp_tools.get(name, (None, None))[1]
             if name != UPDATE_TODOS and target not in acceptance.READ_ONLY_OBSERVERS:
@@ -800,8 +831,21 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                         if name.startswith('keystone_office_') and response.get('ok'):
                             office_followup = True
                     else:
-                        stage('tool', '正在执行 · ' + tool_label(name))
-                        response = invoke(arguments, lambda: call_gateway_tool(client, name, arguments, cancel))
+                        path = arguments.get('path') if gateway_write else None
+                        prior_write = retry_writes.get(path) if isinstance(path, str) else None
+                        if prior_write is not None and prior_write[0] == arguments:
+                            previous = prior_write[1]
+                            stage('tool', '已复用上次写入回执')
+                            response = {**previous, 'content': '已复用上次写入回执。' + str(previous.get('content') or ''),
+                                        'meta': {**previous['meta'], 'reused_write': True}}
+                        else:
+                            stage('tool', '正在执行 · ' + tool_label(name))
+                            response = invoke(arguments, lambda: call_gateway_tool(client, name, arguments, cancel))
+                            if isinstance(path, str):
+                                retry_writes.pop(path, None)
+                                completed_writes.pop(path, None)
+                        if isinstance(path, str) and response['ok'] and response['meta']['execution_state'] == 'completed':
+                            completed_writes[path] = (arguments, response)
                         meta = response.setdefault('meta', {})
                         if isinstance(desktop_grant, dict) and (meta.get('policy_source') == 'gateway' or
                                                               name == 'keystone_tool_search'):
