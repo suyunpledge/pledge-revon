@@ -56,7 +56,7 @@ def _answered(result):
     if not isinstance(result, dict) or result.get('ok') is not True:
         return False
     meta = result.get('meta')
-    return (isinstance(meta, dict) and meta.get('source') in ('user', 'planning_model', 'current_model')
+    return (isinstance(meta, dict) and meta.get('source') in ('user', 'user_timeout', 'planning_model', 'current_model')
             and meta.get('execution_state') == 'completed'
             and isinstance(result.get('content'), str) and bool(result['content'].strip()))
 

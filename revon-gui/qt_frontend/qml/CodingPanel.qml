@@ -93,8 +93,10 @@ Item {
                     required property string roleName
                     required property string textContent
                     required property string stamp
+                    required property var toolReceipts
                     readonly property bool fromUser: roleName === "你" || roleName === "user"
-                    width: transcript.textWidth; height: bubble.height + 3
+                    visible: !!textContent || (workbench.desktopPrefs.showToolCalls && toolReceipts.length > 0)
+                    width: transcript.textWidth; height: visible ? bubble.height + 3 : 0
                     Item {
                         id: bubble
                         x: fromUser ? 24 : 1; width: parent.width - 25
@@ -105,11 +107,17 @@ Item {
                             x: 12; y: 11; width: parent.width - 24; spacing: 6
                             RowLayout {
                                 width: parent.width
-                                Text { text: fromUser ? "你" : roleName === "assistant" ? "Coding Agent" : roleName; color: "#e2e9f0"; font.pixelSize: 12; font.weight: Font.DemiBold }
+                                Text { text: fromUser ? "你" : roleName === "assistant" ? "Code Agent" : roleName; color: "#e2e9f0"; font.pixelSize: 12; font.weight: Font.DemiBold }
                                 Item { Layout.fillWidth: true }
                                 Text { text: stamp; color: "#8593a5"; font.pixelSize: 11 }
                             }
+                            ToolReceipts {
+                                material: pane.material; width: parent.width; receipts: toolReceipts || []
+                                showDetails: workbench.desktopPrefs.showToolCalls
+                                visible: receipts.length > 0 && (showDetails || hasAttachments)
+                            }
                             TextEdit {
+                                visible: text.length > 0
                                 width: parent.width; height: contentHeight
                                 text: textContent; textFormat: fromUser ? TextEdit.PlainText : TextEdit.MarkdownText
                                 font.pixelSize: 14; color: "#dce3ec"
@@ -206,6 +214,12 @@ Item {
                     id: composer
                     width: parent.width; height: Math.min(104, Math.max(54, editor.contentHeight + 8))
                     editorName: "codingMessageEditor"; placeholder: "输入任务描述…"
+                    pasteWorkspace: workbench.workspace
+                    attachOnPaste: paths => {
+                        if (!pane.stateData.ready) return false
+                        pane.run("attachPaths", JSON.stringify(paths))
+                        return true
+                    }
                     text: workbench.codingDraft
                     onTextChanged: workbench.setCodingDraft(text)
                     onSubmit: if (text.trim() && pane.stateData.ready && !pane.stateData.loading) { pane.tab = "chat"; pane.run("send") }

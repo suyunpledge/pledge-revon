@@ -77,6 +77,42 @@ class DecisionDialogTests(unittest.TestCase):
         self.assertIsNone(results['three'])
         self.assertIsNone(self.dialogs.ask('closed', []))
 
+    def test_question_timeout_is_scoped_to_the_visible_question_and_can_be_disabled(self):
+        dialogs = self.dialogs
+        self.assertEqual(dialogs._timer.interval(), 300_000)
+        dialogs._timer.setInterval(25)
+        for name in ('first', 'second'):
+            dialogs.from_host({'id': name, 'question': name})
+        dialogs.setContinueUnanswered(True)
+        dialogs.setApprovalsPending(True)
+        self.assertFalse(dialogs._timer.isActive())
+        dialogs.setApprovalsPending(False)
+        dialogs.answer('host:first', 'green')
+        dialogs.setContinueUnanswered(False)
+        self.assertFalse(dialogs._timer.isActive())
+        dialogs.setContinueUnanswered(True)
+        self.until(lambda: dialogs.count == 0)
+        dialogs.answer('host:second', 'late')
+        self.assertEqual(self.host.sent, [
+            {'command': 'decision_answer', 'id': 'first', 'answer': 'green'},
+            {'command': 'decision_answer', 'id': 'second', 'answer': '', 'timed_out': True}])
+
+    def test_local_timeout_continues_without_fabricating_a_user_answer(self):
+        import json
+        from revon.decisions import resolve_decision
+        for mode in ('Chat', 'Work'):
+            result = []
+            self.dialogs.setContinueUnanswered(True)
+            self.dialogs._timer.setInterval(20)
+            def ask():
+                result.append(resolve_decision({'question': 'Choose?'}, mode='user', task='test',
+                    ask_user=lambda q, opts: self.dialogs.ask(q, opts, context=mode), ask_model=None))
+            threading.Thread(target=ask, daemon=True).start()
+            self.until(lambda: result)
+            receipt = json.loads(result[0]['content'])
+            self.assertEqual((receipt['source'], receipt['answer']), ('user_timeout', ''))
+            self.assertFalse(self.dialogs.current)
+
     def test_remote_disconnect_and_late_answers_do_not_reach_another_task(self):
         for name in ('a', 'b'):
             self.dialogs.from_host({'id': name, 'question': name})

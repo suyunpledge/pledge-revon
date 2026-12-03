@@ -135,6 +135,19 @@ class CodeDecisionTests(unittest.TestCase):
         self.assertIn('teal', str(self.requests[-1][2]['messages'][-1]))
         self.assertEqual([row['id'] for event, row in self.events if event == 'decision_finished'], [identifier])
 
+    def test_timeout_resumes_original_task_once_with_an_empty_answer(self):
+        self.start('user', None)
+        self.assertTrue(self.received.wait(8))
+        identifier = next(row['id'] for event, row in self.events if event == 'decision_question')
+        self.host.command({'command': 'decision_answer', 'id': identifier, 'answer': ''})
+        self.assertFalse(self.host.decision_waiters[identifier]['done'].is_set())
+        for _ in range(2):
+            self.host.command({'command': 'decision_answer', 'id': identifier, 'answer': '', 'timed_out': True})
+        self.finish()
+        self.assertEqual(len(self.requests), 2)
+        self.assertIn('user_timeout', str(self.requests[-1][2]['messages'][-1]))
+        self.assertFalse(self.host.waiters)
+
     def test_dismissal_stops_without_another_request(self):
         self.start('user', None)
         self.assertTrue(self.received.wait(8))

@@ -7,6 +7,7 @@ Item {
     required property var material
     required property var service
     property bool approvalsPending: false
+    onApprovalsPendingChanged: if (service) service.setApprovalsPending(approvalsPending)
     readonly property bool opened: settings.visible || questionCard.visible
     readonly property var current: service.current
     readonly property string questionId: current.id || ""
@@ -36,7 +37,7 @@ Item {
             }
             Text {
                 Layout.fillWidth: true; wrapMode: Text.Wrap; color: Theme.textSecondary
-                text: "自主决策优先使用事前规划模型，未设置时使用当前模型。用户决策会等待你回答。"
+                text: "自主决策优先使用事前规划模型，未设置时使用当前模型。" + (dialogs.service.continueUnanswered ? "用户决策等待五分钟后可自动继续。" : "用户决策会等待你回答。")
             }
             Text {
                 visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap
@@ -62,6 +63,10 @@ Item {
                 visible: text.length > 0; Layout.fillWidth: true; elide: Text.ElideRight
                 color: Theme.textSecondary; textFormat: Text.PlainText
                 text: [dialogs.current.context, dialogs.service.count > 1 ? dialogs.service.count + " 个待回答" : ""].filter(Boolean).join(" · ")
+            }
+            Text {
+                visible: dialogs.service.continueUnanswered; Layout.fillWidth: true; wrapMode: Text.Wrap
+                color: Theme.textMuted; text: "五分钟内未回答，Agent 将自行判断并继续。"
             }
             AppScrollView {
                 id: questions; Layout.fillHeight: true; Layout.fillWidth: true

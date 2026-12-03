@@ -8,7 +8,9 @@ import sys
 import tempfile
 
 from PySide6.QtCore import QTimer, QUrl, Qt, qVersion, qInstallMessageHandler
-from PySide6.QtGui import QFont, QGuiApplication, QIcon
+from PySide6.QtGui import QFont, QIcon
+from PySide6.QtWidgets import QApplication
+from .desktop_system import DesktopSystem
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
 from .controller import ChatController
@@ -50,9 +52,9 @@ def main(argv=None):
         QQuickWindow.setGraphicsApi(QSGRendererInterface.GraphicsApi.Direct3D11)
     from PySide6.QtWebEngineQuick import QtWebEngineQuick
     QtWebEngineQuick.initialize()
-    app = QGuiApplication(sys.argv[:1])
+    app = QApplication(sys.argv[:1])
     app.setApplicationName("Keystone")
-    app.setApplicationDisplayName("revon")
+    app.setApplicationDisplayName("Revon")
     app.setOrganizationName("Keystone")  # Existing QSettings and WebEngine profiles
     from .open_paths import OpenRequests, forward, normalize
     args.paths = normalize(args.paths)
@@ -81,7 +83,22 @@ def main(argv=None):
         from .conversation import turn_limit
         controller.turn_limit = lambda: turn_limit(args.home, controller.templates.active())
     preview_home = tempfile.TemporaryDirectory(prefix='revon-workbench-preview-', ignore_cleanup_errors=True) if args.demo else None
-    workbench = WorkbenchController(Path(preview_home.name) if preview_home else args.home, demo=args.demo)
+    system = DesktopSystem(app, enabled=not (args.demo or args.smoke))
+    workbench = WorkbenchController(Path(preview_home.name) if preview_home else args.home, demo=args.demo, system=system)
+    prefs = workbench.desktopPrefs
+
+    def update_wake(*_):
+        prefs.update_wake(app.applicationState() == Qt.ApplicationState.ApplicationActive
+                          or controller.anyBusy or workbench.busy)
+
+    app.applicationStateChanged.connect(update_wake)
+    controller.changed.connect(update_wake)
+    workbench.changed.connect(update_wake)
+    prefs.changed.connect(update_wake)
+    controller.taskFinished.connect(prefs.notify_result)
+    workbench.taskFinished.connect(prefs.notify_result)
+    app.aboutToQuit.connect(system.shutdown)
+    update_wake()
     controller.decisions = workbench.decisions
     workbench._input_busy = lambda: controller.anyBusy
     from .permissions import authorize, tool_available
@@ -179,6 +196,7 @@ def main(argv=None):
     engine = QQmlApplicationEngine()
     engine.rootContext().setContextProperty("controller", controller)
     engine.rootContext().setContextProperty("workbench", workbench)
+    engine.rootContext().setContextProperty("desktopPrefs", prefs)
     engine.rootContext().setContextProperty("petChatService", pet_chat)
     engine.rootContext().setContextProperty("smokeMode", bool(args.smoke))
     engine.rootContext().setContextProperty("uiFont", ui_font)

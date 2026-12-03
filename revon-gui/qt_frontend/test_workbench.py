@@ -88,6 +88,29 @@ class WorkbenchTests(unittest.TestCase):
         self.temp.cleanup()
         self.assertFalse(self.warnings, self.warnings)
 
+    def test_task_editor_paste_shortcut_and_menu_follow_preference(self):
+        from unittest.mock import patch
+        from PySide6.QtCore import QMimeData
+        from .clipboard_paths import paste_payload
+        path = Path(self.temp.name) / 'note with space.txt'
+        path.write_text('attached', encoding='utf-8')
+        clipboard = QMimeData()
+        clipboard.setUrls([QUrl.fromLocalFile(str(path))])
+        editor = self.window.findChild(QObject, 'messageEditor')
+        self.controller.setConversationMode('work')
+        self.workbench.desktopPrefs.setOption('attachPastedPaths', True)
+        # Inject clipboard formats without overwriting the user's real clipboard.
+        with patch('qt_frontend.clipboard_paths.paste_payload', side_effect=lambda _, enabled, root: paste_payload(clipboard, enabled, root)):
+            editor.forceActiveFocus()
+            QTest.keyClick(self.window, Qt.Key_V, Qt.ControlModifier)
+            until(lambda: self.controller.attachments == [path.name])
+            self.assertEqual(self.controller.draft, '')
+            self.workbench.desktopPrefs.setOption('attachPastedPaths', False)
+            menu_paste = editor.findChild(QObject, 'composerPaste')
+            menu_paste.triggered.emit()
+            self.assertEqual(Path(self.controller.draft), path)
+            self.assertEqual(self.controller.attachments, [path.name])
+
     def test_decision_picker_and_queued_answers_use_the_matching_question(self):
         def item(name):
             return visual_item(self.window.contentItem(), name)
@@ -126,6 +149,8 @@ class WorkbenchTests(unittest.TestCase):
         receive({'event': 'navigate', 'page': 'development'})
         until(lambda: item('codeSettingsButton'))
         click('codeSettingsButton')
+        # The hidden test window can defer creating the popup delegates until a frame is requested.
+        until(lambda: not self.window.grabWindow().isNull() and item('codeDecisionMode'))
         click('codeDecisionMode')
         self.assertTrue(item('decisionMode_user').property('selected'))
         click('decisionMode_auto')

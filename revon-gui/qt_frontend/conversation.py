@@ -176,7 +176,7 @@ def preview_receipt(name, response):
         except ValueError:
             answer = None
         if isinstance(answer, dict) and isinstance(answer.get('answer'), str):
-            source = {'user': '用户回答', 'planning_model': '规划模型决策',
+            source = {'user': '用户回答', 'user_timeout': '五分钟无人回答，已交给模型继续', 'planning_model': '规划模型决策',
                       'current_model': '当前模型决策'}.get(meta.get('source'), '决策回答')
             detail = ' · '.join(filter(None, (source, meta.get('model')))) + '\n' + answer['answer']
     if isinstance(meta, dict) and meta.get('policy_source') == 'gateway' and meta.get('error_code') == 'policy_denied':
@@ -263,7 +263,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         receipt=None, system_context='', mcp=None, temperature=0.7, tool_filter=None, tools_enabled=True,
         chat_mcp=None, enter_work=None, max_turns=MAX_TURNS, attachment_folder=None, progress=None,
         on_todos=None, resuming=False, turn_context='', work_environment='', direct_svg=False,
-        on_usage=None, on_question=None, workspace=None):
+        on_usage=None, on_question=None, workspace=None, skill_context=''):
     def stage(kind, label):
         if progress is not None:
             progress(kind, label)
@@ -529,8 +529,13 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             resume_note.content += ('\n已保存局部编辑和布局核验回执，修正版：' + checks['edit']['target']
                                     + '。保留现有修正版；交付时工作台会用已保存的实际掩膜补齐缺少的像素核验。')
 
+    skill_turn = next((i for i in reversed(range(len(messages))) if messages[i].role == 'user'), None)
+
     def execution_messages():
         current = list(messages)
+        if skill_context and skill_turn is not None:
+            msg = current[skill_turn]
+            current[skill_turn] = replace(msg, content=msg.content + '\n\n' + skill_context)
         for i, m in enumerate(current):
             if m.role != 'user' or not m.task_plan:
                 continue

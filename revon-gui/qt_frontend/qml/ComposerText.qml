@@ -10,7 +10,34 @@ Flickable {
     property bool submitOnEnter: true
     property bool horizontalScroll: false
     property bool tabNavigates: submitOnEnter
+    property var attachOnPaste: null
+    property string pasteWorkspace: ""
     signal submit()
+
+    function handlePaste() {
+        if (!attachOnPaste || input.readOnly) return false
+        const data = controller.clipboardPayload(workbench.desktopPrefs.attachPastedPaths, pasteWorkspace)
+        if (data.paths && attachOnPaste(data.paths)) return true
+        if (data.text === undefined) return false
+        const start = input.selectionStart
+        input.remove(start, input.selectionEnd)
+        input.insert(start, data.text)
+        return true
+    }
+    // Keyboard and the context menu share the same paste behavior in task inputs.
+    Component {
+        id: taskEditMenu
+        Menu {
+            MenuItem { text: qsTr("撤销"); enabled: input.canUndo; onTriggered: input.undo() }
+            MenuItem { text: qsTr("重做"); enabled: input.canRedo; onTriggered: input.redo() }
+            MenuSeparator {}
+            MenuItem { text: qsTr("剪切"); enabled: !!input.selectedText; onTriggered: input.cut() }
+            MenuItem { text: qsTr("复制"); enabled: !!input.selectedText; onTriggered: input.copy() }
+            MenuItem { objectName: "composerPaste"; text: qsTr("粘贴"); onTriggered: if (!field.handlePaste()) input.paste() }
+            MenuSeparator {}
+            MenuItem { text: qsTr("全选"); enabled: input.length > 0; onTriggered: input.selectAll() }
+        }
+    }
     clip: true
     boundsBehavior: Flickable.StopAtBounds
     contentWidth: horizontalScroll ? Math.max(width, input.contentWidth + input.rightPadding) : width
@@ -70,6 +97,10 @@ Flickable {
         onCursorRectangleChanged: {
             field.scrollToRect(cursorRectangle)
             Qt.callLater(field.refreshInputMethod)
+        }
+        Component.onCompleted: if (field.attachOnPaste) input.ContextMenu.menu = taskEditMenu.createObject(input)
+        Keys.onPressed: event => {
+            if (event.matches(StandardKey.Paste) && field.handlePaste()) event.accepted = true
         }
         function enter(event) {
             if (!field.submitOnEnter || inputMethodComposing || (event.modifiers & Qt.ShiftModifier)) {

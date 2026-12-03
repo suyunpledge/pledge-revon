@@ -3,16 +3,17 @@ import copy
 import threading
 import uuid
 
-from PySide6.QtCore import QObject, Property, Signal, Slot
+from PySide6.QtCore import QObject, Property, QTimer, Qt, Signal, Slot
 
 from config_model import load_user_layer, save_user_layer
-from revon.decisions import decision_mode
+from revon.decisions import USER_ANSWER_TIMED_OUT, decision_mode
 
 
 class DecisionDialogs(QObject):
     modeChanged = Signal()
     pendingChanged = Signal()
     errorChanged = Signal()
+    timeoutPolicyChanged = Signal()
     _incoming = Signal(object)
     _finished = Signal(str)
 
@@ -22,6 +23,15 @@ class DecisionDialogs(QObject):
         self._mode, self._error = 'auto', ''
         self._pending = {}
         self._closed = threading.Event()
+        self._continue_unanswered = False
+        self._approvals_pending = False
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setInterval(5 * 60 * 1000)
+        self._timer_key = ''
+        self._timer.timeout.connect(self._unanswered)
+        self.pendingChanged.connect(self._schedule)
         self._incoming.connect(self._queue)
         self._finished.connect(self._remove)
         self.refresh()
@@ -32,6 +42,36 @@ class DecisionDialogs(QObject):
     count = Property(int, lambda s: len(s._pending), notify=pendingChanged)
     current = Property('QVariantMap', lambda s: next(
         (entry['view'] for entry in s._pending.values()), {}), notify=pendingChanged)
+
+    continueUnanswered = Property(bool, lambda s: s._continue_unanswered, notify=timeoutPolicyChanged)
+
+    @Slot(bool)
+    def setContinueUnanswered(self, enabled):
+        if self._continue_unanswered != enabled:
+            self._continue_unanswered = enabled
+            self._schedule()
+            self.timeoutPolicyChanged.emit()
+
+    @Slot(bool)
+    def setApprovalsPending(self, pending):
+        if self._approvals_pending != pending:
+            self._approvals_pending = pending
+            self._schedule()
+
+    def _schedule(self):
+        # Only the first question is presented. Give the next user its own five minutes.
+        active = self._continue_unanswered and not self._approvals_pending and not self._closed.is_set()
+        key = next(iter(self._pending), '') if active else ''
+        if key == self._timer_key:
+            return
+        self._timer.stop()
+        self._timer_key = key
+        if key:
+            self._timer.start()
+
+    def _unanswered(self):
+        if self._timer_key and self._continue_unanswered and not self._closed.is_set():
+            self._resolve(self._timer_key, USER_ANSWER_TIMED_OUT)
 
     def _set_error(self, message):
         if self._error != message:
@@ -126,7 +166,10 @@ class DecisionDialogs(QObject):
             return
         self._remove(key)
         if 'remote' in entry:
-            self.parent()._send({'command': 'decision_answer', 'id': entry['remote'], 'answer': answer})
+            message = {'command': 'decision_answer', 'id': entry['remote'], 'answer': answer}
+            if answer is USER_ANSWER_TIMED_OUT:
+                message.update(answer='', timed_out=True)
+            self.parent()._send(message)
         else:
             entry['answer'] = answer
             entry['done'].set()

@@ -54,6 +54,7 @@ class ChatMessage:
     work_checks: dict | None = None  # Host-side acceptance receipts; never serialized onto the wire.
     work_pngs: dict | None = None  # Local attachment references and source names.
     decision_state: str = ''  # Desktop-owned tool reply marker; never sent to the model.
+    selected_skill: str = ''  # Only the selection is stored; its permissions are rechecked on resume.
 
     def to_dict(self, secret_scope=None) -> dict:
         d: dict = {"role": self.role, "content": self.content}
@@ -71,6 +72,8 @@ class ChatMessage:
         data = self.to_dict()
         if self.role == 'tool' and self.tool_call_id and self.decision_state in ('pending', 'answered'):
             data['decision_state'] = self.decision_state
+        if self.role == 'user' and self.selected_skill:
+            data['selected_skill'] = self.selected_skill
         if self.role == 'user' and self.work_pngs:
             data['work_pngs'] = redact(self.work_pngs)
         if self.role == "user" and self.work_checks:
@@ -121,6 +124,8 @@ class ChatMessage:
                        and data.get('decision_state') in ('pending', 'answered') else '',
                    reasoning_content=str(data.get("reasoning_content") or ""),
                    user_text=text, attachment_names=names,
+                   selected_skill=data['selected_skill'] if data['role'] == 'user' and
+                       isinstance(data.get('selected_skill'), str) else '',
                    work_pngs={k: v for k, v in data['work_pngs'].items() if isinstance(v, str)}
                        if data['role'] == 'user' and isinstance(data.get('work_pngs'), dict) else None,
                    todos=saved_todos, task_plan=plan,

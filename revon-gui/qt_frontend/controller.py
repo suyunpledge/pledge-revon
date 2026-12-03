@@ -1,6 +1,7 @@
 """Qt model/controller boundary; reuse revon's real transport and secret scope."""
 import copy
 from contextlib import contextmanager
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,32 @@ from .planning_settings import PlanningSettings, make_plan
 from phase_client import planning_selection
 from work_tools import completed_tool_checkpoint
 from revon.compat import desktop_config
+
+
+@lru_cache(maxsize=384)
+def glyph_source(name, color):
+    import base64
+    import re
+    if not re.fullmatch(r"[a-z0-9-]+", name) or not re.fullmatch(r"#[0-9a-fA-F]{6,8}", color):
+        return ""
+    lucide_dir = Path(__file__).resolve().parents[1] / "assets" / "ui" / "lucide"
+    path = lucide_dir / (name + ".svg")
+    if not path.is_file():
+        fallback = {
+            "pencil": "square-pen", "panel-right": "panels-top-left", "arrow-down": "chevron-down",
+            "code": "code-xml", "blocks": "puzzle", "grid-2x2": "layers", "list-checks": "clipboard-check",
+            "users": "user-round", "sparkles": "dna", "calendar-clock": "clock-3", "file-code": "file-text",
+            "refresh": "refresh-cw", "file": "file-text", "wrench": "sliders-horizontal",
+        }.get(name, name)
+        path = lucide_dir / (fallback + ".svg")
+    if not path.is_file():
+        path = path.with_name("info.svg")
+    try:
+        svg = path.read_text(encoding="utf-8").replace("currentColor", color)
+        svg = svg.replace('stroke-width="2"', 'stroke-width="1.75"')
+        return "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode("ascii")
+    except OSError:
+        return ""
 
 
 class RowsModel(QAbstractListModel):
@@ -133,6 +160,7 @@ class ChatController(QObject):
     changed = Signal()
     statusChanged = Signal()
     turnUsageChanged = Signal()
+    taskFinished = Signal(str, bool)
     draftChanged = Signal()
     streamAdvanced = Signal()
     focusComposer = Signal()
@@ -218,6 +246,8 @@ class ChatController(QObject):
         self._tool_settings = WorkToolSettings(self)
         from .role_templates import RoleTemplates
         self._templates = RoleTemplates(self, home)
+        from .desktop_skills import DesktopSkills
+        self._skills = DesktopSkills(self, home)
         from .changes import ReplyChanges
         self._changes = ReplyChanges(self)
         self._client = None
@@ -249,6 +279,7 @@ class ChatController(QObject):
     changeReview = Property(QObject, lambda self: self._changes, constant=True)
     toolSettings = Property(QObject, lambda self: self._tool_settings, constant=True)
     templates = Property(QObject, lambda self: self._templates, constant=True)
+    skills = Property(QObject, lambda self: self._skills, constant=True)
     conversationMode = Property(str, lambda self: self._conversation_mode, notify=changed)
     connected = Property(bool, lambda self: self._connected, notify=changed)
     canRetry = Property(bool, lambda self: self.connected and not self.busy and bool(self._history)
@@ -755,27 +786,43 @@ class ChatController(QObject):
                 self._events.message.emit("connection", (ticket, endpoint, False, [], str(redact(str(exc)))))
         threading.Thread(target=worker, daemon=True, name="revon-Qt-connection").start()
 
+    @Slot(bool, str, result='QVariantMap')
+    def clipboardPayload(self, attach, workspace):
+        from .clipboard_paths import paste_payload
+        return paste_payload(QGuiApplication.clipboard().mimeData(), attach, workspace)
+
     @Slot(QUrl)
     def addAttachment(self, url):
-        if self._busy or not url.isLocalFile():
-            return
+        if url.isLocalFile():
+            self.addPastedFiles([url.toLocalFile()])
+
+    @Slot('QStringList', result=bool)
+    def addPastedFiles(self, paths):
+        if self._busy or not paths:
+            return False
         try:
             if self._client is None:
                 self._client = self.factory(self._gateway)
-            path = Path(url.toLocalFile())
-            if self._conversation_mode == 'work' and path.suffix.lower() == '.png':
-                from .work_png import select
-                item = select(path)
-                held = sum(len(a.get('bytes', b'')) for a in self._attachments if a['path'] != item['path'])
-                if held + len(item['bytes']) > 48 * 1024 * 1024:
-                    raise ValueError('本轮 PNG 附件合计最多 48 MiB。')
-            else:
-                item = read_attachment(path, secret_scope=self._client.secret_scope)
-            self._attachments = [a for a in self._attachments if a["path"] != item["path"]] + [item]
+            attachments = {item['path']: item for item in self._attachments}
+            for name in paths:
+                path = Path(name)
+                if self._conversation_mode == 'work' and path.suffix.lower() == '.png':
+                    from .work_png import select
+                    item = select(path)
+                    held = sum(len(a.get('bytes', b'')) for key, a in attachments.items() if key != item['path'])
+                    if held + len(item['bytes']) > 48 * 1024 * 1024:
+                        raise ValueError('本轮 PNG 附件合计最多 48 MiB。')
+                else:
+                    item = read_attachment(path, secret_scope=self._client.secret_scope)
+                attachments[item['path']] = item
+            self._attachments = list(attachments.values())
             self._error = ""
         except (OSError, ValueError) as exc:
             self._error = str(redact(str(exc)))
+            self.changed.emit()
+            return False
         self.changed.emit()
+        return True
 
     @Slot(int)
     def removeAttachment(self, index):
@@ -808,6 +855,8 @@ class ChatController(QObject):
                 raise ValueError('请切回 Work 模式发送 PNG 附件。')
             inputs, work_pngs = publish(self.store.folder, attachments)
             prompt = compose_prompt(text, inputs, secret_scope=self._client.secret_scope)
+            from .desktop_skills import selected_skill
+            skill = selected_skill(self.store.home, self._skills.workspace())
             planning = self._planning.take_level(text)
         except (OSError, ValueError, ToolFailure) as exc:
             self._error = str(exc)
@@ -815,7 +864,7 @@ class ChatController(QObject):
             return
         if not self._history:
             self._title = text.splitlines()[0][:36]
-        self._history.append(ChatMessage("user", prompt, user_text=text, requested_planning=planning,
+        self._history.append(ChatMessage("user", prompt, user_text=text, requested_planning=planning, selected_skill=skill,
                             attachment_names=tuple(Path(a["path"]).name for a in attachments), work_pngs=work_pngs))
         self._messages.append({"roleName": "user", "textContent": text, "state": "complete",
                                "historyIndex": len(self._history) - 1})
@@ -887,7 +936,7 @@ class ChatController(QObject):
                     if len(prompt) > MAX_CONTEXT_CHARS:
                         raise ValueError('修改后的消息和原附件合计过长。')
                 history.append(ChatMessage('user', prompt, user_text=text, requested_planning=self._planning.take_level(text),
-                                           attachment_names=old.attachment_names, work_pngs=old.work_pngs))
+                                           selected_skill=old.selected_skill, attachment_names=old.attachment_names, work_pngs=old.work_pngs))
             except (OSError, ValueError) as exc:
                 self._error = str(redact(str(exc)))
                 self.changed.emit()
@@ -1129,6 +1178,8 @@ class ChatController(QObject):
                 from .conversation import run
                 from config_model import load_user_layer
                 from revon.todos import from_plan
+                from .desktop_skills import task_skill
+                skill_context = task_skill(home, workspace or home, messages[task_index].selected_skill)
                 rows = load_user_layer(self.store.home)
                 level, pair = planning_selection(rows)
 
@@ -1189,7 +1240,7 @@ class ChatController(QObject):
                            if chat_mode else work_context(messages))
                 result = run(client, messages, model=model, effort=effort,
                     cancel=cancel, authorize=authorize, tool_filter=tool_filter, tools_enabled=tools_enabled,
-                    turn_context=context, work_environment=environment, system_context=system_context,
+                    turn_context=context, work_environment=environment, system_context=system_context, skill_context=skill_context,
                     mcp=connection, temperature=temperature,
                     chat_mcp=chat_connection, enter_work=enter_work if chat_mode else None,
                     max_turns=max_turns, attachment_folder=self.store.folder, progress=progress,
@@ -1401,6 +1452,8 @@ class ChatController(QObject):
         if not self._detached:
             self._refresh_sessions()
         self._run_error = self._error = value if kind == "failed" else ""
+        if kind in ('done', 'failed'):
+            self.taskFinished.emit(self._conversation_mode.title(), kind == 'failed')
         self._persist()
         self._changes.finish()
         self.changed.emit()
@@ -1458,28 +1511,7 @@ class ChatController(QObject):
 
     @Slot(str, str, result=str)
     def iconSource(self, name, color):
-        import base64
-        import re
-        if not re.fullmatch(r"[a-z0-9-]+", name) or not re.fullmatch(r"#[0-9a-fA-F]{6,8}", color):
-            return ""
-        lucide_dir = Path(__file__).resolve().parents[1] / "assets" / "ui" / "lucide"
-        path = lucide_dir / (name + ".svg")
-        if not path.is_file():
-            fallback = {
-                "pencil": "square-pen", "panel-right": "panels-top-left", "arrow-down": "chevron-down",
-                "code": "code-xml", "blocks": "puzzle", "grid-2x2": "layers", "list-checks": "clipboard-check",
-                "users": "user-round", "sparkles": "dna", "calendar-clock": "clock-3", "file-code": "file-text",
-                "refresh": "refresh-cw", "file": "file-text", "wrench": "sliders-horizontal",
-            }.get(name, name)
-            path = lucide_dir / (fallback + ".svg")
-        if not path.is_file():
-            path = path.with_name("info.svg")
-        try:
-            svg = path.read_text(encoding="utf-8").replace("currentColor", color)
-            svg = svg.replace('stroke-width="2"', 'stroke-width="1.75"')
-            return "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode("ascii")
-        except OSError:
-            return ""
+        return glyph_source(name, color)
 
     @Slot(str)
     def openAttachment(self, reference):

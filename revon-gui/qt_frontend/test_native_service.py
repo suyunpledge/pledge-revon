@@ -380,6 +380,28 @@ class NativeServiceTests(unittest.TestCase):
         self.host.pages.action('connector_accounts', 'disconnect', values)
         self.assertEqual(self.host.pages.connectors.schemas(), [])
 
+    def test_pasted_files_pin_the_actual_project_buffers_as_a_batch(self):
+        from .coding_project import ProjectContext
+        a, b = self.project / 'first.txt', self.project / 'second.txt'
+        for target in (a, b):
+            target.write_text(target.stem, encoding='utf-8')
+        self.host.pages.action('development', 'open', {'path': str(a)})
+        self.host.pages.update_document(str(a), 'unsaved', 1)
+        coding = self.host.coding
+        def attach(paths):
+            coding.command({'action': 'attachPaths', 'value': json.dumps(list(map(str, paths)))})
+        attach([a, b, b])
+        self.assertEqual(self.host.pages.active_document, str(a))
+        self.assertEqual(coding.contexts, [str(a), str(b)])
+        project = ProjectContext.capture(self.host.pages, coding.contexts)
+        self.assertEqual([item['content'] for item in project.attachments()], ['unsaved', 'second'])
+        outside = self.root / 'other.txt'
+        outside.write_text('outside')
+        with self.assertRaises(PermissionError):
+            attach([b, outside])
+        self.assertNotIn(str(outside), self.host.pages.documents)
+        self.assertEqual(coding.contexts, [str(a), str(b)])
+
     def test_coding_draft_version_context_and_dirty_buffer_guard(self):
         self.host.coding.initialize()
         self.host.coding.command({'action': 'draft', 'value': 'current draft', 'version': 2})

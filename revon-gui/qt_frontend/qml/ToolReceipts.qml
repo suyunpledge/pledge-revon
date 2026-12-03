@@ -6,11 +6,14 @@ Column {
     required property var material
     required property var receipts
     property bool expanded: false
+    property bool showDetails: true
+    readonly property bool hasAttachments: receipts.some(row => !!row.attachment)
     readonly property int completed: receipts.filter(row => row.outcome === "已完成").length
     spacing: 6
 
     GlassButton {
         objectName: "toggleToolReceipts"
+        visible: card.showDetails
         material: card.material
         glyph: card.expanded ? "chevron-up" : "chevron-down"
         glyphInk: card.completed === card.receipts.length ? Theme.success : Theme.warning
@@ -33,7 +36,7 @@ Column {
             required property var modelData
             objectName: "openToolAttachment"
             readonly property string filename: modelData.attachment.split("/").pop()
-            material: card.material; glyph: "file"
+            material: card.material; glyph: "file-text"
             text: attachmentMetrics.elidedText(filename, Qt.ElideMiddle, Math.max(60, card.width - 60))
             Accessible.name: "打开 " + filename
             tip: "打开 " + filename
@@ -42,7 +45,7 @@ Column {
     }
 
     Repeater {
-        model: card.expanded ? card.receipts : []
+        model: card.showDetails && card.expanded ? card.receipts : []
         delegate: Item {
             required property var modelData
             readonly property bool ok: modelData.outcome === "已完成"

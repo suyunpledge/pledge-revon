@@ -294,7 +294,10 @@ class ServiceHost:
             identifier, answer = row.get('id'), row.get('answer')
             if not isinstance(identifier, str) or 'answer' not in row:
                 return
-            if answer is not None and (not isinstance(answer, str) or not 1 <= len(answer.strip()) <= 4000):
+            if answer == '' and row.get('timed_out') is True:
+                from revon.decisions import USER_ANSWER_TIMED_OUT
+                answer = USER_ANSWER_TIMED_OUT
+            elif answer is not None and (not isinstance(answer, str) or not 1 <= len(answer.strip()) <= 4000):
                 return
             with self.lock:
                 waiter = self.decision_waiters.get(identifier)

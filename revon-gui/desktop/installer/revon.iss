@@ -56,6 +56,8 @@ Name: "{autoprograms}\Revon"; Filename: "{app}\Revon.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\Revon"; Filename: "{app}\Revon.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Registry]
+; Revon creates this per-user value only when login startup is enabled in the desktop.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "Revon"; Flags: dontcreatekey uninsdeletevalue
 Root: HKCU; Subkey: "Software\Classes\Applications\Revon.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Revon"; Flags: uninsdeletekey; Tasks: openwith
 Root: HKCU; Subkey: "Software\Classes\Applications\Revon.exe\DefaultIcon"; ValueType: string; ValueData: """{app}\Revon.exe"",0"; Tasks: openwith
 Root: HKCU; Subkey: "Software\Classes\Applications\Revon.exe\shell\open\command"; ValueType: string; ValueData: """{app}\Revon.exe"" ""%1"""; Tasks: openwith

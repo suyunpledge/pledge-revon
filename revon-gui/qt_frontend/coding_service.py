@@ -75,7 +75,18 @@ class CodingService:
                                           window=data.get('context_window'), executor=data.get('executor', True))
             self.publish()
             return
-        if data.get('type') == 'tool_completed':
+        kind = data.get('type')
+        if kind == 'development_task_finished' and data.get('phase') in ('completed', 'failed'):
+            self.host.emit('task_finished', failed=data['phase'] == 'failed')
+        if kind in ('tool_started', 'tool_completed') and data.get('action_id'):
+            from .conversation import preview_receipt
+            receipt = preview_receipt(str(data.get('tool') or ''), {
+                'ok': data.get('ok'), 'content': data.get('result'),
+                'meta': {**(data.get('meta') or {}), 'execution_state': data.get('execution_state')}})
+            if kind == 'tool_started':
+                receipt['outcome'] = '执行中'
+            self.host.emit('coding_receipt', receipt={**receipt, 'id': data['action_id']})
+        if kind == 'tool_completed':
             changed = (data.get('meta') or {}).get('file_changes', ())
             paths = [c['path'] for c in changed if isinstance(c, dict) and isinstance(c.get('path'), str)]
             if paths:
@@ -165,8 +176,9 @@ class CodingService:
             project = self._last_project if action == 'retry' else None
             if project is None:
                 project = ProjectContext.capture(self.host.pages, self.contexts, row.get('focus'))
+            from .desktop_skills import selected_skill
             request = (prompt, action == 'delegate', self.model, self.role, planning, project, planner,
-                       decision_mode(settings))
+                       decision_mode(settings), selected_skill(self.host.home, self.host.workspace))
             if self.host.running:
                 self.queue.append(request)
             else:
@@ -198,6 +210,22 @@ class CodingService:
                 if len(self.contexts) >= 4:
                     raise ValueError('每次最多附加四个文档。')
                 self.contexts.append(path)
+        elif action == 'attachPaths':
+            from revon.development.editor import Document
+            from revon.vscode_bridge import MAX_CONTEXT
+            paths = json.loads(value)
+            if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+                raise ValueError('附件须为项目内的文件。')
+            pages = self.host.pages
+            pins = list(dict.fromkeys([*self.contexts, *(str(pages.boundary.path(p)) for p in paths)]))
+            if len(pins) > 4:
+                raise ValueError('每次最多附加四个文档。')
+            documents = {p: pages.documents.get(p) or Document.open(pages.boundary, p) for p in pins}
+            if sum(len(doc.text.encode('utf-8')) for doc in documents.values()) > MAX_CONTEXT:
+                raise ValueError('项目附件超过上下文上限，请减少附加的文档。')
+            pages.documents.update(documents)
+            self.contexts = pins
+            pages.publish('development')
         elif action == 'removeContext':
             self.contexts.pop(int(value))
         elif action == 'setup':
@@ -245,9 +273,12 @@ class CodingService:
             agent.decision_handler = partial(code_decision, agent, mode=modes[0] if modes else 'auto', task=prompt,
                                              planner=planner, ask_user=self.host.ask_question)
             try:
+                from .desktop_skills import task_skill
+                skill_context = task_skill(self.host.home, self.host.workspace, modes[1]) if len(modes) > 1 else ''
                 result = self.runtime.run(prompt, explicit_model=self.pair(label), role=role,
                     permission='read-only' if read_only else self.host.permission_mode, planning=planning, planning_model=planner,
-                    contexts=project.attachments(), delegate=delegate, cancellation=self.cancel, resume_task=resume_task)
+                    contexts=project.attachments(), delegate=delegate, cancellation=self.cancel, resume_task=resume_task,
+                    **({'skill_context': skill_context} if skill_context else {}))
             finally:
                 agent.decision_handler = None
                 self._project_context = None

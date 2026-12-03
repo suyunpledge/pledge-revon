@@ -273,7 +273,7 @@ ApplicationWindow {
                         width: parent.width
                         steps: message.steps || []
                         running: message.state === "streaming"
-                        visible: steps.length > 0
+                        visible: workbench.desktopPrefs.showToolCalls && steps.length > 0
                     }
                     // 沉思：回答前的几轮笔记，默认折叠，只占一行。
                     Column {
@@ -335,7 +335,8 @@ ApplicationWindow {
                     }
                     ToolReceipts {
                         width: parent.width
-                        visible: receipts.length > 0
+                        showDetails: workbench.desktopPrefs.showToolCalls
+                        visible: receipts.length > 0 && (showDetails || hasAttachments)
                         material: window.material
                         receipts: message.toolReceipts || []
                     }
@@ -633,7 +634,7 @@ ApplicationWindow {
         visible: !window.codingVisible; x: 18; y: window.height - 148; width: window.sideWidth - 36; spacing: 8
         GlassButton { objectName: "permissionButton"; material: window.material; width: parent.width; glyph: "shield"; text: workbench.permissionLabel; leftAligned: true; tip: "切换执行权限"; enabled: !controller.busy && !workbench.busy && workbench.approvals.length === 0; onClicked: permissionPopup.open() }
         GlassButton { material: window.material; width: parent.width; glyph: "panels-top-left"; text: "Agent 协作设置"; quiet: true; leftAligned: true; onClicked: workbench.navigate("agents") }
-        GlassButton { material: window.material; objectName: "connectionSettingsEntry"; width: parent.width; glyph: "settings-2"; text: window.label("连接与外观", "Connection & appearance"); quiet: true; leftAligned: true; onClicked: settings.open() }
+        GlassButton { material: window.material; objectName: "connectionSettingsEntry"; width: parent.width; glyph: "settings-2"; text: window.label("桌面设置", "Desktop settings"); quiet: true; leftAligned: true; onClicked: settings.open() }
     }
     Text {
         objectName: "pageTitle"
@@ -650,6 +651,7 @@ ApplicationWindow {
         GlassButton { objectName: "mediaModelsToolbar"; visible: workbench.page === "config"; material: window.material; glyph: "image"; text: window.label("图片与视频", "Image and video"); onClicked: mediaModels.showSettings() }
         GlassButton { visible: workbench.page === "config" && setup.developer; material: window.material; glyph: "box"; text: "模型厂商"; onClicked: workbench.showProviderCatalog("") }
         GlassButton { visible: workbench.page === "connector_accounts"; material: window.material; glyph: "chevron-left"; text: "MCP 接口"; onClicked: workbench.navigate("connectors") }
+        GlassButton { visible: workbench.page === "tools"; material: window.material; glyph: "book-open-check"; text: window.label("技能", "Skills"); onClicked: skillsDialog.open() }
         GlassButton { visible: workbench.page === "tools"; material: window.material; glyph: "blocks"; text: "Work 工具"; onClicked: toolCatalog.open() }
         GlassButton { visible: window.chatVisible; material: window.material; glyph: "pencil"; quiet: true; tip: "重命名对话"; onClicked: { renameField.text = controller.title; renamePopup.open() } }
         GlassButton {
@@ -721,6 +723,7 @@ ApplicationWindow {
                 width: parent.width
                 height: Math.min(Math.max(60, editor.contentHeight + 10), Math.max(60, window.height * 0.19))
                 editorName: "messageEditor"
+                attachOnPaste: paths => controller.addPastedFiles(paths)
                 placeholder: "向 revon 描述你的想法…   输入 / 使用命令，Ctrl+K 打开命令面板"
                 text: controller.draft
                 onTextChanged: if (controller.draft !== text) controller.draft = text
@@ -1155,10 +1158,8 @@ ApplicationWindow {
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         Overlay.modal: Rectangle { color: "#6605080d" }
         background: GlassSurface { material: window.material; radius: 24; emphasis: 0.6 }
-        onOpened: endpoint.text = controller.gateway
+        onOpened: { workbench.desktopPrefs.reload(); endpoint.text = controller.gateway }
         onClosed: if (window.chatVisible) window.focusWorkComposer()
-        // Three labelled groups (connection / models / appearance) instead of eight
-        // equal-weight rows: grouping cuts scan time (Hick) and shows what belongs together.
         contentItem: AppScrollView {
             id: settingsScroll
             clip: true; contentWidth: availableWidth
@@ -1166,7 +1167,7 @@ ApplicationWindow {
                 id: settingsFields
                 width: settingsScroll.availableWidth
                 spacing: 10
-                Text { text: "连接与外观"; color: Theme.textPrimary; font.pixelSize: 20; font.weight: Font.DemiBold; bottomPadding: 4 }
+                Text { text: window.label("桌面设置", "Desktop settings"); color: Theme.textPrimary; font.pixelSize: 20; font.weight: Font.DemiBold; bottomPadding: 4 }
                 Text { objectName: "settingsGroupConnection"; text: "连接"; color: Theme.textMuted; font.pixelSize: Theme.captionSize; font.weight: Font.DemiBold }
                 Row {
                     width: parent.width; spacing: 8
@@ -1177,6 +1178,7 @@ ApplicationWindow {
                     GlassButton { id: applyGateway; material: window.material; height: 40; text: "应用并连接"; glyph: "plug"; enabled: !controller.busy; onClicked: {controller.setGateway(endpoint.text); settings.close()} }
                 }
                 Text { width: parent.width; text: "沿用现有 revon 网关。Coding、工具和连接器均在当前工作台内打开。"; color: Theme.textMuted; wrapMode: Text.Wrap; font.pixelSize: Theme.captionSize; bottomPadding: 8 }
+                DesktopPreferencesPane { width: parent.width; service: workbench.desktopPrefs; english: window.english }
                 Text { objectName: "settingsGroupModels"; text: "模型"; color: Theme.textMuted; font.pixelSize: Theme.captionSize; font.weight: Font.DemiBold }
                 Row {
                     width: parent.width; spacing: 8
@@ -1200,6 +1202,11 @@ ApplicationWindow {
                 }
             }
         }
+    }
+    SkillsDialog {
+        id: skillsDialog
+        parent: Overlay.overlay; material: window.material; service: controller.skills
+        onManagePlugins: { close(); workbench.navigate("tools") }
     }
     PublicSearch {
         id: searchPanel
@@ -1399,7 +1406,7 @@ ApplicationWindow {
                 tip: "执行任务与使用工具"; enabled: !controller.busy
                 onClicked: { controller.setConversationMode("work"); workbench.navigate("chat"); window.focusWorkComposer() }
             }
-            GlassButton { material: window.material; width: modeBar.buttonWidth; height: 36; quiet: true; cornerRadius: 11; glyph: modeBar.buttonWidth >= 68 ? "code" : ""; text: "Coding"; visible: setup.developer; selected: window.codingVisible; onClicked: workbench.navigate("development") }
+            GlassButton { material: window.material; width: modeBar.buttonWidth; height: 36; quiet: true; cornerRadius: 11; glyph: modeBar.buttonWidth >= 68 ? "code" : ""; text: "Code"; visible: setup.developer; selected: window.codingVisible; onClicked: workbench.navigate("development") }
         }
         }
         Row {
@@ -1424,16 +1431,17 @@ ApplicationWindow {
                 model: [
                     {key:"task", label:window.label("任务", "Tasks"), icon:"list-checks"},
                     {key:"files", label:window.label("文件与项目", "Files & projects"), icon:"folder"},
-                    {key:"office", label:window.label("办公", "Office"), icon:"panels-top-left"},
+                    {key:"office", label:window.label("办公", "Office"), icon:"briefcase-business"},
                     {key:"search", label:window.label("联网搜索", "Web search"), icon:"search"},
+                    {key:"skills", label:window.label("技能", "Skills"), icon:"book-open-check"},
                     {key:"tools", label:window.label("工具与插件", "Tools & plugins"), icon:"blocks"},
-                    {key:"config", label:window.label("模型与配置", "Model settings"), icon:"settings-2"},
-                    {key:"agents", label:"Agents", icon:"users"},
-                    {key:"knowledge", label:window.label("知识库", "Knowledge"), icon:"book-open"},
+                    {key:"config", label:window.label("模型与配置", "Model settings"), icon:"cpu"},
+                    {key:"agents", label:"Agents", icon:"network"},
+                    {key:"knowledge", label:window.label("知识库", "Knowledge"), icon:"library-big"},
                     {key:"evolution", label:window.label("演化", "Evolution"), icon:"sparkles"},
                     {key:"schedules", label:window.label("定时任务", "Schedules"), icon:"calendar-clock"},
-                    {key:"connectors", label:window.label("连接器", "Connectors"), icon:"plug"},
-                    {key:"computer", label:window.label("电脑操作", "Computer use"), icon:"monitor"},
+                    {key:"connectors", label:window.label("连接器", "Connectors"), icon:"cable"},
+                    {key:"computer", label:window.label("电脑操作", "Computer use"), icon:"mouse-pointer-2"},
                     {key:"preview", label:window.label("代码预览", "Code preview"), icon:"file-code"}
                 ].filter(item => (setup.developer || item.key !== "evolution") && (!window.conversationOnly || !["computer", "office"].includes(item.key)))
                 GlassButton {
@@ -1443,7 +1451,8 @@ ApplicationWindow {
                     leftAligned: true; rail: true; height: 40
                     selected: workbench.page === modelData.key
                     onClicked: {
-                        if (modelData.key === "search") searchPanel.open()
+                        if (modelData.key === "skills") skillsDialog.open()
+                        else if (modelData.key === "search") searchPanel.open()
                         else if (modelData.key === "files") workbench.toggleFiles()
                         else if (modelData.key === "config" && !setup.developer) {
                             workbench.modelRows.reload()
@@ -1471,7 +1480,7 @@ ApplicationWindow {
             IdeButton { glyph: "globe"; tip: "内置浏览器"; selected: workbench.browserVisible && workbench.sideTool === "browser"; onClicked: workbench.toggleSideTool("browser") }
             IdeButton { glyph: "panels-top-left"; tip: "内置办公"; selected: window.officeInPanel; onClicked: workbench.toggleSideTool("office") }
             IdeButton { glyph: "message-square"; text: "AI 对话"; selected: window.agentPaneOpen; onClicked: window.agentPaneOpen = !window.agentPaneOpen }
-            IdeButton { glyph: "settings-2"; tip: "连接与外观"; onClicked: settings.open() }
+            IdeButton { glyph: "settings-2"; tip: "桌面设置"; onClicked: settings.open() }
         }
         Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: "#263142" }
     }
@@ -1761,6 +1770,7 @@ ApplicationWindow {
         add("联网搜索", "命令", "globe", () => searchPanel.open(), "search web /search")
         add("思考强度…", "命令", "gauge", () => effortPicker.open(), "effort reasoning /effort")
         add("切换角色…", "命令", "bot", () => rolePicker.open(), "role template /role")
+        add("技能 · Skills", "页面", "book-open-check", () => skillsDialog.open(), "技能 skills")
         add("管理模型", "命令", "settings-2", () => window.openModelEditor(""), "model edit key /models")
         add("添加模型", "命令", "plus", () => onboarding.showSetup(), "model add setup")
         add("切换到 Chat", "命令", "message-square", () => { controller.setConversationMode("chat"); workbench.navigate("chat") }, "mode chat")
@@ -1771,13 +1781,13 @@ ApplicationWindow {
         add("事前规划与外观", "命令", "sliders-horizontal", () => options.open(), "planning glass appearance 规划")
         if (!controller.busy && !workbench.busy)
             add("任务决策", "命令", "list-checks", () => decisionDialogs.showModes(), "decision 自主 用户 提问")
-        add("连接与外观", "命令", "settings-2", () => settings.open(), "gateway connection settings")
+        add("桌面设置", "命令", "settings-2", () => settings.open(), "gateway connection settings 连接与外观 通知 唤醒")
         add("重新运行首次引导", "命令", "sparkles", () => onboarding.showGuide(), "welcome guide onboarding language")
         const pages = [["task", "任务", "list-checks"], ["files", "文件与项目", "folder"], ["tools", "工具与插件", "blocks"],
-                       ["config", "模型与配置", "settings-2"], ["agents", "Agents", "users"], ["knowledge", "知识库", "book-open"],
-                       ["schedules", "定时任务", "calendar-clock"], ["connectors", "连接器", "plug"], ["preview", "代码预览", "file-code"],
-                       ["computer", "电脑操作", "monitor"], ["development", "Coding", "code"], ["evolution", "演化", "sparkles"]]
-        if (!window.conversationOnly) pages.push(["office", "办公", "panels-top-left"])
+                       ["config", "模型与配置", "cpu"], ["agents", "Agents", "network"], ["knowledge", "知识库", "library-big"],
+                       ["schedules", "定时任务", "calendar-clock"], ["connectors", "连接器", "cable"], ["preview", "代码预览", "file-code"],
+                       ["computer", "电脑操作", "mouse-pointer-2"], ["development", "Coding", "code"], ["evolution", "演化", "sparkles"]]
+        if (!window.conversationOnly) pages.push(["office", "办公", "briefcase-business"])
         for (const page of pages)
             if (setup.developer || (page[0] !== "development" && page[0] !== "evolution"))
                 add("打开 " + page[1], "页面", page[2], () => window.go(page[0]), page[0])
@@ -1797,7 +1807,7 @@ ApplicationWindow {
         }
         return out
     }
-    Shortcut { sequence: "Escape"; enabled: controller.busy && !decisionDialogs.opened && workbench.approvals.length === 0 && !options.opened && !settings.opened && !wallpaperSettings.opened && !petSettings.opened && !searchPanel.opened && !modelMenu.opened && !effortPicker.opened && !modelEditor.opened && !onboarding.opened && !localToolSetup.opened && !mediaModels.opened && !toolCatalog.opened; onActivated: controller.stop() }
+    Shortcut { sequence: "Escape"; enabled: controller.busy && !decisionDialogs.opened && workbench.approvals.length === 0 && !options.opened && !settings.opened && !wallpaperSettings.opened && !petSettings.opened && !searchPanel.opened && !modelMenu.opened && !effortPicker.opened && !modelEditor.opened && !onboarding.opened && !localToolSetup.opened && !mediaModels.opened && !toolCatalog.opened && !skillsDialog.opened; onActivated: controller.stop() }
     Connections {
         target: controller
         function onDraftChanged() { if (editor.text !== controller.draft) editor.text = controller.draft }

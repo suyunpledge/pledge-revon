@@ -20,6 +20,9 @@ SCHEMA = {'type': 'function', 'function': {
         'required': ['question'], 'additionalProperties': False}}}
 
 
+USER_ANSWER_TIMED_OUT = object()
+
+
 class DecisionCancelled(Exception):
     """The host closed a pending question without an answer."""
 
@@ -84,6 +87,11 @@ def resolve_decision(arguments, *, mode, task, ask_user, ask_model, recent_reque
         answer = ask_user(question['question'], question['options'])
         if answer is None:
             raise DecisionCancelled('已取消回答')
+        if answer is USER_ANSWER_TIMED_OUT:
+            origin = {'source': 'user_timeout'}
+            return {'ok': True, 'content': json.dumps({**origin, 'answer': '',
+                    'guidance': '用户在五分钟内未回答。请结合原任务自行判断，继续可执行的步骤，无须重复提问。需要授权的操作仍须单独审批。'},
+                    ensure_ascii=False), 'meta': {**origin, 'execution_state': 'completed'}}
         origin = {'source': 'user'}
     elif mode == 'auto':
         # Include the user's task, never the executor's full tool history or attachments.

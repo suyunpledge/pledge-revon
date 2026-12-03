@@ -175,7 +175,7 @@ class DevelopmentRuntime:
     def run(self, prompt, *, explicit_model=None, agent_model=None, role='default',
             permission='read-only', planning=None, contexts=(), snapshot=None,
             delegate=False, child_model=None, cancellation=None, acceptance=None, planning_model=None,
-            resume_task=None):
+            resume_task=None, skill_context=''):
         from revon.planning import planning_level
         planning = planning_level(self.state.value('planning') if planning is None else planning)
         if acceptance is not None:
@@ -222,6 +222,8 @@ class DevelopmentRuntime:
             params = {'prompt': prompt, 'model': selected, 'mode': snap.permission,
                       'planning': planning if snap.mode == WorkMode.DEVELOPMENT else 'none',
                       'contexts': list(contexts)}
+            if skill_context:
+                params['skillContext'] = skill_context
             if planning_model and params['planning'] != 'none':
                 from revon.phase_models import model_pair
                 params['planningModel'] = json.dumps(model_pair(planning_model), ensure_ascii=False)

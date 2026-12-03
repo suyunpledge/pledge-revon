@@ -25,6 +25,7 @@ from .local_tools import LocalTools
 from .media_models import MediaModels
 from .office_controller import OfficeController
 from .decision_dialogs import DecisionDialogs
+from .desktop_preferences import DesktopPreferences
 from .store import SessionStore
 
 PAGES = {'chat': 'Work 对话', 'development': 'Coding', 'task': '任务', 'files': '文件与项目',
@@ -45,6 +46,7 @@ class WorkbenchController(QObject):
     gatewayFailed = Signal(str, str)
     codingChanged = Signal()
     runChanged = Signal()
+    taskFinished = Signal(str, bool)
     codingDraftChanged = Signal()
     codingFocusRequested = Signal()
     codingContextRequested = Signal()
@@ -67,10 +69,13 @@ class WorkbenchController(QObject):
     _approvalRequested = Signal(str, str, str)
     _approvalFinished = Signal(str)
 
-    def __init__(self, home, *, demo=False, parent=None):
+    def __init__(self, home, *, demo=False, system=None, parent=None):
         super().__init__(parent)
         self.home, self.demo = Path(home), demo
         self._decisions = DecisionDialogs(self.home, self, demo=demo)
+        self._desktop_prefs = DesktopPreferences(self.home, self, system=system)
+        self._desktop_prefs.changed.connect(self._sync_decision_timeout)
+        self._sync_decision_timeout()
         self._mcp = McpCatalog(self.home, self, demo=demo)
         self._search = SearchService(self.home, self, demo=demo)
         self._wallpaper = Wallpaper(self.home, self)
@@ -159,6 +164,10 @@ class WorkbenchController(QObject):
         self._timeout.setSingleShot(True)
         self._timeout.timeout.connect(self._host_timeout)
 
+    def _sync_decision_timeout(self):
+        self._decisions.setContinueUnanswered(self._desktop_prefs.continueUnanswered)
+
+    desktopPrefs = Property(QObject, lambda s: s._desktop_prefs, constant=True)
     page = Property(str, lambda s: s._page, notify=changed)
     pageTitle = Property(str, lambda s: PAGES[s._page], notify=changed)
     navigationOpen = Property(bool, lambda s: s._navigation, notify=changed)
@@ -206,6 +215,20 @@ class WorkbenchController(QObject):
     runState = Property('QVariantMap', lambda s: s._run, notify=runChanged)
     codingMessages = Property(QObject, lambda s: s._coding_messages, constant=True)
     codingDraft = Property(str, lambda s: s._coding_draft, notify=codingDraftChanged)
+
+    def _add_coding_receipt(self, receipt):
+        messages = self._coding_messages
+        if not messages.rows or messages.rows[-1].get('state') != 'tools':
+            messages.append({'roleName': 'assistant', 'textContent': '', 'stamp': '', 'state': 'tools',
+                             'toolReceipts': []})
+        receipts = list(messages.rows[-1]['toolReceipts'])
+        for index, old in enumerate(receipts):
+            if old['id'] == receipt['id']:
+                receipts[index] = receipt
+                break
+        else:
+            receipts.append(receipt)
+        messages.update(messages.rowCount() - 1, toolReceipts=receipts)
 
     def service_tools(self):
         tools = {}
@@ -604,13 +627,26 @@ class WorkbenchController(QObject):
             if first and self._coding_draft:
                 self._send_coding_draft()
             self.codingChanged.emit()
+        elif kind == 'task_finished':
+            self.taskFinished.emit('Code', bool(row['failed']))
         elif kind == 'run_state':
+            previous = self._run
             self._run = row['state']
+            last = self._run.get('last') or {}
+            if previous.get('running') and not self._run.get('running') and last and last != previous.get('last'):
+                if last.get('status') not in ('cancelled', 'stopped'):
+                    self.taskFinished.emit('Code', last.get('exitCode') != 0)
             self.runChanged.emit()
+        elif kind == 'coding_receipt':
+            self._add_coding_receipt(row['receipt'])
         elif kind == 'coding_message':
             message = row['message']
             if message is None:
                 self._coding_messages.reset([])
+            elif (message['role'] == 'assistant' and self._coding_messages.rows
+                    and self._coding_messages.rows[-1].get('state') == 'tools'):
+                self._coding_messages.update(self._coding_messages.rowCount() - 1, textContent=message['body'],
+                                             stamp=message['stamp'], state='complete')
             else:
                 self._coding_messages.append({'roleName': message['role'], 'textContent': message['body'],
                                               'stamp': message['stamp']})

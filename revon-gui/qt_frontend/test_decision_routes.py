@@ -152,6 +152,46 @@ class DecisionRoutes(unittest.TestCase):
             resolve_decision(self.question, mode='auto', task='核实登记的旧格式', ask_user=None, ask_model=model)
         self.assertEqual(model.call_count, 2)
 
+    def test_desktop_timeout_supplies_one_completed_empty_receipt_in_chat_and_work(self):
+        from .controller import ChatController
+        from .decision_dialogs import DecisionDialogs
+        from .test_backend import until
+        for mode in ('chat', 'work'):
+            with self.subTest(mode=mode):
+                self.requests.clear()
+                chat = ChatController(self.home / mode, client_factory=lambda _: self.client)
+                dialogs = DecisionDialogs(chat.store.home, chat)
+                try:
+                    chat.decisions = dialogs
+                    dialogs.setMode('user')
+                    dialogs._timer.setInterval(25)
+                    dialogs.setContinueUnanswered(mode == 'chat')
+                    chat.setGateway(self.root)
+                    until(lambda: chat.connected)
+                    chat.setConversationMode(mode)
+                    chat.draft = '先问要用什么格式。'
+                    chat.send()
+                    if mode == 'work':
+                        until(lambda: dialogs.count == 1)
+                        sid = chat.sessionId
+                        chat.stop()
+                        until(lambda: not chat.busy and not dialogs.count)
+                        chat.newSession()
+                        chat.selectSession(sid)
+                        dialogs.setContinueUnanswered(True)
+                        chat.continueWork()
+                    until(lambda: not chat.busy)
+                    self.assertEqual(chat.error, '')
+                    self.assertEqual(len(self.requests), 2)
+                    [tool] = [m for m in self.requests[-1][2]['messages'] if m['role'] == 'tool']
+                    result = json.loads(tool['content'])
+                    self.assertEqual(result['meta']['source'], 'user_timeout')
+                    self.assertEqual(json.loads(result['content'])['answer'], '')
+                    self.assertTrue(any(m.decision_state == 'answered' for m in chat._history))
+                finally:
+                    dialogs.shutdown()
+                    chat.shutdown()
+
     def test_desktop_worker_waits_for_free_text_then_resumes_same_chat(self):
         from .controller import ChatController
         from .decision_dialogs import DecisionDialogs
