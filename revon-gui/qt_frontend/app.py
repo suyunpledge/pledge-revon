@@ -23,6 +23,8 @@ from revon.compat import default_home
 
 
 def main(argv=None):
+    from desktop.windows_identity import set_taskbar_identity
+    set_taskbar_identity()
     parser = argparse.ArgumentParser(description="revon Qt Quick desktop")
     parser.add_argument("--demo", action="store_true", help="isolated material preview; no model requests or writes")
     parser.add_argument("--home", type=Path, default=default_home())

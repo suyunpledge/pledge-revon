@@ -548,6 +548,7 @@ class ChatController(QObject):
         self._error = self._run_error
         last_task = next((m for m in reversed(self._history) if m.role == 'user'), None)
         if last_task and self._run_error:
+            last_task.reply_error = self._run_error
             # Old sessions persisted only the user-visible error string.
             stream_failure = (row['runErrorKind'] == 'checkpoint_interrupted' if 'runErrorKind' in row
                               else self._run_error in ('流式连接提前结束，回复尚未完成；请重试。', '上游模型流式连接中断。'))
@@ -972,6 +973,7 @@ class ChatController(QObject):
 
     def _transcript_rows(self, *, retrying=False):
         rows, receipts, names = [], [], {}
+        pending_error = ''
         pending_todos = []
 
         def flush_receipts():
@@ -986,6 +988,12 @@ class ChatController(QObject):
         for index, message in enumerate(self._history):
             if message.role == 'user':
                 flush_receipts()
+                previous = self._history[index - 1] if index else None
+                if not pending_error and previous and previous.role == 'user' and previous.turn_usage and not previous.interrupted:
+                    pending_error = '本轮没有保存助手回复。'
+                if pending_error:
+                    rows.append({'roleName': 'assistant', 'textContent': pending_error, 'state': 'error'})
+                pending_error = message.reply_error
                 pending_todos = message.todos or []
             if isinstance(message.tool_calls, list):
                 for call in message.tool_calls:
@@ -1029,6 +1037,8 @@ class ChatController(QObject):
             if not rows or rows[-1]['roleName'] == 'user' or rows[-1].get('changeInfo'):
                 rows.append({'roleName': 'assistant', 'textContent': '', 'todos': latest.todos or []})
             rows[-1].update(state='error' if self._run_error else 'stopped', continuable=latest.interrupted)
+            if self._run_error and not rows[-1].get('textContent'):
+                rows[-1]['textContent'] = self._run_error
         return rows
 
     def _start_generation(self, *, resuming=False):
@@ -1042,9 +1052,10 @@ class ChatController(QObject):
         self._busy, self._error, self._status = True, "", "正在生成…"
         self._run_error = ''
         self._turn_start = time.monotonic()
+        task_index = next(i for i in reversed(range(len(self._history))) if self._history[i].role == 'user')
+        self._history[task_index].reply_error = ''
         messages, model, effort = copy.deepcopy(self._history), self._model, self._effective_reasoning()
         model_title = self.routeTitles.get(model, model)
-        task_index = next(i for i in reversed(range(len(messages))) if messages[i].role == 'user')
         steps = []
         if resuming:
             previous = self._messages.rows[-1]
@@ -1438,9 +1449,11 @@ class ChatController(QObject):
         state = "complete" if kind == "done" else "stopped" if kind == "cancelled" else "error"
         task = next(m for m in reversed(self._history) if m.role == 'user')
         task.interrupted = kind == 'cancelled' or (stream_failure and bool(completed_tool_checkpoint(self._history)))
+        task.reply_error = value if kind == 'failed' else ''
         if task.interrupted:
             self._messages.update(self._reply_index, continuable=True)
-        self._messages.update(self._reply_index, textContent=self._reply, state=state, steps=steps)
+        self._messages.update(self._reply_index, textContent=self._reply if self._reply.strip() else task.reply_error,
+                              state=state, steps=steps)
         if self._changes.active in self._changes.entries:
             key = self._changes.active
             self._changes.anchor()

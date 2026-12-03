@@ -9154,8 +9154,12 @@ def main():
         raise SystemExit(worker_main(sys.argv[index + 1:]))
     if "--diagnose" in sys.argv:
         raise SystemExit(_diagnose())
+    from desktop.windows_identity import set_taskbar_identity
+    set_taskbar_identity()
     _setup_dpi()
     root = tk.Tk()
+    if sys.platform == "win32":
+        root.iconbitmap(default=str(Path(__file__).resolve().parent / "desktop" / "revon.ico"))
     app = RevonGuiApp(root)
     if not load_desktop_config().get("onboarded"):
         root.after(200, app.open_welcome_guide)

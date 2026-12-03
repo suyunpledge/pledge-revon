@@ -63,6 +63,7 @@ a = Analysis(
     # 界面资源（品牌标志 + 模型厂商标识）。打包后由 _MEIPASS/assets 提供。
     # 注意：brands/ 是子目录，*.png 通配不会递归，必须单独列一条。
     datas=[
+        (str(ICON), "desktop"),
         (str(GUI_DIR / "locales" / "*.json"), "locales"),
         (str(GUI_DIR / "assets" / "*.png"), "assets"),
         (str(GUI_DIR / "assets" / "brands" / "*.png"), "assets/brands"),

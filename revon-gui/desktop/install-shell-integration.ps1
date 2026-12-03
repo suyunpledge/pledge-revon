@@ -125,6 +125,15 @@ $shortcut.WorkingDirectory = Split-Path -Parent $PSScriptRoot
 $shortcut.IconLocation = "$icon,0"
 $shortcut.Description = 'Revon'
 $shortcut.Save()
+& (Join-Path $PSScriptRoot 'set-shortcut-identity.ps1') -ShortcutPath $shortcutPath
+
+# Explorer looks up the taskbar group in the Start menu, including for source launches.
+$menuLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'Revon.lnk'
+if (-not (Test-Path -LiteralPath $menuLink)) {
+    Copy-Item -LiteralPath $shortcutPath -Destination $menuLink
+} elseif ($shell.CreateShortcut($menuLink).TargetPath -eq $launcher) {
+    & (Join-Path $PSScriptRoot 'set-shortcut-identity.ps1') -ShortcutPath $menuLink
+}
 
 Send-ShellRefresh
 Write-Output "Launcher: $launcher"

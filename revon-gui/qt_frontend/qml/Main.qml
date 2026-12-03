@@ -232,6 +232,7 @@ ApplicationWindow {
             model: controller.messages
             delegate: Item {
                 id: message
+                required property int index
                 required property string roleName
                 required property string textContent
                 required property string state
@@ -371,7 +372,7 @@ ApplicationWindow {
                         }
                         GlassButton {
                             objectName: "retryReply"
-                            visible: message.state === "error" && controller.canRetry
+                            visible: message.state === "error" && message.index === messages.count - 1 && controller.canRetry
                             material: window.material; implicitHeight: 30
                             glyph: "refresh-cw"; text: "重试"; selected: true
                             onClicked: controller.retry()

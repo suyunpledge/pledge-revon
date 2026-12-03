@@ -52,8 +52,9 @@ Type: filesandordirs; Name: "{app}\app"
 Type: filesandordirs; Name: "{app}\runtimes"
 
 [Icons]
-Name: "{autoprograms}\Revon"; Filename: "{app}\Revon.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\Revon"; Filename: "{app}\Revon.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+#define TaskbarAppId "Pledge.Revon.Desktop"
+Name: "{autoprograms}\Revon"; Filename: "{app}\Revon.exe"; WorkingDir: "{app}"; AppUserModelID: "{#TaskbarAppId}"
+Name: "{autodesktop}\Revon"; Filename: "{app}\Revon.exe"; WorkingDir: "{app}"; AppUserModelID: "{#TaskbarAppId}"; Tasks: desktopicon
 
 [Registry]
 ; Revon creates this per-user value only when login startup is enabled in the desktop.

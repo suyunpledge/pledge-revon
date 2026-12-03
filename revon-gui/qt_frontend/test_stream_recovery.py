@@ -52,6 +52,51 @@ class StreamRecoveryTests(unittest.TestCase):
     def drive(self):
         return run(self.client, self.messages, **self.options)
 
+    def test_empty_first_answer_is_repaired_and_both_requests_are_counted(self):
+        usage = {'prompt_tokens': 4512, 'completion_tokens': 82}
+        packet = b'data: ' + json.dumps({'choices': [], 'usage': usage}).encode() + b'\n\n'
+        empty = frame({'reasoning_content': 'private analysis', 'content': ' '}, 'stop')
+        responses = [io.BytesIO(empty.getvalue() + packet), frame({'content': '可见答复'}, 'stop')]
+        reports = []
+        self.options['on_usage'] = reports.append
+        with patch('revon_client.open_response', side_effect=responses) as opened:
+            self.assertEqual(self.drive().text, '可见答复')
+        self.assertEqual(opened.call_count, 2)
+        self.assertEqual(reports, [usage, None])
+        self.assertEqual(self.text, ['可见答复'])
+        self.assertEqual(len(self.messages), 1)
+        self.assertTrue(any('正在为同一条消息补答' in s for s in self.status))
+
+    def test_persistent_empty_answer_stops_after_one_repair(self):
+        with patch('revon_client.open_response', side_effect=[frame({}, 'stop'), frame({}, 'stop')]) as opened:
+            with self.assertRaisesRegex(ModelStreamInterrupted, '没有返回可显示的正文'):
+                self.drive()
+        self.assertEqual(opened.call_count, 2)
+
+    def test_disconnected_empty_answer_repair_does_not_make_a_third_request(self):
+        with patch('revon_client.open_response', side_effect=[frame({}, 'stop'), ConnectionResetError()]) as opened:
+            with self.assertRaises(ModelStreamInterrupted):
+                self.drive()
+        self.assertEqual(opened.call_count, 2)
+
+    def test_filtered_results_never_retry_or_dispatch_partial_tool_calls(self):
+        for reason, delta in [('content_filter', {}), ('repetition_truncation', {}), ('stop', {'refusal':'declined'})]:
+            delta['tool_calls'] = [document('not-executable')]
+            with self.subTest(reason=reason), patch('revon_client.open_response', return_value=frame(delta, reason)) as opened:
+                with self.assertRaisesRegex(GatewayError, '拦截|截断|拒绝'):
+                    self.drive()
+                opened.assert_called_once()
+        self.assertFalse(list(self.folder.rglob('*.docx')))
+
+    def test_empty_reply_after_tool_cannot_repeat_the_write(self):
+        responses = [frame({'tool_calls': [document('original')]}, 'tool_calls'), frame({}, 'stop'),
+                     frame({'tool_calls': [document('again')]}, 'tool_calls')]
+        with patch('revon_client.open_response', side_effect=responses):
+            with self.assertRaisesRegex(ModelStreamInterrupted, '本次补答未执行工具'):
+                self.drive()
+        self.assertEqual(len([m for m in self.messages if m.role == 'tool']), 1)
+        self.assertEqual(len(list(self.folder.rglob('*.docx'))), 1)
+
     def test_explicit_credit_refusals_stop_after_one_request(self):
         cases = [(400, {'message': 'Your credit balance is too low to access the API.'}),
                  (429, {'code': 'insufficient_quota'}), (402, {}), (502, {'code': 'insufficient_balance'})]

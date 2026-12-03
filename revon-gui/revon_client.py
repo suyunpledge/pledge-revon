@@ -54,6 +54,7 @@ class ChatMessage:
     work_checks: dict | None = None  # Host-side acceptance receipts; never serialized onto the wire.
     work_pngs: dict | None = None  # Local attachment references and source names.
     decision_state: str = ''  # Desktop-owned tool reply marker; never sent to the model.
+    reply_error: str = ''  # Local failure for this user turn, excluded from model history.
     selected_skill: str = ''  # Only the selection is stored; its permissions are rechecked on resume.
 
     def to_dict(self, secret_scope=None) -> dict:
@@ -88,6 +89,8 @@ class ChatMessage:
             data["task_plan"] = self.task_plan.to_dict()
         if self.role == "user" and self.interrupted:
             data["interrupted"] = True
+        if self.role == "user" and self.reply_error:
+            data["reply_error"] = redact(self.reply_error)
         if self.role == "assistant" and self.steps:
             data["steps"] = self.steps
         if self.role == "user" and self.attachment_names and self.user_text is not None:
@@ -135,6 +138,7 @@ class ChatMessage:
                    requested_planning=data.get('requested_planning') if data['role'] == 'user'
                        and data.get('requested_planning') in ('none', 'low', 'medium', 'high') else None,
                    interrupted=data['role'] == 'user' and data.get('interrupted') is True,
+                   reply_error=data['reply_error'] if data['role'] == 'user' and isinstance(data.get('reply_error'), str) else '',
                    responses_replay=replay_items(data.get("responses_replay")),
                    steps=[s for s in data["steps"][-128:] if isinstance(s, dict)
                           and isinstance(s.get("label"), str) and type(s.get("at")) is int
@@ -160,6 +164,12 @@ class GatewayError(RuntimeError):
 
 class ModelStreamInterrupted(GatewayError):
     """A model request may be repeated with the same committed tool history."""
+
+
+class ModelOutputRejected(GatewayError):
+    def __init__(self, reason, usage):
+        super().__init__(reason)
+        self.usage = usage
 
 
 def check_model_credit(detail, status=None):
@@ -549,6 +559,7 @@ class RevonGatewayClient:
         usage = None
         model_name = ""
         completed = False
+        rejected = ''
         first_packet = True
         tool_acc: dict[int, dict] = {}   # 按 index 累积 delta.tool_calls
         responses_replay = []
@@ -581,7 +592,7 @@ class RevonGatewayClient:
                         check_model_credit(detail)
                         if (isinstance(detail, dict) and detail.get('code') == 'keystone_upstream_failure'
                                 and detail.get('retryable') is True):
-                            if completed:
+                            if completed or rejected:
                                 break  # Only trailing usage was lost.
                             raise ModelStreamInterrupted("上游模型流式连接中断。")
                         raise GatewayError(f"上游流式请求失败：{str(ev['error'])[:500]}")
@@ -608,11 +619,17 @@ class RevonGatewayClient:
                             continue
                         if choice.get("finish_reason") in {"length", "max_tokens"}:
                             raise GatewayError("模型输出达到上限，回复尚未完成；本轮工具调用未执行。")
+                        if choice.get('finish_reason') in ('content_filter', 'refusal', 'safety'):
+                            rejected = '供应商拦截了本轮回复。'
+                        elif choice.get('finish_reason') == 'repetition_truncation':
+                            rejected = '供应商因重复输出截断了本轮回复。'
                         if choice.get("finish_reason") is not None:
                             completed = True
                         delta = choice.get("delta", {}) or {}
                         if not isinstance(delta, dict):
                             continue
+                        if delta.get('refusal'):
+                            rejected = '模型拒绝了这条请求。'
                         reasoning = delta.get("reasoning_content")
                         if isinstance(reasoning, str) and reasoning:
                             if not reasoning_parts and on_progress:
@@ -666,9 +683,11 @@ class RevonGatewayClient:
             check_cancelled()
             if not transient_disconnect(e):
                 raise GatewayError(f"流式连接中断：{e}") from None
-            if not completed:
+            if not completed and not rejected:
                 raise ModelStreamInterrupted(f"流式连接中断：{e}") from None
         check_cancelled()
+        if rejected:
+            raise ModelOutputRejected(rejected, usage)
         if not completed:
             raise ModelStreamInterrupted("流式连接提前结束，回复尚未完成；请重试。")
         return CompletionResult(

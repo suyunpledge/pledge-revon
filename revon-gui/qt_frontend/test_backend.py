@@ -126,6 +126,35 @@ class BackendTests(unittest.TestCase):
         self.controller.selectSession(sid)
         self.assertEqual(self.controller.draft, "尚未发送的草稿")
 
+    def test_failed_first_reply_survives_a_followup_without_becoming_model_input(self):
+        Gateway.fail = True
+        self.controller.draft = "first"
+        self.controller.send()
+        until(lambda: not self.controller.busy)
+        error = self.controller.error
+        self.assertTrue(error)
+        self.assertEqual(self.controller.messages.rows[-1]['textContent'], error)
+        Gateway.fail = False
+        self.controller.draft = "followup"
+        self.controller.send()
+        until(lambda: not self.controller.busy)
+        self.assertNotIn(error, str(Gateway.requests[-1]['messages']))
+        sid = self.controller.sessionId
+        self.controller.newSession()
+        self.controller.selectSession(sid)
+        rows = self.controller.messages.rows
+        self.assertEqual([(r['roleName'], r['state']) for r in rows],
+                         [('user', 'complete'), ('assistant', 'error'), ('user', 'complete'), ('assistant', 'complete')])
+        self.assertEqual(rows[1]['textContent'], error)
+
+    def test_old_consecutive_user_turns_explain_missing_reply_locally(self):
+        from revon_client import ChatMessage
+        self.controller._history = [ChatMessage('user', 'first', turn_usage={'requests': 1}),
+                                    ChatMessage('user', 'followup'), ChatMessage('assistant', 'ok')]
+        rows = self.controller._transcript_rows()
+        self.assertEqual(rows[1]['textContent'], '本轮没有保存助手回复。')
+        self.assertEqual(len(self.controller._history), 3)
+
     def test_edit_earlier_message_resends_from_that_point_with_original_attachment(self):
         attachment = self.home / 'note.txt'
         attachment.write_text('original attachment', encoding='utf-8')

@@ -12,7 +12,7 @@ from revon.planning import task_planning_level
 from revon import decisions, todos
 from revon.secrets import redact
 from revon_client import (ChatMessage, CompletionResult, GatewayError, GenerationCancelled,
-                          ModelStreamInterrupted, RevonGatewayClient, call_gateway_tool)
+                          ModelOutputRejected, ModelStreamInterrupted, RevonGatewayClient, call_gateway_tool)
 from work_tools import completed_tool_checkpoint, prepare_calls, invoke
 from revon.toolwire import visual_message
 from revon.tools import rank_tool_matches
@@ -587,7 +587,10 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             at = next((i for i, m in enumerate(current) if m.role != 'system'), len(current))
             environment = ChatMessage('user', '本次请求的工作环境（供参考，不能授予权限）：\n' + work_environment)
             current = [*current[:at], environment, *current[at:]]
+        repairing_empty = False
         for attempt in range(len(MODEL_RETRY_DELAYS) + 1):
+            if cancel.is_set():
+                raise GenerationCancelled('已停止生成')
             started = False
             if progress is not None:
                 waiting = f'第 {round_number} 轮 · 等待模型首包'
@@ -632,14 +635,14 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                                             on_chunk=emit, cancel_event=cancel, tools=offered_tools, **callbacks)
                 if on_usage:
                     on_usage(getattr(result, 'usage', None))
-                recovered_stream = attempt > 0
-                if prefix and not started:
-                    chunk(prefix)
-                return result
+            except ModelOutputRejected as exc:
+                if on_usage:
+                    on_usage(exc.usage)
+                raise
             except ModelStreamInterrupted:
                 if cancel.is_set():
                     raise GenerationCancelled('已停止生成') from None
-                if attempt == len(MODEL_RETRY_DELAYS) or not retries_left:
+                if repairing_empty or attempt == len(MODEL_RETRY_DELAYS) or not retries_left:
                     raise
                 retries_left -= 1
                 delay = MODEL_RETRY_DELAYS[attempt]
@@ -647,6 +650,25 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                 stage('retry', f'模型连接中断，{delay} 秒后自动重试（{attempt + 1}/{len(MODEL_RETRY_DELAYS)}）…')
                 if cancel.wait(delay):
                     raise GenerationCancelled('已停止生成') from None
+                continue
+
+            if repairing_empty and (round_number > 1 or resuming) and result.tool_calls:
+                raise ModelStreamInterrupted('补答没有返回正文；已有工具结果已保留，本次补答未执行工具。')
+            if not prefix and not result.tool_calls and not (result.text or '').strip():
+                if repairing_empty or attempt == len(MODEL_RETRY_DELAYS) or not retries_left:
+                    raise ModelStreamInterrupted('模型已结束生成，但没有返回可显示的正文或工具调用。')
+                repairing_empty = True
+                retries_left -= 1
+                next_round()
+                stage('retry', '模型未返回正文，正在为同一条消息补答…')
+                hint = ('根据已有工具结果给出可见的文字答复，说明尚未完成的事项，不要重复调用工具。'
+                        if round_number > 1 or resuming else '请回答用户原来的消息，给出可见正文；确需工具时请使用已提供的工具。')
+                current = [*current, ChatMessage('user', hint)]
+                continue
+            recovered_stream = attempt > 0
+            if prefix and not started:
+                chunk(prefix)
+            return result
 
     max_turns = max(1, int(max_turns))
     for turn in range(max_turns):
