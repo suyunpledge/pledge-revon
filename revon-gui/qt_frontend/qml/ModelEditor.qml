@@ -200,7 +200,8 @@ Popup {
                     Layout.preferredHeight: 36; Accessible.name: "供应商下的模型配置"
                     enabled: !editor.service.busy
                     model: editor.providerModels; textRole: "choiceTitle"; valueRole: "id"
-                    leftPadding: 12
+                    iconSources: indexIcons(editor.providerModels, row => row.id, row => row.modelIcon)
+                    textInset: 12
                     contentItem: Text {
                         text: routeChoice.displayText; textFormat: Text.PlainText; color: Theme.textPrimary
                         verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
@@ -244,7 +245,11 @@ Popup {
                     ColumnLayout {
                         Layout.fillWidth: true; spacing: 7
                         FieldLabel { text: "模型 ID" }
-                        EditField { id: modelField; objectName: "editModel"; Accessible.name: "模型 ID"; inputMethodHints: Qt.ImhNoPredictiveText }
+                        EditField {
+                            id: modelField; objectName: "editModel"; Accessible.name: "模型 ID"
+                            inputMethodHints: Qt.ImhNoPredictiveText; leftPadding: editMark.textInset
+                            ModelFieldIcon { id: editMark; modelId: modelField.text; address: urlField.text }
+                        }
                     }
                     ColumnLayout {
                         Layout.preferredWidth: 170; Layout.maximumWidth: 170; spacing: 7
@@ -280,6 +285,7 @@ Popup {
                     id: tokenModelChoice; objectName: "tokenModelChoice"; visible: count > 1
                     Layout.fillWidth: true; Accessible.name: "设置输入输出的模型"
                     model: editor.tokenModelIds
+                    iconSources: indexIcons(editor.tokenModelIds, id => id, id => controller.modelIcon(id, urlField.text))
                     onCurrentTextChanged: if (tokenLimits) editor.loadTokenFields()
                 }
                 ModelTokenFields {

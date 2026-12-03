@@ -24,6 +24,7 @@ Item {
     ]
     function run(action, value = "") { workbench.codingAction(action, value) }
     function modelOption(value) { return pane.stateData.modelChoices?.[value]?.label || "继承配置" }
+    function modelIcon(value) { return pane.stateData.modelChoices?.[value]?.providerIcon || "" }
     function focusComposer() {
         if (visible && !decisionDialogOpen) {
             composer.editor.forceActiveFocus()
@@ -215,9 +216,11 @@ Item {
                     GlassButton {
                         id: modelButton; objectName: "codingModelButton"; material: pane.material; glyph: "box"
                         text: pane.stateData.activeModelId || "继承配置"
+                        icon.source: pane.stateData.activeModelIcon || ""
                         wrapLabel: true; maximumTextWidth: Math.max(48, composerActions.width - 52)
                         Layout.alignment: Qt.AlignLeft
-                        tip: "切换 Coding 模型：" + text; onClicked: choices.showChoices("model")
+                        tip: "切换 Coding 模型：" + text + (pane.stateData.activeModelProvider ? " · " + pane.stateData.activeModelProvider : "")
+                        onClicked: choices.showChoices("model")
                     }
                     RowLayout {
                         id: actionButtons; Layout.fillWidth: true; spacing: 5
@@ -267,18 +270,19 @@ Item {
                     {value:"auto", label:"自动判断", action:"planningPolicy", selected:pane.stateData.planningPolicy === "auto"},
                     {value:"manual", label:"手动开启", action:"planningPolicy", selected:pane.stateData.planningPolicy === "manual"},
                     ...(pane.stateData.planningPolicy === "manual" ? pane.planningModes.map(m => ({value:m.value, label:"下个任务 · " + m.label, action:"planning", selected:pane.stateData.planning === m.value})) : [])]
-                : choices.kind === "model" ? (pane.stateData.models || []).map(m => ({value: m, label: pane.modelOption(m), action: "model", selected: pane.stateData.model === m}))
+                : choices.kind === "model" ? (pane.stateData.models || []).map(m => ({
+                    value: m, label: pane.modelOption(m), icon: pane.modelIcon(m), action: "model", selected: pane.stateData.model === m}))
                 : choices.kind === "planner" ? controller.planning.options.map(m => ({
-                      value: m.value, label: m.label, action: "planner", selected: controller.planning.model === m.value}))
+                      value: m.value, label: m.label, icon: m.providerIcon || "", action: "planner", selected: controller.planning.model === m.value}))
                 : choices.kind === "role" ? [
                     {value:"default", label:"默认"}, {value:"simple", label:"简单任务"},
                     {value:"complex", label:"复杂任务"}, {value:"review", label:"代码复审"}
                 ].map(m => ({value: m.value, label: m.label, action:"role", selected: pane.stateData.role === m.value}))
                 : choices.kind === "roles" ? pane.modelRoles.map(m => ({
                     label: m.label + " · " + pane.modelOption((pane.stateData.roleModels || {})[m.value]),
-                    submenu: "roleModel", role: m.value}))
+                    icon: pane.modelIcon((pane.stateData.roleModels || {})[m.value]), submenu: "roleModel", role: m.value}))
                 : choices.kind === "roleModel" ? (pane.stateData.models || []).map(m => ({
-                    label: pane.modelOption(m), value: choices.roleModel + "\n" + m, action: "roleModel",
+                    label: pane.modelOption(m), icon: pane.modelIcon(m), value: choices.roleModel + "\n" + m, action: "roleModel",
                     selected: (pane.stateData.roleModels || {})[choices.roleModel] === m}))
                 : [{label:"任务决策 · " + workbench.decisions.modeLabel, action:"decisionMode"},
                    {label:"事前规划", submenu:"planning"}, {label:"执行模型", submenu:"model"}, {label:"规划模型", submenu:"planner"},
@@ -290,10 +294,18 @@ Item {
                 required property var modelData
                 objectName: modelData.action === "decisionMode" ? "codeDecisionMode" : ""
                 material: pane.material; width: optionList.width - (optionList.ScrollBar.vertical.visible ? optionList.ScrollBar.vertical.width + 2 : 0); height: 37
-                text: modelData.label; maximumTextWidth: width - 52; tip: text
+                text: modelData.label; maximumTextWidth: width - (modelData.icon ? 70 : 52); tip: text
+                icon.source: modelData.icon || ""
+                leftAligned: modelData.icon !== undefined
                 selected: !!modelData.selected
                 enabled: modelData.action !== "decisionMode" || (!controller.busy && !workbench.busy)
                 glyph: modelData.submenu ? "chevron-right" : modelData.selected ? "check" : ""
+                Glyph {
+                    anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
+                    width: 15; height: 15; visible: !!modelData.icon && !!name
+                    name: modelData.submenu ? "chevron-right" : modelData.selected ? "check" : ""
+                    ink: modelData.selected ? Theme.accent : Theme.textSecondary
+                }
                 onClicked: {
                     if (modelData.submenu) {
                         if (modelData.role) choices.roleModel = modelData.role

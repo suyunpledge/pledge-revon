@@ -182,6 +182,7 @@ class ChatController(QObject):
         self._models = ["default"]
         self._managed_models = None
         self._route_providers = {}
+        self._route_icons = {}
         self._route_titles = {}
         self._pending_model = ''
         self._switching_model = False
@@ -270,9 +271,15 @@ class ChatController(QObject):
     models = Property("QStringList", lambda self: self._models, notify=changed)
     modelSwitching = Property(bool, lambda self: self._switching_model, notify=changed)
     routeProviders = Property('QVariantMap', lambda self: self._route_providers if self._managed_models is not None else {}, notify=changed)
+    routeIcons = Property('QVariantMap', lambda self: self._route_icons if self._managed_models is not None else {}, notify=changed)
     routeTitles = Property('QVariantMap', lambda self: self._route_titles if self._managed_models is not None else {}, notify=changed)
     reasoning = Property(str, lambda self: self._reasoning, notify=changed)
     planning = Property(QObject, lambda self: self._planning, constant=True)
+
+    @Slot(str, str, result=str)
+    def modelIcon(self, model, address):
+        from provider_catalog import model_icon_url
+        return model_icon_url(model, address)
 
     def _planning_error(self, error):
         self._error = str(redact(error))
@@ -556,6 +563,7 @@ class ChatController(QObject):
         choices = models if isinstance(models, dict) else (self._read_model_choices() or {})
         self._route_titles = {key: choice['model'] for key, choice in choices.items()}
         self._route_providers = {key: choice['provider'] for key, choice in choices.items()}
+        self._route_icons = {key: choice.get('providerIcon', '') for key, choice in choices.items()}
         self._context_limits.clear()
         self._managed_models = list(models)
         self._models = self._managed_models or ["default"]

@@ -15,8 +15,10 @@
 """
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass, field
+from functools import lru_cache
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from revon import opencode
@@ -321,44 +323,54 @@ _ORIGINS = {_origin(plan.base_url): preset for preset in PRESETS for plan in pre
 
 # Additional public origins from Cherry Studio 2.1.8's bundled provider registry.
 # These labels identify a configured route. They do not select a protocol or create a preset.
-_PROVIDER_LABELS = {
-    "https://ai-gateway.vercel.sh": "Vercel AI Gateway",
-    "https://ai.burncloud.com": "BurnCloud",
-    "https://aihubmix.com": "AiHubMix",
-    "https://api-inference.modelscope.cn": "ModelScope",
-    "https://api.302.ai": "302.AI",
-    "https://api.aiionly.com": "AIOnly",
-    "https://api.baichuan-ai.com": "百川 Baichuan",
-    "https://api.cerebras.ai": "Cerebras AI",
-    "https://api.fireworks.ai": "Fireworks",
-    "https://api.githubcopilot.com": "GitHub Copilot",
-    "https://api.groq.com": "Groq",
-    "https://api.jina.ai": "Jina",
-    "https://api.longcat.chat": "LongCat",
-    "https://api.moonshot.ai": "Moonshot 国际",
-    "https://api.ocoolai.com": "ocoolAI",
-    "https://api.perplexity.ai": "Perplexity",
-    "https://api.poe.com": "Poe",
-    "https://api.ppinfra.com": "PPIO",
-    "https://api.voyageai.com": "Voyage AI",
-    "https://api.z.ai": "Z.ai",
-    "https://chatgpt.com": "OpenAI · ChatGPT",
-    "https://cli-chat-proxy.grok.com": "Grok CLI",
-    "https://deepseek.alayanew.com": "AlayaNew",
-    "https://developer.amd.com.cn": "AMD GPU Cloud",
-    "https://integrate.api.nvidia.com": "NVIDIA",
-    "https://maas-api.lanyun.net": "LANYUN",
-    "https://open.cherryin.net": "CherryIN",
-    "https://opencode.ai": "OpenCode",
-    "https://ph8.co": "PH8",
-    "https://qianfan.baidubce.com": "百度千帆",
-    "https://router.huggingface.co": "Hugging Face",
-    "https://tokendance.space": "TokenDance",
-    "https://tokenhub.tencentmaas.com": "腾讯 TokenHub",
-    "https://wishub-x1.ctyun.cn": "天翼云息壤",
-    "https://www.dmxapi.cn": "DMXAPI",
-    "https://www.sophnet.com": "SophNet",
+_EXTRA_PROVIDERS = {
+    "https://api.deepinfra.com": ("DeepInfra", "deepinfra"),
+    "https://api.replicate.com": ("Replicate", "replicate"),
+    "https://models.github.ai": ("GitHub Models", "github"),
+    "https://ai-gateway.vercel.sh": ("Vercel AI Gateway", "vercel"),
+    "https://ai.burncloud.com": ("BurnCloud", "burncloud"),
+    "https://aihubmix.com": ("AiHubMix", "aihubmix"),
+    "https://api-inference.modelscope.cn": ("ModelScope", "modelscope"),
+    "https://api.302.ai": ("302.AI", "ai302"),
+    "https://api.aiionly.com": ("AIOnly", "ai-only"),
+    "https://api.baichuan-ai.com": ("百川 Baichuan", "baichuan"),
+    "https://api.cerebras.ai": ("Cerebras AI", "cerebras"),
+    "https://api.fireworks.ai": ("Fireworks", "fireworks"),
+    "https://api.githubcopilot.com": ("GitHub Copilot", "githubcopilot"),
+    "https://api.groq.com": ("Groq", "groq"),
+    "https://api.jina.ai": ("Jina", "jina"),
+    "https://api.longcat.chat": ("LongCat", "longcat"),
+    "https://api.moonshot.ai": ("Moonshot 国际", "kimi"),
+    "https://api.ocoolai.com": ("ocoolAI", "ocoolai"),
+    "https://api.perplexity.ai": ("Perplexity", "perplexity"),
+    "https://api.poe.com": ("Poe", "poe"),
+    "https://api.ppinfra.com": ("PPIO", "ppio"),
+    "https://api.voyageai.com": ("Voyage AI", "voyage"),
+    "https://api.z.ai": ("Z.ai", "glm"),
+    "https://chatgpt.com": ("OpenAI · ChatGPT", "chatgpt"),
+    "https://cli-chat-proxy.grok.com": ("Grok CLI", "grok"),
+    "https://deepseek.alayanew.com": ("AlayaNew", "alayanew"),
+    "https://developer.amd.com.cn": ("AMD GPU Cloud", "amdradeoncloud"),
+    "https://integrate.api.nvidia.com": ("NVIDIA", "nvidia"),
+    "https://maas-api.lanyun.net": ("LANYUN", "lanyun"),
+    "https://open.cherryin.net": ("CherryIN", "cherrystudio"),
+    "https://opencode.ai": ("OpenCode", "opencode"),
+    "https://ph8.co": ("PH8", "ph8"),
+    "https://qianfan.baidubce.com": ("百度千帆", "ernie"),
+    "https://router.huggingface.co": ("Hugging Face", "huggingface"),
+    "https://tokendance.space": ("TokenDance", "tokendance"),
+    "https://tokenhub.tencentmaas.com": ("腾讯 TokenHub", "tencent"),
+    "https://wishub-x1.ctyun.cn": ("天翼云息壤", "xirang"),
+    "https://www.dmxapi.cn": ("DMXAPI", "dmxapi"),
+    "https://www.sophnet.com": ("SophNet", "sophnet"),
 }
+
+
+@lru_cache(maxsize=128)
+def _provider_icon(brand_key):
+    from brand_marks import mark_path
+    path = mark_path(brand_key, 32) if brand_key else None
+    return path.as_uri() if path else ""
 
 
 def route_identity(address: str, wire: str = "") -> dict:
@@ -371,8 +383,16 @@ def route_identity(address: str, wire: str = "") -> dict:
             preset = BY_KEY["opencode-go" if plan == opencode.GO else "opencode-zen"]
     if preset is None:
         host = urlsplit(origin).netloc
-        return {"providerKey": "custom:" + origin, "providerName": _PROVIDER_LABELS.get(origin, host or "未知供应商"),
-                "providerBrandKey": "", "planLabel": ""}
+        # Cloud deployments use a tenant or region under the platform's own DNS zone.
+        if re.fullmatch(r"https://[a-z0-9-]+\.(?:openai\.azure\.com|services\.ai\.azure\.com)", origin):
+            return {"providerKey": "azure:" + origin, "providerName": "Microsoft Azure",
+                    "providerBrandKey": "azure", "planLabel": ""}
+        if re.fullmatch(r"https://bedrock-runtime(?:-fips)?\.[a-z0-9-]+\.amazonaws\.com(?:\.cn)?", origin):
+            return {"providerKey": "bedrock:" + origin, "providerName": "Amazon Bedrock",
+                    "providerBrandKey": "bedrock", "planLabel": ""}
+        name, brand = _EXTRA_PROVIDERS.get(origin, (host or "未知供应商", ""))
+        return {"providerKey": "custom:" + origin, "providerName": name,
+                "providerBrandKey": brand, "planLabel": ""}
     path = urlsplit(address).path.rstrip("/")
     matches = [plan for plan in preset.plans if _origin(plan.base_url) == origin
                and urlsplit(plan.base_url).path.rstrip("/") == path and (not wire or plan.wire == wire)]
@@ -380,29 +400,90 @@ def route_identity(address: str, wire: str = "") -> dict:
             "planLabel": matches[0].label if len(matches) == 1 else ""}
 
 
+# Provider namespaces and additional model families used by local gateways and media tools.
+# Inference is presentation-only. Never use it to select a request endpoint or protocol.
+_MODEL_NAMES = {
+    "chatgpt": ("openai", "gpt", "chatgpt", "dall-e", "sora", "whisper", "text-embedding-3"),
+    "claude": ("anthropic", "claude"), "gemini": ("google", "gemini", "gemma", "imagen", "veo"),
+    "deepseek": ("deepseek", "deepseek-ai"), "qwen": ("qwen", "qwq", "qvq", "wan", "wanx", "wan-ai", "alibaba"),
+    "glm": ("zhipu", "zhipuai", "z-ai", "thudm", "glm", "chatglm"),
+    "kimi": ("moonshotai", "moonshot", "kimi"), "mimo": ("xiaomimimo", "xiaomi", "mimo"),
+    "doubao": ("doubao", "bytedance", "bytedance-seed", "seedream", "seedance", "seededit"),
+    "grok": ("xai", "x-ai", "grok"), "ling": ("inclusionai", "bailing", "ling", "ring"),
+    "muse": ("meta", "meta-llama", "llama", "muse"), "minimax": ("minimax", "minimaxai", "hailuo"),
+    "mistral": ("mistralai", "mistral", "ministral", "mixtral", "codestral", "devstral", "pixtral", "magistral", "voxtral"),
+    "spark": ("iflytek", "spark"), "hunyuan": ("tencent", "hunyuan"),
+    "ernie": ("baidu", "ernie"), "sensenova": ("sensenova", "sensechat"),
+    "stepfun": ("stepfun", "step"), "baichuan": ("baichuan", "baichuan-inc"), "longcat": ("longcat",),
+    "bfl": ("black-forest-labs", "flux"), "cohere": ("cohere", "cohereforai", "command-r", "command-a", "aya"),
+    "stability": ("stabilityai", "stable-diffusion", "stable-video-diffusion", "sdxl"),
+    "perplexity": ("perplexity", "sonar"), "jina": ("jina", "jinaai"), "voyage": ("voyage", "voyageai"),
+    "ai21": ("ai21", "ai21labs", "jamba"), "kling": ("kling",), "ideogram": ("ideogram",),
+    "luma": ("luma", "ray-2"), "runway": ("runway",), "pixverse": ("pixverse",), "vidu": ("vidu",),
+    "baai": ("baai", "bge"), "nvidia": ("nvidia", "nemotron"),
+}
+_MODEL_BRAND_LABELS = {brand: label for label, brand in _EXTRA_PROVIDERS.values() if brand}
+_MODEL_BRAND_LABELS.update({"bfl": "Black Forest Labs", "cohere": "Cohere", "stability": "Stability AI",
+                            "ai21": "AI21 Labs", "kling": "可灵", "ideogram": "Ideogram", "luma": "Luma AI",
+                            "runway": "Runway", "pixverse": "PixVerse", "vidu": "Vidu", "baai": "BAAI"})
+_MODEL_ALIASES = {alias: brand for brand, aliases in _MODEL_NAMES.items() for alias in aliases}
+_MODEL_PREFIX = re.compile(
+    r"^(" + "|".join(map(re.escape, sorted(_MODEL_ALIASES, key=len, reverse=True))) + r")(?=$|[-.:\d])")
+_MANUFACTURER_MARKS = {"openai": "chatgpt", "anthropic": "claude", "bailian": "qwen",
+                       "volcengine": "doubao", "zhipu": "glm"}
+
+
+def _model_brand(model):
+    from revon.model_kinds import manufacturer_for_model, normalise_model_name
+    value = str(model or "").strip()
+    if not value or "://" in value:
+        return ""
+    name = normalise_model_name(value).partition(":")[0]
+    manufacturer = manufacturer_for_model(name)
+    if manufacturer:
+        return _MANUFACTURER_MARKS.get(manufacturer, manufacturer)
+    match = _MODEL_PREFIX.match(name)
+    if match:
+        return _MODEL_ALIASES[match[1]]
+    owner, slash, _ = value.lower().partition("/")
+    return _MODEL_ALIASES.get(owner, "") if slash and name else ""
+
+
+def model_icon_url(model, address=""):
+    """Local display mark for a model. A known access platform takes precedence over its model family."""
+    if not str(model or "").strip():
+        return ""
+    return _display_icon(model, route_identity(address))
+
+
+def _display_icon(model, identity):
+    return _provider_icon(identity["providerBrandKey"] or _model_brand(model))
+
+
 def model_choice_labels(endpoints):
     """Presentation for (provider row, upstream model) pairs; row IDs stay private to selection."""
     from revon.provider_requests import safe_url
 
-    providers = {pair: route_identity(safe_url(url))["providerName"] for pair, url in endpoints.items()}
+    providers = {pair: route_identity(safe_url(url)) for pair, url in endpoints.items()}
     model_counts = Counter(model for _, model in providers)
-    provider_counts = Counter((pair[1], provider) for pair, provider in providers.items())
+    provider_counts = Counter((pair[1], identity["providerName"]) for pair, identity in providers.items())
     seen = Counter()
     choices = {}
-    for pair, provider in providers.items():
+    for pair, identity in providers.items():
+        provider = identity["providerName"]
         model = pair[1]
         group = (model, provider)
         if provider_counts[group] > 1:
             seen[group] += 1
             provider = f"{provider} ({seen[group]})"
-        choices[pair] = dict(model=model, provider=provider,
+        choices[pair] = dict(model=model, provider=provider, providerIcon=_display_icon(model, identity),
                              label=f"{model} · {provider}" if model_counts[model] > 1 else model)
     return choices
 
 
 def route_fields(config: dict) -> dict:
     """Safe list and card fields shared by the workspace and model settings."""
-    from brand_marks import detect, mark_path
+    from brand_marks import BY_KEY as brands
     from revon.openai_responses import uses_responses
     from revon.provider_requests import safe_url
     from revon.secrets import redact
@@ -411,16 +492,18 @@ def route_fields(config: dict) -> dict:
     model = str(config.get("model") or "")
     address = safe_url(config.get("baseURL"))
     identity = route_identity(address, wire)
-    brand = detect(model=model.rsplit("/", 1)[-1])
-    icon = mark_path(identity["providerBrandKey"], 32) if identity["providerBrandKey"] else None
+    model_key = _model_brand(model)
+    brand = brands.get(model_key)
+    model_label = brand.label if brand else _MODEL_BRAND_LABELS.get(model_key, "")
     protocol = {"openai": "OpenAI 兼容", "anthropic": "Anthropic Messages",
                 "google": "Google 原生 · generateContent"}.get(wire, "未知协议")
     transport = SimpleNamespace(base_url=address, wire=wire, adapt=bool(config.get("adapt", True)))
     if uses_responses({"model": model}, transport):
         protocol = "OpenAI Responses"
     note = config.get("providerLabel")
-    return {**identity, "providerIcon": icon.as_uri() if icon else "",
-            "modelBrand": brand.label if brand else "", "protocolLabel": protocol,
+    return {**identity, "providerIcon": _provider_icon(identity["providerBrandKey"]),
+            "modelIcon": _display_icon(model, identity),
+            "modelBrand": model_label, "protocolLabel": protocol,
             "displayBaseURL": address, "providerLabel": redact(note) if isinstance(note, str) else ""}
 
 

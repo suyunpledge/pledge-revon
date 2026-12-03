@@ -87,7 +87,7 @@ Popup {
     }
     component ConfigChoice: AppComboBox {
         Layout.fillWidth: true; Layout.preferredHeight: 38
-        textRole: "name"; valueRole: "id"; leftPadding: 11
+        textRole: "name"; valueRole: "id"; textInset: 11
         enabled: !panel.service.saving
         contentItem: Text { text: parent.displayText; color: "#edf2f8"; verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight }
         background: GlassSurface { material: panel.material; radius: 10; tint: "#57212d3a" }
@@ -148,6 +148,7 @@ Popup {
                     id: models; objectName: "mediaSavedProfiles"; visible: panel.stored.length > 0
                     Accessible.name: panel.tr("已保存的模型", "Saved models")
                     model: panel.choices
+                    iconSources: indexIcons(panel.stored, row => row.id, row => controller.modelIcon(row.model, row.url))
                     onActivated: panel.loadProfile(currentValue)
                 }
                 FieldLabel { text: panel.tr("接口协议", "API protocol") }
@@ -165,6 +166,8 @@ Popup {
                 FieldLabel { text: panel.tr("模型 ID", "Model ID") }
                 ConfigField {
                     id: modelField; objectName: "mediaModelId"
+                    leftPadding: mediaMark.textInset
+                    ModelFieldIcon { id: mediaMark; modelId: modelField.text; address: urlField.text }
                     Accessible.name: panel.tr("模型 ID", "Model ID")
                     placeholderText: panel.currentPreset ? panel.currentPreset.example : ""
                     inputMethodHints: Qt.ImhNoPredictiveText

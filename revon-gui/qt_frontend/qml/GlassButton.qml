@@ -97,16 +97,27 @@ AbstractButton {
     HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
     contentItem: Item {
         id: content
-        readonly property bool compact: control.width > 0 && control.width < 80 && control.text.length > 0 && control.glyph.length > 0
+        readonly property bool hasIcon: control.glyph.length > 0 || control.icon.source.toString().length > 0
+        readonly property bool compact: control.width > 0 && control.width < 80 && control.text.length > 0 && hasIcon
         implicitWidth: contentRow.implicitWidth
         implicitHeight: 18
         Row {
         id: contentRow
         anchors.verticalCenter: parent.verticalCenter
         x: control.leftAligned ? 8 : (parent.width - width) / 2
-        spacing: control.text.length > 0 && control.glyph.length > 0 ? (content.compact ? 4 : 8) : 0
+        spacing: control.text.length > 0 && content.hasIcon ? (content.compact ? 4 : 8) : 0
+        Image {
+            id: brandIcon
+            objectName: "glassButtonIcon"
+            visible: status === Image.Ready
+            width: content.compact ? 14 : 18; height: width
+            anchors.verticalCenter: parent.verticalCenter
+            source: control.icon.source
+            sourceSize: Qt.size(Math.ceil(width * Screen.devicePixelRatio), Math.ceil(height * Screen.devicePixelRatio))
+            fillMode: Image.PreserveAspectFit
+        }
         Glyph {
-            visible: control.glyph.length > 0
+            visible: !brandIcon.visible && control.glyph.length > 0
             width: visible ? (content.compact ? 14 : 17) : 0; height: content.compact ? 14 : 17
             anchors.verticalCenter: parent.verticalCenter
             name: control.glyph; ink: control.glyphInk

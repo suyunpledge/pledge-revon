@@ -113,11 +113,14 @@ class CodingService:
         roles = self.state.value('roles')
         inherited = roles.get(self.role) or roles.get('default') or (rt.bridge.router.primary if rt else None)
         active_model_id = self.selected_model_id or (inherited[1] if inherited else '')
+        active_key = self.model if self.selected_model_id else labels.get(tuple(inherited or ()))
+        active_choice = self.model_choices.get(active_key, {})
         self.host.emit('coding_state', state=dict(ready=bool(rt and rt.ready), status=self.status, turnUsage=self.turn_usage,
             project=self.host.workspace.name, locked='', busy=self.host.running, loading=False,
             queue=len(self.queue), planning=self.state.value('planning'), planningPolicy=self.state.value('planningPolicy'), model=self.model,
             role=self.role, simple=self.simple, models=['继承配置', *labels.values()],
             modelChoices=self.model_choices, activeModelId=active_model_id,
+            activeModelProvider=active_choice.get('provider', ''), activeModelIcon=active_choice.get('providerIcon', ''),
             roleModels={r: labels.get(tuple(p or ()), '继承配置') for r, p in roles.items()},
             contexts=[Path(p).name for p in self.contexts], hasDocument=bool(self.host.pages.active_document),
             tasks='\n'.join(self.events[-10:])[-12000:], events='\n'.join(self.events)[-12000:],

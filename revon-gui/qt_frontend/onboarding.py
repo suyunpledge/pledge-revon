@@ -4,6 +4,7 @@ import threading
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
 
+from brand_marks import mark_path
 from config_model import load_user_layer
 import model_onboarding as models
 from provider_catalog import BY_KEY
@@ -48,7 +49,8 @@ class Onboarding(QObject):
     success = Property(bool, lambda self: self._ok, notify=changed)
     preferredVendor = Property(str, lambda self: self._preferred_vendor, notify=changed)
     vendors = Property("QVariantList", lambda self: [
-        {"id": v.id, "name": v.name, "keyless": v.keyless}
+        {"id": v.id, "name": v.name, "keyless": v.keyless,
+         "providerIcon": icon.as_uri() if (icon := mark_path(BY_KEY[v.id].brand if v.id in BY_KEY else v.id, 32)) else ""}
         for v in models.VENDORS if v.wire in ("openai", "google")
     ], constant=True)
 

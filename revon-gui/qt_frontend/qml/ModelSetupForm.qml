@@ -72,7 +72,8 @@ ColumnLayout {
         id: vendors; objectName: "setupVendor"
         Layout.fillWidth: true; Layout.preferredHeight: 38
         model: form.service.vendors; textRole: "name"; valueRole: "id"
-        leftPadding: 12
+        iconSources: indexIcons(form.service.vendors, row => row.id, row => row.providerIcon)
+        textInset: 12
         Accessible.name: form.english ? "Provider" : "模型厂商"
         contentItem: Text { text: vendors.displayText; color: "#edf1f5"; verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight }
         background: GlassSurface { material: form.material; radius: 10; tint: "#56212d38" }
@@ -124,6 +125,8 @@ ColumnLayout {
     FieldLabel { text: form.english ? "Model ID" : "模型 ID" }
     SetupField {
         id: modelField; objectName: "setupModel"
+        leftPadding: setupMark.textInset
+        ModelFieldIcon { id: setupMark; modelId: modelField.text; address: urlField.text }
         onTextChanged: form.loadTokenFields()
         Accessible.name: form.english ? "Model ID" : "模型 ID"
         inputMethodHints: Qt.ImhNoPredictiveText

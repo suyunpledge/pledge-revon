@@ -8,7 +8,7 @@ import unittest
 os.environ.setdefault("QT_QUICK_CONTROLS_STYLE", "Basic")
 from PySide6.QtCore import QObject, QCoreApplication, QMetaObject, QPointF, Qt, QUrl
 from PySide6.QtGui import QFont, QGuiApplication, QInputMethodEvent
-from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQml import QQmlApplicationEngine, QQmlExpression
 from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
 from PySide6.QtTest import QTest
 from .controller import ChatController
@@ -185,6 +185,18 @@ class RenderingTests(unittest.TestCase):
         endpoint = self.window.findChild(QObject, "setupEndpoint")
         self.assertEqual(vendor.property("currentValue"), "openrouter")
         self.assertEqual(endpoint.property("text"), "https://openrouter.ai/api/v1")
+        openrouter_icon = vendor.property("currentIcon")
+        self.assertTrue(openrouter_icon)
+        self.assertEqual(vendor.findChild(QObject, "comboModelIcon").property("source"), QUrl(openrouter_icon))
+        def evaluate(script):
+            expression = QQmlExpression(self.engine.contextForObject(vendor), vendor, script)
+            value, _ = expression.evaluate()
+            self.assertFalse(expression.hasError(), expression.error().toString())
+            return value
+        evaluate("popup.open()")
+        QTest.qWait(50)
+        self.assertEqual(QUrl(evaluate("popup.contentItem.itemAtIndex(currentIndex).icon.source.toString()")), QUrl(openrouter_icon))
+        evaluate("popup.close()")
         QMetaObject.invokeMethod(panel, "close")
         QTest.qWait(100)
         catalog = self.window.findChild(QObject, "providerCatalog")
@@ -211,6 +223,12 @@ class RenderingTests(unittest.TestCase):
         self.assertTrue(panel.property("opened"))
         plan = self.window.findChild(QObject, "setupPlan")
         self.assertEqual(vendor.property("currentValue"), "qwen")
+        self.assertTrue(vendor.property("currentIcon"))
+        self.assertNotEqual(vendor.property("currentIcon"), openrouter_icon)
+        model_field = self.window.findChild(QObject, "setupModel")
+        model_mark = model_field.findChild(QObject, "modelFieldIcon")
+        self.assertEqual(model_mark.property("source"),
+                         QUrl(self.controller.modelIcon(model_field.property("text"), endpoint.property("text"))))
         self.assertEqual(plan.property("currentIndex"), 1)
         self.assertEqual(plan.property("currentValue"), endpoint.property("text"))
         QMetaObject.invokeMethod(panel, "close")
@@ -218,12 +236,24 @@ class RenderingTests(unittest.TestCase):
     def test_media_settings_keep_actions_visible_in_small_window(self):
         self.window.resize(820, 620)
         service = self.workbench.mediaModels
-        service._save('', 'openai-images', 'http://127.0.0.1:1/v1', 'fixture', '', True)
+        service._save('', 'openai-images', 'http://127.0.0.1:1/v1', 'gpt-image-1', '', True)
         service._config = service._read()
         service.changed.emit()
         panel = self.window.findChild(QObject, "mediaModelsPopup")
         QMetaObject.invokeMethod(panel, "showSettings")
         QTest.qWait(100)
+        profile = self.window.findChild(QObject, "mediaSavedProfiles")
+        field = self.window.findChild(QObject, "mediaModelId")
+        mark = field.findChild(QObject, "modelFieldIcon")
+        saved_icon = profile.property("currentIcon")
+        self.assertTrue(saved_icon)
+        self.assertEqual(mark.property("source"), QUrl(saved_icon))
+        field.setProperty("text", "qwen-image")
+        self.assertTrue(mark.property("source").toString())
+        self.assertNotEqual(mark.property("source"), QUrl(saved_icon))
+        self.assertEqual(profile.property("currentIcon"), saved_icon)
+        field.setProperty("text", "")
+        self.assertTrue(mark.property("source").isEmpty())
         service._notice = "请检查接口配置，保存后可以继续生成。" * 10
         service.changed.emit()
         QTest.qWait(100)

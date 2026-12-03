@@ -44,7 +44,8 @@ def model_options(rows, *, ensure_ascii=True):
     from provider_catalog import model_choice_labels
     addresses = {str(row['id']): (row.get('config') or {}).get('baseURL') for row in rows}
     choices = model_choice_labels({pair: addresses[pair[0]] for pair, _ in model_catalog(rows)})
-    return [{'value': json.dumps(pair, ensure_ascii=ensure_ascii), 'label': choice['label']}
+    return [{'value': json.dumps(pair, ensure_ascii=ensure_ascii), 'label': choice['label'],
+             'providerIcon': choice['providerIcon']}
             for pair, choice in choices.items()]
 
 

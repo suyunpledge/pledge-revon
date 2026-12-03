@@ -133,9 +133,15 @@ class ControllerEffortTests(unittest.TestCase):
             'Shared': 'OpenAI', 'also-a': 'OpenAI', 'Shared (2)': 'alt.example.test', 'also-a (2)': 'alt.example.test'})
         self.assertEqual(self.controller.routeTitles, {
             'Shared': 'gpt-4', 'also-a': 'also-a', 'Shared (2)': 'gpt-4', 'also-a (2)': 'also-a'})
+        icons = self.controller.routeIcons
+        self.assertTrue(icons['Shared'].endswith('/chatgpt-32.png'))
+        self.assertEqual(icons['also-a'], icons['Shared'])
+        self.assertEqual(icons['Shared (2)'], icons['Shared'])
+        self.assertEqual(icons['also-a (2)'], '')
         self.controller.setGateway(self.url)
         self.assertEqual(self.controller.routeProviders, {})
         self.assertEqual(self.controller.routeTitles, {})
+        self.assertEqual(self.controller.routeIcons, {})
 
     def thinking_mode(self):
         row = next((r for r in load_user_layer(self.home) if r['id'] == 'thinking'), {})
@@ -272,6 +278,33 @@ class ModelRowEditingTests(unittest.TestCase):
         self.assertEqual((first['providerName'], first['rowLabel'], first['attempts']), ('OpenRouter', 'deepseek-v4-pro', 3))
         self.assertEqual((removed['providerName'], removed['rowLabel']), ('OpenRouter', ''))
 
+    def test_new_ids_and_custom_gateways_resolve_offline(self):
+        from provider_catalog import model_icon_url
+        cases = [("moonshotai/K3.1-Pro:free", "", "kimi"),
+                 ("someorg/Qwen4-Next:latest", "http://127.0.0.1:9000", "qwen"),
+                 ("black-forest-labs/FLUX.2-pro", "", "bfl"), ("seedance-3.0", "", "doubao"),
+                 ("deepseek-v9", "https://router.huggingface.co/v1", "huggingface"),
+                 ("future-private-deploy", "https://example.openai.azure.com/v1", "azure"),
+                 ("anthropic.claude-next", "https://bedrock-runtime.us-east-1.amazonaws.com", "bedrock"),
+                 ("gpt-9", "https://openrouter.ai/api/v1", "openrouter"),
+                 ("deepseek-v4-pro", "https://api.aiionly.com/v1", "ai-only"),
+                 ("mistralai/new-name", "https://alt.example.test", "mistral")]
+        for model, address, brand in cases:
+            with self.subTest(model=model, address=address):
+                url = QUrl(model_icon_url(model, address))
+                self.assertTrue(url.isLocalFile())
+                self.assertTrue(Path(url.toLocalFile()).is_file())
+                self.assertEqual(Path(url.toLocalFile()).name, brand + "-32.png")
+        from provider_catalog import PRESETS, _EXTRA_PROVIDERS
+        for address in [p.plans[0].base_url for p in PRESETS] + list(_EXTRA_PROVIDERS):
+            with self.subTest(address=address):
+                icon = QUrl(model_icon_url("unknown-future-model", address))
+                self.assertTrue(icon.isLocalFile() and Path(icon.toLocalFile()).is_file())
+        for model, address in [("sparkling", ""), ("unknown", "https://api.openai.com.evil.test"),
+                               ("unknown", "https://tenant.openai.azure.com.evil.test"),
+                               ("https://deepseek.example/gpt-4", ""), ("", "https://openrouter.ai")]:
+            self.assertEqual(model_icon_url(model, address), "")
+
     def test_cherryin_label_requires_the_registered_origin(self):
         from provider_catalog import route_fields
         for url, expected in [('https://open.cherryin.net/v1', 'CherryIN'),
@@ -399,8 +432,10 @@ class MainScreenControlTests(unittest.TestCase):
         from .store import SessionStore
         home = Path(self.temp.name)
         model = 'vendor/model-with-a-long-name:free'
-        save_user_layer(home, [provider('custom_123abc', model, 'https://first.example/v1', 'Short'),
-                               provider('custom_456def', model, 'https://second.example/v1', 'Short')])
+        first = 'https://api.deepseek.com'
+        second = 'https://openrouter.ai/api/v1'
+        save_user_layer(home, [provider('custom_123abc', model, first, 'Short'),
+                               provider('custom_456def', model, second, 'Short')])
         SessionStore(home).save_preferences({'model': 'Short'})
         live = ChatController(home)
         context = self.engine.rootContext()
@@ -410,6 +445,8 @@ class MainScreenControlTests(unittest.TestCase):
             button = self.window.findChild(QObject, 'modelButton')
             self.assertEqual(button.property('text'), model)
             self.assertIn(model, button.property('tip'))
+            icon = button.findChild(QObject, 'glassButtonIcon')
+            until(lambda: icon.isVisible() and icon.property('source').fileName() == 'deepseek-32.png')
             label = button.findChild(QObject, 'glassButtonLabel')
             self.window.resize(820, 620)
             QTest.qWait(100)
@@ -424,17 +461,24 @@ class MainScreenControlTests(unittest.TestCase):
                         if item.metaObject().indexOfProperty('actionGlyph') >= 0]
             until(lambda: len(options()) == 2)
             self.assertEqual([(o.property('text'), o.property('status')) for o in options()],
-                             [(model, 'first.example'), (model, 'second.example')])
+                             [(model, '深度求索 DeepSeek'), (model, 'OpenRouter')])
+            self.assertEqual([o.property('iconUrl').fileName() for o in options()],
+                             ['deepseek-32.png', 'openrouter-32.png'])
             options()[1].clicked.emit()
             self.assertEqual(requested, ['Short (2)'])
+            self.assertEqual(icon.property('source').fileName(), 'deepseek-32.png')
             with patch.object(live, 'refreshConnection', side_effect=live.changed.emit):
                 live.setManagedGateway('http://localhost:1', {'model': requested[0]})
             self.assertEqual(button.property('text'), model)
+            until(lambda: icon.isVisible() and icon.property('source').fileName() == 'openrouter-32.png')
+            self.assertIn('OpenRouter', button.property('tip'))
             self.assertEqual(SessionStore(home).preferences()['model'], 'Short (2)')
-            save_user_layer(home, [provider('custom_123abc', model, 'https://first.example/v1', 'Short'),
+            save_user_layer(home, [provider('custom_123abc', model, first, 'Short'),
                                    provider('custom_456def', 'new-model-id', 'https://second.example/v1', 'Short')])
             live.setManagedModels(['Short', 'Short (2)'])
             self.assertEqual(button.property('text'), 'new-model-id')
+            self.assertTrue(icon.property('source').isEmpty())
+            self.assertFalse(icon.isVisible())
         finally:
             context.setContextProperty('controller', self.controller)
             live.shutdown()
@@ -446,9 +490,12 @@ class MainScreenControlTests(unittest.TestCase):
         button = self.window.findChild(QObject, 'codingModelButton')
         label = button.findChild(QObject, 'glassButtonLabel')
         for model in ('mimo-v2.6-pro-ultraspeed', 'vendor/' + 'long-model-id-' * 5 + ':free'):
-            self.workbench._receive({'event': 'coding_state', 'state': {'activeModelId': model}})
+            icon = self.controller.modelIcon(model, 'https://api.deepseek.com')
+            self.workbench._receive({'event': 'coding_state', 'state': {'activeModelId': model, 'activeModelIcon': icon}})
             until(lambda: button.property('text') == model)
-            QTest.qWait(80)
+            # An occluded Windows window can defer layout until a frame is requested.
+            until(lambda: not self.window.grabWindow().isNull() and button.parentItem().width() > 0)
+            self.assertEqual(button.findChild(QObject, 'glassButtonIcon').property('source'), QUrl(icon))
             self.assertFalse(label.property('truncated'))
             self.assertTrue(label.property('lineCount') > 1 or label.width() + 1 >= label.implicitWidth())
             self.assertGreaterEqual(button.height(), label.height())

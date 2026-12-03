@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Layouts
 
 // 思考强度：五个吸附档位的滑杆（与 Tk 版一致，末档「沉思」）。只有当前模型可用的档位能选中；
 // 模型不支持分档时只剩「默认」与「沉思」，并说明原因。
@@ -8,6 +9,8 @@ Popup {
     objectName: "effortPicker"
     required property var material
     required property var service
+    required property string modelTitle
+    required property url modelIcon
     readonly property var levels: ["off", "low", "medium", "high", "contemplate"]
     readonly property var labels: ({off: "默认", low: "轻量", medium: "标准", high: "深入", contemplate: "沉思"})
     readonly property var notes: ({
@@ -41,15 +44,23 @@ Popup {
 
     contentItem: Column {
         spacing: 12
-        Row {
+        RowLayout {
             width: parent.width; spacing: 8
-            Glyph { name: "gauge"; ink: Theme.accent; width: 17; height: 17; anchors.verticalCenter: parent.verticalCenter }
-            Text { text: "思考强度"; color: Theme.textPrimary; font.pixelSize: 15; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter }
-            Item { width: parent.width - 220; height: 1 }
+            Glyph { name: "gauge"; ink: Theme.accent; Layout.preferredWidth: 17; Layout.preferredHeight: 17 }
+            Text { text: "思考强度"; color: Theme.textPrimary; font.pixelSize: 15; font.weight: Font.DemiBold }
+            Item { Layout.fillWidth: true }
+            Image {
+                objectName: "effortModelIcon"
+                source: picker.modelIcon; visible: status === Image.Ready
+                Layout.preferredWidth: 17; Layout.preferredHeight: 17; fillMode: Image.PreserveAspectFit
+                sourceSize: Qt.size(Math.ceil(17 * Screen.devicePixelRatio), Math.ceil(17 * Screen.devicePixelRatio))
+            }
             Text {
-                width: 110; horizontalAlignment: Text.AlignRight; elide: Text.ElideRight
-                text: picker.service.model; color: Theme.textMuted; font.pixelSize: 12
-                anchors.verticalCenter: parent.verticalCenter
+                objectName: "effortModelTitle"
+                Layout.maximumWidth: Math.max(64, parent.width - 136); elide: Text.ElideMiddle
+                text: picker.modelTitle; textFormat: Text.PlainText; color: Theme.textMuted; font.pixelSize: 12
+                ToolTip.visible: truncated && hover.hovered; ToolTip.delay: 650; ToolTip.text: text
+                HoverHandler { id: hover }
             }
         }
         Slider {

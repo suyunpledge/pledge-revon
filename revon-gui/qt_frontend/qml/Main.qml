@@ -24,6 +24,10 @@ ApplicationWindow {
         const title = controller.routeTitles[key]
         return typeof title === "string" ? title : key
     }
+    function modelIcon(key) {
+        const managed = controller.routeIcons[key]
+        return typeof managed === "string" ? managed : controller.modelIcon(modelTitle(key), "")
+    }
     readonly property bool chatVisible: workbench.page === "chat"
     readonly property bool officeReady: officeLoader.item ? officeLoader.item.ready : false
     readonly property bool conversationOnly: controller.conversationMode === "chat"
@@ -752,11 +756,16 @@ ApplicationWindow {
                             id: modelButton
                             objectName: "modelButton"
                             material: window.material; glyph: "box"
+                            readonly property string providerName: controller.routeProviders[controller.model] || ""
+                            icon.source: window.modelIcon(controller.model)
                             text: window.modelTitle(controller.model)
                             wrapLabel: true
                             maximumTextWidth: Math.max(48, Math.min(toolsViewport.width - 52, 300))
                             selected: modelMenu.opened
-                            enabled: controller.canSelectModel; tip: (enabled ? "切换模型：" : "请等待正在使用此连接的对话完成：") + text; onClicked: modelMenu.open()
+                            enabled: controller.canSelectModel
+                            tip: (enabled ? "切换模型：" : "请等待正在使用此连接的对话完成：") + text + (providerName ? " · " + providerName : "")
+                            Accessible.name: text + (providerName ? "，" + providerName : "")
+                            onClicked: modelMenu.open()
                         }
                         GlassButton {
                             id: effortButton
@@ -890,7 +899,7 @@ ApplicationWindow {
         parent: Overlay.overlay
         x: Math.min(composer.x + 18, window.width - width - 16)
         y: Math.max(16, composer.y - height - 10)
-        width: Math.min(340, window.columnWidth); padding: 12
+        width: Math.min(460, window.columnWidth); padding: 12
         height: Math.min(440, controller.models.length * 41 + 104)
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         background: GlassSurface { material: window.material; radius: 20; emphasis: 0.3 }
@@ -907,8 +916,10 @@ ApplicationWindow {
                     required property string modelData
                     material: window.material; width: modelList.rowWidth; height: 36; padding: 7
                     text: window.modelTitle(modelData); glyph: "box"; checked: controller.model === modelData
+                    iconUrl: window.modelIcon(modelData)
                     status: controller.routeProviders[modelData] || ""
-                    ToolTip.visible: hovered; ToolTip.delay: 650; ToolTip.text: text
+                    ToolTip.visible: hovered; ToolTip.delay: 650
+                    ToolTip.text: status ? text + " · " + status : text
                     actionGlyph: checked ? "check" : "chevron-right"; enabled: !controller.modelSwitching
                     onClicked: { controller.setModel(modelData); modelMenu.close() }
                 }
@@ -970,6 +981,8 @@ ApplicationWindow {
     }
     EffortPicker {
         id: effortPicker
+        modelTitle: modelButton.text
+        modelIcon: modelButton.icon.source
         parent: Overlay.overlay
         x: Math.max(16, Math.min(effortButton.mapToItem(window.contentItem, 0, 0).x, window.width - width - 16))
         y: Math.max(16, composer.y - height - 10)
@@ -1741,7 +1754,7 @@ ApplicationWindow {
     // 命令面板条目：每次打开现取（命令 / 页面 / 模型 / 思考强度 / 角色 / 最近对话）。
     function paletteItems() {
         const out = []
-        const add = (label, group, icon, run, keywords, hint) => out.push({label: label, group: group, icon: icon, run: run, keywords: keywords || "", hint: hint || ""})
+        const add = (label, group, icon, run, keywords, hint, iconUrl) => out.push({label: label, group: group, icon: icon, iconUrl: iconUrl || "", run: run, keywords: keywords || "", hint: hint || ""})
         add("新建对话", "命令", "square-pen", () => { workbench.navigate("chat"); controller.newSession() }, "new chat /new", "Ctrl N")
         add("聚焦输入框", "命令", "message-square", () => { workbench.navigate("chat"); Qt.callLater(window.focusWorkComposer) }, "input", "Ctrl L")
         add("筛选对话", "命令", "search", () => { search.forceActiveFocus(); search.selectAll() }, "history session filter")
@@ -1769,7 +1782,7 @@ ApplicationWindow {
             if (setup.developer || (page[0] !== "development" && page[0] !== "evolution"))
                 add("打开 " + page[1], "页面", page[2], () => window.go(page[0]), page[0])
         for (const model of controller.models)
-            add(window.modelTitle(model), "模型", "box", () => controller.setModel(model), "model 模型 " + (controller.routeProviders[model] || ""), [controller.model === model ? "当前模型" : "", controller.routeProviders[model]].filter(Boolean).join(" · "))
+            add(window.modelTitle(model), "模型", "box", () => controller.setModel(model), "model 模型 " + (controller.routeProviders[model] || ""), [controller.model === model ? "当前模型" : "", controller.routeProviders[model]].filter(Boolean).join(" · "), window.modelIcon(model))
         const efforts = [["off", "默认"], ["low", "轻量"], ["medium", "标准"], ["high", "深入"], ["contemplate", "沉思"]]
         for (const level of efforts)
             if (controller.reasoningLevels.indexOf(level[0]) >= 0)

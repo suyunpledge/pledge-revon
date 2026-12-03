@@ -34,6 +34,11 @@ ColumnLayout {
                 x: 14; y: 10; width: parent.width - 28; spacing: 4
                 RowLayout {
                     Layout.fillWidth: true; spacing: 10
+                    Image {
+                        Layout.preferredWidth: 18; Layout.preferredHeight: 18
+                        fillMode: Image.PreserveAspectFit; visible: status === Image.Ready
+                        source: item.modelData.providerIcon || ""
+                    }
                     Text {
                         Layout.fillWidth: true; textFormat: Text.PlainText; elide: Text.ElideRight
                         text: [item.modelData.providerName, item.modelData.rowLabel].filter(Boolean).join("  ·  ")

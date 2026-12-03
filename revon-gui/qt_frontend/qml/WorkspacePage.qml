@@ -767,7 +767,7 @@ Item {
                         RowLayout {
                             visible: parent.compact; anchors.fill: parent; anchors.margins: 12; spacing: 14
                             Image {
-                                source: modelData.providerIcon || ""; visible: status === Image.Ready
+                                source: modelData.modelIcon || ""; visible: status === Image.Ready
                                 Layout.preferredWidth: 22; Layout.preferredHeight: 22; fillMode: Image.PreserveAspectFit
                             }
                             Text { Layout.preferredWidth: Math.min(180, parent.width * 0.27); text: modelData.title; textFormat: Text.PlainText; color: Theme.textPrimary; font.pixelSize: 14; elide: Text.ElideRight }

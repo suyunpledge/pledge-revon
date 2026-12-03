@@ -77,7 +77,14 @@ Popup {
                 }
                 contentItem: Row {
                     spacing: 10; leftPadding: 10
-                    Glyph { name: entry.modelData.icon || "sparkles"; ink: Theme.textSecondary; width: 16; height: 16; anchors.verticalCenter: parent.verticalCenter }
+                    Item {
+                        width: 16; height: 16; anchors.verticalCenter: parent.verticalCenter
+                        Image {
+                            id: entryLogo; anchors.fill: parent; source: entry.modelData.iconUrl || ""
+                            fillMode: Image.PreserveAspectFit; visible: status === Image.Ready
+                        }
+                        Glyph { anchors.fill: parent; visible: !entryLogo.visible; name: entry.modelData.icon || "sparkles"; ink: Theme.textSecondary }
+                    }
                     Text {
                         width: list.rowWidth - 190; elide: Text.ElideRight
                         text: entry.modelData.label; color: Theme.textPrimary; font.pixelSize: 13

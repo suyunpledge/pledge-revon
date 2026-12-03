@@ -67,6 +67,30 @@ class NativeServiceTests(unittest.TestCase):
         self.assertEqual(self.events[-1][1]['state']['activeModelId'], model)
         self.assertEqual(self.events[-1][1]['state']['roleModels']['default'], keys[1])
 
+    def test_code_model_icons_follow_explicit_and_inherited_provider_for_the_same_model(self):
+        model = 'deepseek-v4-pro'
+        routes = [('custom_primary', 'https://api.deepseek.com/v1', 'deepseek-32.png'),
+                  ('custom_other', 'https://openrouter.ai/api/v1', 'openrouter-32.png')]
+        save_user_layer(self.home, [
+            {'id': rid, 'name': 'provider:' + rid, 'config': {'model': model, 'baseURL': url}}
+            for rid, url, _ in routes])
+        coding = self.host.coding
+        coding.initialize()
+        for rid, _, icon in routes:
+            key = f'{rid} / {model}'
+            coding.command({'action': 'model', 'value': key})
+            state = self.events[-1][1]['state']
+            choice = state['modelChoices'][key]
+            self.assertTrue(choice['providerIcon'].endswith('/' + icon))
+            self.assertEqual(state['activeModelIcon'], choice['providerIcon'])
+            self.assertEqual(state['activeModelProvider'], choice['provider'])
+        coding.command({'action': 'roleModel', 'value': 'review\n' + key})
+        coding.command({'action': 'model', 'value': '继承配置'})
+        coding.command({'action': 'role', 'value': 'review'})
+        state = self.events[-1][1]['state']
+        self.assertEqual(state['activeModelIcon'], state['modelChoices'][state['roleModels']['review']]['providerIcon'])
+        self.assertEqual(state['activeModelId'], model)
+
     def terminal_action(self, session, text='', action='run'):
         self.host.command({'command': 'terminal', 'root': str(self.project), 'session': session,
                            'action': action, 'text': text})
