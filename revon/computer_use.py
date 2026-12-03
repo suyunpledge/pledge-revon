@@ -19,6 +19,57 @@ NATIVE_ACTIONS = ('click', 'type_text')
 BACKGROUND_ACTIONS = (*NATIVE_ACTIONS, 'expand', 'collapse')
 
 
+def _contradicts_readback(verification, before, after):
+    if not after:
+        return False
+    if verification == 'toggle_readback':
+        return 'checked' in after and after['checked'] == before.get('checked')
+    if verification == 'already_in_state':
+        return 'selected' in before and 'selected' in after and before['selected'] != after['selected']
+    expected = {'select_readback': ('selected', True), 'expand_readback': ('expand_state', 1),
+                'collapse_readback': ('expand_state', 0)}
+    if verification in expected:
+        key, value = expected[verification]
+        return key in after and after[key] != value
+    return False
+
+
+class _ControlTrace:
+    """Monotonic phases for a single receipt. Never retain field values or control names."""
+
+    def __init__(self, action):
+        self.started = self.since = time.perf_counter()
+        self.phase = 'queue'
+        self.phases = {}
+        self.details = {'action': action, 'dispatched': False}
+
+    def next(self, phase):
+        now = time.perf_counter()
+        self.phases[self.phase] = round((now - self.since) * 1000, 2)
+        self.since, self.phase = now, phase
+
+    def control(self, element, grant_id):
+        from ._vendor.visfunc.ui_elements import CONTROL_TYPES
+        role = element.get('class')
+        self.details['role'] = role if role in CONTROL_TYPES.values() else 'control'
+        self.details['control_id'] = hashlib.sha256(
+            (grant_id + element['ref']).encode('utf-8', 'surrogatepass')).hexdigest()[:10]
+        self.state('before', element)
+
+    def state(self, key, element):
+        if element:
+            values = {field: element[field] for field in ('checked', 'selected', 'expand_state')
+                      if type(element.get(field)) in (int, bool) and element[field] in (0, 1, 2, 3)}
+            if values:
+                self.details[key] = values
+
+    def finish(self, result):
+        self.next(None)
+        result.meta['control_trace'] = {**self.details, 'phases_ms': self.phases,
+                                        'total_ms': round((self.since - self.started) * 1000, 2)}
+        return result
+
+
 class TargetCancellation:
     """Event-like cancellation combining one request and host revocation."""
     def __init__(self, cancel, revoked):
@@ -74,10 +125,15 @@ class ComputerSession:
             return self.driver.background_controls()
         return nullcontext((self.driver.observe(), self.driver.act))
 
-    def _capture(self, scope, background=False):
+    def _capture(self, scope, background=False, *, expected_value=None):
         if background:
             with self.driver.background_controls() as (snapshot, _):
                 state = dict(snapshot)
+                digests = state.pop('_value_digests', {})
+                if expected_value is not None:
+                    ref, value = expected_value
+                    if ref in digests and digests[ref] != hashlib.sha256(value.encode('utf-8', 'surrogatepass')).hexdigest():
+                        raise ValueError('控件读回后文本又发生变化，请重新核对。')
         else:
             state = self.driver.observe()
         # Capture only JSON contracts; never silently stringify native handles.
@@ -141,11 +197,15 @@ class ComputerSession:
         return encode(payload)
 
     def observe(self, ctx, *, background=False, offset=0, observation_id=None):
+        trace = _ControlTrace('page' if offset else 'observe') if background else None
         try:
             with self.operation(ctx.cancellation):
-                return self._observe(ctx, background, offset, observation_id)
+                if trace:
+                    trace.next('page' if offset else 'observe')
+                result = self._observe(ctx, background, offset, observation_id)
         except LockCancelled as exc:
-            return self._failure('cancelled', str(exc))
+            result = self._failure('cancelled', str(exc))
+        return trace.finish(result) if trace else result
 
     def observed_control(self, scope, observation_id, ref):
         with self._lock:
@@ -186,13 +246,18 @@ class ComputerSession:
                 return self._failure('observation_failed', str(exc))
 
     def act(self, args, ctx, *, background=False, approve=None):
+        action = args.get('action')
+        trace = _ControlTrace(action if action in BACKGROUND_ACTIONS else 'act') if background else None
         try:
             with self.operation(ctx.cancellation) as token:
-                return self._act(args, ctx, background, approve, token)
+                if trace:
+                    trace.next('validate')
+                result = self._act(args, ctx, background, approve, token, trace)
         except LockCancelled as exc:
-            return self._failure('cancelled', str(exc))
+            result = self._failure('cancelled', str(exc))
+        return trace.finish(result) if trace else result
 
-    def _act(self, args, ctx, background, approve, token):
+    def _act(self, args, ctx, background, approve, token, trace):
         if (set(args) - {'observation_id', 'ref', 'action', 'text'}
                 or not isinstance(args.get('action'), str)
                 or args.get('action') not in (BACKGROUND_ACTIONS if background else NATIVE_ACTIONS)
@@ -217,6 +282,8 @@ class ComputerSession:
                 details = dict(args)
                 if background:
                     details.update(control=element.get('name', ''), role=element.get('class', ''))
+                    trace.control(element, self.grant_id)
+                    trace.next('approval')
                 if approver is None or not approver(self.driver.target_id, details):
                     return self._failure('approval_required', 'Computer action was not approved by the host')
                 if self._revoked.is_set():
@@ -224,7 +291,11 @@ class ComputerSession:
                 if token.is_set():
                     return self._failure('cancelled', 'Computer action cancelled before dispatch')
                 # Approval may wait while the target moves, navigates or changes.
+                if trace:
+                    trace.next('revalidate')
                 with self._snapshot(background) as (current, dispatch):
+                    if background and '_value_digests' in current:
+                        current = {k: v for k, v in current.items() if k != '_value_digests'}
                     digest = hashlib.sha256(json.dumps(current, sort_keys=True, allow_nan=False).encode()).hexdigest()
                     if digest != before['revision']:
                         return self._failure('stale_observation', 'Target changed; observe again')
@@ -238,21 +309,42 @@ class ComputerSession:
                         self._observations.clear()
                         self.visual.observations.clear()
                         dispatched = True
+                        if trace:
+                            trace.details['dispatched'] = True
 
                     arguments = (args['ref'], args['action'], args.get('text', ''))
                     if background:
+                        trace.next('dispatch_readback')
                         readback = dispatch(*arguments, before_input=start_input)
                     else:
                         start_input()
                         dispatch(*arguments)
                 # Cancellation after dispatch must not hide possible effects.
-                after = None if token.is_set() else self._capture(ctx.secret_scope, background)
+                if trace:
+                    trace.next('observe_after')
+                expected_value = (args['ref'], args['text']) if background and args['action'] == 'type_text' else None
+                after = None if token.is_set() else self._capture(ctx.secret_scope, background, expected_value=expected_value)
                 if after is None or token.is_set():
                     self._observations.pop(ctx.secret_scope, None)
+                    if not dispatched:
+                        return self._failure('cancelled', 'Computer action cancelled without dispatch')
                     return self._failure('cancelled_after_dispatch', 'Action may have completed; observe before continuing', unknown=True)
                 verification = 'post_observation'
                 if background:
-                    verification = 'value_readback' if args['action'] == 'type_text' else (readback or 'dispatched_with_post_observation')
+                    if readback == 'already_in_state':
+                        verification = readback
+                    elif args['action'] == 'type_text':
+                        verification = 'value_readback'
+                    else:
+                        verification = readback or 'dispatched_with_post_observation'
+                    final_element = next((row for row in after['state']['elements'] if row['ref'] == args['ref']), None)
+                    trace.state('after', final_element)
+                    if _contradicts_readback(readback, element, final_element):
+                        self._observations.pop(ctx.secret_scope, None)
+                        if not dispatched:
+                            return self._failure('stale_observation', '控件状态已变化，请重新观察。')
+                        return self._failure('computer_outcome_unknown',
+                            '控件读回后一度符合要求，但新的观察显示状态又发生变化。请核对目标，避免重复操作。', unknown=True)
                 meta = {
                     'execution_state': 'completed', 'verification': verification,
                     'changed': after['revision'] != before['revision']}

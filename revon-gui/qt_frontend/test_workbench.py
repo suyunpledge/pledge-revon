@@ -385,6 +385,59 @@ class WorkbenchTests(unittest.TestCase):
         until(lambda: label.isVisible() and 'write_file' in label.property('text'))
         self.assertIn('只读边界仍会拒绝', label.property('text'))
 
+    def test_background_history_expands_latest_first_and_clears_on_revoke(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from revon.tools import ToolContext
+        from .computer_service import ComputerService
+        from .workspace_service import WorkspaceService
+
+        self.workbench.navigate('computer')
+        until(lambda: self.workbench.nativePageReady and visual_item(self.window.contentItem(), 'page_computer'))
+        page = visual_item(self.window.contentItem(), 'page_computer')
+        toggle = next(obj for obj in page.findChildren(QObject) if hasattr(obj, 'clicked')
+                      and '后台操作轨迹' in str(obj.property('text')))
+        history = toggle.parentItem()
+
+        def visible_steps():
+            return [child.property('text') for child in history.childItems()
+                    if child.isVisible() and child is not toggle and child.property('text')]
+
+        host = SimpleNamespace(home=Path(self.temp.name), profile='sandbox', page='computer',
+                               cancel=threading.Event(), emit=Mock(), pages=SimpleNamespace(results={}),
+                               status=Mock(), publish_tools=Mock())
+        service = ComputerService(host)
+        self.addCleanup(service.close)
+        host.pages.host, host.pages.computer = host, service
+        host.pages.publish = lambda key: self.workbench._receive({'event': 'page', 'page': key, 'data': service.view()})
+        lane = SimpleNamespace(session=SimpleNamespace(grant_id='fixture', revoked=threading.Event()),
+                               ctx=ToolContext(None, host.home, secret_scope=service.scope), background=True,
+                               call=Mock(), clicks=True, consent=False)
+        service.lane = lane
+        self.assertFalse(history.isVisible())
+        for action, name in [('observe', 'computer_observe'), ('click', 'computer_act')]:
+            lane.call.return_value = {'ok': True, 'content': '{"state":{"elements":[]}}',
+                'meta': {'verification': 'toggle_readback', 'control_trace': {'action': action,
+                         'role': 'checkbox', 'total_ms': 12, 'phases_ms': {'queue': 2}}}}
+            service.call(name, {}, grant='fixture')
+        until(lambda: toggle.isVisible() and '(2)' in toggle.property('text'))
+        self.assertEqual(visible_steps(), [])
+        toggle.clicked.emit()
+        until(lambda: len(visible_steps()) == 2)
+        self.assertIn('已读回勾选状态', visible_steps()[0])
+        self.assertIn('读取控件', visible_steps()[1])
+        toggle.clicked.emit()
+        until(lambda: not visible_steps())
+        toggle.clicked.emit()
+        until(lambda: len(visible_steps()) == 2)
+        WorkspaceService.action(host.pages, 'computer', 'revoke', {})
+        until(lambda: not history.isVisible())
+        lane.session.grant_id = 'next'
+        service.lane = lane
+        service.call('computer_act', {}, grant='next')
+        until(lambda: toggle.isVisible() and '(1)' in toggle.property('text'))
+        self.assertEqual(visible_steps(), [])
+
     def test_computer_preview_maps_only_image_pixels_and_disarms_on_refresh(self):
         from unittest.mock import patch
         from PySide6.QtCore import QPointF

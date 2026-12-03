@@ -137,10 +137,15 @@ class _Client:
 
         self.uia = uia
         self.client = comtypes.client.CreateObject(uia.CUIAutomation, interface=uia.IUIAutomation)
-        self.cache = self.client.CreateCacheRequest()
-        for prop in _PROPERTIES.values():
-            self.cache.AddProperty(prop)
-        self.cache.TreeScope = uia.TreeScope_Element | uia.TreeScope_Descendants
+        # FindAllBuildCache already visits descendants. Cache properties on each match
+        # only, or nested panels repeatedly materialize the same descendant subtrees.
+        self.public_cache = self.client.CreateCacheRequest()
+        self.public_cache.TreeScope = uia.TreeScope_Element
+        for name, prop in _PROPERTIES.items():
+            if name != "value":
+                self.public_cache.AddProperty(prop)
+        self.cache = self.public_cache.Clone()
+        self.cache.AddProperty(_PROPERTIES["value"])
         self.everything = self.client.CreateTrueCondition()
 
 
@@ -253,7 +258,7 @@ def _cached(element: Any, prop: int) -> Any:
         return None
 
 
-def _describe(element: Any) -> dict | None:
+def _describe(element: Any, *, include_value: bool = True) -> dict | None:
     rect = _cached(element, _PROPERTIES["rect"])
     if rect is None or len(rect) != 4:
         return None
@@ -287,13 +292,11 @@ def _describe(element: Any) -> dict | None:
         selected = _cached(element, _PROPERTIES["selected"])
         if selected is not None:
             item["selected"] = bool(selected)
-    value = (
-        None
-        if _cached(element, _PROPERTIES["password"])
-        else _cached(element, _PROPERTIES["value"])
-    )
-    if isinstance(value, str) and value and kind in ("edit", "combobox", "document", "spinner"):
-        item["value"] = value
+    if include_value and kind in ("edit", "combobox", "document", "spinner"):
+        if not _cached(element, _PROPERTIES["password"]):
+            value = _cached(element, _PROPERTIES["value"])
+            if isinstance(value, str) and value:
+                item["value"] = value
     if _cached(element, _PROPERTIES["toggle_available"]):
         toggle = _cached(element, _PROPERTIES["toggle_state"])
         if toggle in TOGGLE:
@@ -317,7 +320,7 @@ def _has_document(client: _Client, found: Any) -> bool:
     return False
 
 
-def _descendants(client: _Client, window: Any) -> Any:
+def _descendants(client: _Client, window: Any, *, process_id: int | None = None) -> Any:
     """All elements of a window, waking Chromium's page accessibility on first contact.
 
     Chrome, Edge and Electron expose only their own frame until an accessibility client asks;
@@ -325,7 +328,13 @@ def _descendants(client: _Client, window: Any) -> Any:
     read of a browser window lists the toolbar and none of the page.
     """
     scope = client.uia.TreeScope_Element | client.uia.TreeScope_Descendants
-    found = window.FindAllBuildCache(scope, client.everything, client.cache)
+    condition, cache = client.everything, client.cache
+    if process_id is not None:
+        own_process = client.client.CreatePropertyCondition(_PROPERTIES["process_id"], process_id)
+        public = client.client.CreatePropertyCondition(_PROPERTIES["password"], False)
+        condition = client.client.CreateAndCondition(own_process, public)
+        cache = client.public_cache
+    found = window.FindAllBuildCache(scope, condition, cache)
     try:
         hwnd = int(window.CurrentNativeWindowHandle or 0)
         chromium = (window.CurrentClassName or "").startswith("Chrome_WidgetWin")
@@ -336,14 +345,16 @@ def _descendants(client: _Client, window: Any) -> Any:
     _woken.add(hwnd)
     if _has_document(client, found):
         return found
+    document = client.client.CreatePropertyCondition(_PROPERTIES["control_type"], 50030)
     deadline = time.perf_counter() + 3.0
     while time.perf_counter() < deadline:
         time.sleep(0.25)
-        found = window.FindAllBuildCache(scope, client.everything, client.cache)
-        if _has_document(client, found):
+        # Only ask whether a page has appeared. Rebuild public properties once when
+        # it is ready, including when Chromium hosts the document in another PID.
+        if window.FindFirst(scope, document):
             time.sleep(0.25)  # let the page's controls follow the document node
-            return window.FindAllBuildCache(scope, client.everything, client.cache)
-    return found
+            return window.FindAllBuildCache(scope, condition, cache)
+    return window.FindAllBuildCache(scope, condition, cache)
 
 
 def list_elements(
@@ -358,16 +369,17 @@ def list_elements(
     client = _client()
     start = time.perf_counter()
     window = _window(client, title, hwnd)
-    found = _descendants(client, window)
+    found = _descendants(client, window, process_id=process_id)
     items = []
-    truncated = found.Length > max_elements
-    for i in range(min(found.Length, max_elements)):
+    count = found.Length
+    truncated = count > max_elements
+    for i in range(min(count, max_elements)):
         element = found.GetElement(i)
         if process_id is not None:
             if (_cached(element, _PROPERTIES["process_id"]) != process_id
-                    or _cached(element, _PROPERTIES["password"])):
+                    or _cached(element, _PROPERTIES["password"]) != False):
                 continue
-        item = _describe(element)
+        item = _describe(element, include_value=process_id is None)
         if item is not None and (region is None or _intersects(item["bbox_px"], region)):
             items.append(item)
     items.sort(key=lambda e: (e["bbox_px"][1], e["bbox_px"][0]))

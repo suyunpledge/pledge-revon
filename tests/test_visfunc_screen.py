@@ -132,13 +132,17 @@ class RecognitionTests(unittest.TestCase):
                     return _set_value(handle, 'new', authorize, refresh=refresh,
                                       clock=lambda: now[0], sleep=wait)
                 if confirms:
-                    self.assertEqual(run(), None if initial == 'new' else 'scroll_into_view')
+                    self.assertEqual(run(), 'already_in_state' if initial == 'new' else 'scroll_into_view')
                 else:
                     with self.assertRaisesRegex(RuntimeError, '尚未读回'):
                         run()
                 self.assertEqual(refresh.call_count, int(initial == 'old'))
-                authorize.assert_called_once_with()
-                handle.SetValue.assert_called_once_with('new')
+                if initial == 'new':
+                    authorize.assert_not_called()
+                    handle.SetValue.assert_not_called()
+                else:
+                    authorize.assert_called_once_with()
+                    handle.SetValue.assert_called_once_with('new')
 
     def test_occluded_edge_refreshes_toggle_and_selection_without_repeating_input(self):
         from unittest.mock import Mock

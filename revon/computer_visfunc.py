@@ -1,4 +1,6 @@
 """Local VisFunc recognition for a single, already captured Windows client area."""
+from collections import Counter
+
 from ._vendor.visfunc import screen_text, ui_elements
 
 
@@ -30,7 +32,7 @@ def inspect_window(driver, frame, request):
     for item in (tree or {}).get('elements', []):
         if _inside(item['center_px'], client) and item['control_type'] not in ('window', 'title_bar'):
             # Do not send field values to the model, or use them as selectors.
-            elements.append({k: v for k, v in item.items() if k != 'value'})
+            elements.append({k: v for k, v in item.items() if k != 'value'} if 'value' in item else item)
 
     def describe(item):
         result = {'label': _label(item), 'role': item['control_type'], 'enabled': item['enabled']}
@@ -54,15 +56,33 @@ def inspect_window(driver, frame, request):
                 'controls': [describe(item) for item in elements[:64]],
                 'truncated': len(elements) > 64 or bool(tree and tree['truncated'])}
 
-    data = {'elements': elements}
-    hits = (ui_elements.find_element(data, query, control_type=role, exact=True)
-            or ui_elements.find_element(data, query, control_type=role))
+    # A selector returned for same-label candidates must identify a current provider
+    # object. Never reinterpret a missing selector as a partial label or OCR text.
+    by_ref = query.startswith('uia:')
+    if by_ref:
+        hits = [item for item in elements if item.get('element_ref') == query]
+        if len(hits) == 1 and role and hits[0]['control_type'].casefold() != role.strip().casefold():
+            hits = []
+    else:
+        data = {'elements': elements}
+        hits = (ui_elements.find_element(data, query, control_type=role, exact=True)
+                or ui_elements.find_element(data, query, control_type=role))
     if hits:
         interactive = [item for item in hits if item['control_type'] in ui_elements.INTERACTIVE]
-        candidates = interactive or hits
+        candidates = hits if by_ref else interactive or hits
         if len(candidates) != 1 or tree['truncated']:
+            ref_counts = Counter(item.get('element_ref') for item in elements)
+            choices = []
+            for item in candidates[:8]:
+                choice = describe(item)
+                x, y = item['center_px']
+                choice['center_px'] = [x - origin_x, y - origin_y]
+                ref = item.get('element_ref', '')
+                if ref.startswith('uia:') and len(ref) <= 256 and ref_counts[ref] == 1:
+                    choice['target'] = ref
+                choices.append(choice)
             return {'source': 'visfunc_uia', 'status': 'partial' if tree['truncated'] else 'ambiguous',
-                    'candidates': [describe(item) for item in candidates[:8]]}
+                    'match_count': len(candidates), 'candidates': choices}
         item = candidates[0]
         if not item['enabled']:
             return {'source': 'visfunc_uia', 'status': 'disabled', 'control': describe(item)}
@@ -71,7 +91,7 @@ def inspect_window(driver, frame, request):
             'found': True, 'x': x - origin_x, 'y': y - origin_y, 'label': _label(item)}}
     if tree and tree['truncated']:
         return {'source': 'visfunc_uia', 'status': 'partial', 'candidates': []}
-    if role:
+    if role or by_ref:
         return {'source': 'visfunc_uia', 'status': 'not_found' if tree else 'unavailable'}
 
     # The OCR input is the client crop of the exact PNG that backs this observation.

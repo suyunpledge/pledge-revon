@@ -18,7 +18,20 @@ def _chunk(kind, data):
     return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
 
 
-def _capture(window, process_id):
+def _encode_png(width, height, rgba, *, local_preview=False):
+    scan = b''.join(b'\0' + rgba[y*width*4:(y+1)*width*4] for y in range(height))
+    data = zlib.compress(scan, 3 if local_preview else 6)
+    # Signature, IHDR, IDAT and IEND add 57 bytes to the compressed pixels.
+    limit = 8 * 1024 * 1024 - 57
+    if local_preview and len(data) > limit:
+        data = zlib.compress(scan, 6)
+    if len(data) > limit:
+        raise ValueError('Screenshot exceeds 8 MiB')
+    header = struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0)
+    return b'\x89PNG\r\n\x1a\n' + _chunk(b'IHDR', header) + _chunk(b'IDAT', data) + _chunk(b'IEND', b'')
+
+
+def _capture(window, process_id, *, local_preview=False):
     from .computer_win32 import WindowsControlDriver
     driver = WindowsControlDriver(window, process_id)
     u, g = driver.u, c.WinDLL('gdi32', use_last_error=True)
@@ -67,10 +80,7 @@ def _capture(window, process_id):
         raw = c.string_at(bits, width*height*4)
         rgba = bytearray(len(raw))
         rgba[0::4], rgba[1::4], rgba[2::4], rgba[3::4] = raw[2::4], raw[1::4], raw[0::4], b'\xff'*(width*height)
-        scan = b''.join(b'\0'+rgba[y*width*4:(y+1)*width*4] for y in range(height))
-        png = b'\x89PNG\r\n\x1a\n' + _chunk(b'IHDR', struct.pack('>IIBBBBB',width,height,8,6,0,0,0))
-        png += _chunk(b'IDAT', zlib.compress(scan, 6)) + _chunk(b'IEND', b'')
-        if len(png) > 8*1024*1024: raise ValueError('Screenshot exceeds 8 MiB')
+        png = _encode_png(width, height, rgba, local_preview=local_preview)
         cl,ct,cr,cb = geometry['client_rect']
         left,top = cl-rect.left,ct-rect.top
         if not (0 <= left < cr-rect.left <= width and 0 <= top < cb-rect.top <= height):
@@ -133,8 +143,9 @@ def capture_window(window, process_id, *, cancelled=None, timeout=6, inspect=Non
 if __name__ == '__main__':
     try:
         window, pid = int(sys.argv[1]), int(sys.argv[2])
-        frame = _capture(window, pid)
-        if sys.argv[3:] == ['--inspect']:
+        local_preview = sys.argv[3:] == ['--inspect']
+        frame = _capture(window, pid, local_preview=local_preview)
+        if local_preview:
             import contextlib
             from .computer_win32 import WindowsControlDriver
             from .computer_visfunc import inspect_window

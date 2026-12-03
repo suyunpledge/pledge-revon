@@ -42,7 +42,7 @@ class ComputerLane:
             self._screenshot, schema={'type': 'object', 'properties': {
                 **native_refs,
                 'list_controls': {'type': 'boolean', 'description': 'List the selected window’s local controls'},
-                'target': {'type': 'string', 'maxLength': 256, 'description': 'Control label or visible text'},
+                'target': {'type': 'string', 'maxLength': 256, 'description': 'Control label, visible text, or the target identifier from an ambiguous candidate. Re-query it to verify the current location.'},
                 'role': {'type': 'string', 'maxLength': 40, 'description': 'Optional UIA role, e.g. button or edit'}},
                 'additionalProperties': False}),
             trusted=True, effect=ToolEffect.READ, requires=('computer',))

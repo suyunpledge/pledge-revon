@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import subprocess
 import threading
+from collections import deque
+from datetime import datetime
 from dataclasses import replace
 from urllib.parse import urlsplit
 from config_model import load_user_layer
@@ -16,6 +18,7 @@ from computer_runtime import ComputerLane
 from phase_client import model_options
 import secret_store
 from .workspace_service import field, button
+from .control_trace import describe_control_step
 
 CONTROL_LABELS = {'type_text': '设置文本', 'click': '执行', 'expand': '展开菜单', 'collapse': '收起菜单'}
 
@@ -69,8 +72,11 @@ class ComputerService:
         self.input_mode = 'background'
         self.automatic_session = None
         self._grant_lock = threading.RLock()
+        self._steps = deque(maxlen=20)
 
     def view(self):
+        with self._grant_lock:
+            steps = list(reversed(self._steps))
         models = model_options(load_user_layer(self.host.home))
         actions = [button('windows', '刷新窗口'), button('capture', '截图'), button('local', '本地识别 / 定位'),
                    button('analyze', '视觉模型分析')]
@@ -113,7 +119,8 @@ class ComputerService:
                 actions=([button('bind_edge_page', '选择 Edge 网页')] if can_launch_edge and w.get('edge') else [])
                          + [button('bind', '选择窗口')]) for w in self.windows],
             canLaunchEdge=can_launch_edge, inputMode=self.input_mode, image=self.image(), observationId=(self.frame or {}).get('observation_id', ''),
-            point=self.point, canInput=bool(self.lane and not self.lane.background and self.lane.clicks and self.host.profile != 'sandbox'))
+            point=self.point, controlSteps=steps,
+            canInput=bool(self.lane and not self.lane.background and self.lane.clicks and self.host.profile != 'sandbox'))
 
     def image(self):
         if not self.frame:
@@ -271,6 +278,9 @@ class ComputerService:
                 return {'ok': False, 'error': '窗口授权已变化；已发出的操作请核实结果。' if wrote else '窗口授权已变化。',
                         'meta': {'error_code': 'capability_revoked', 'execution_state': 'unknown' if wrote else 'cancelled'}}
             if semantic:
+                step = describe_control_step(result)
+                if step:
+                    self._steps.append(datetime.now().strftime('%H:%M:%S') + '  ' + step)
                 self.controls = json.loads(result['content']) if result.get('ok') else None
                 if name == 'computer_act':
                     self.frame = self.point = None
@@ -284,6 +294,7 @@ class ComputerService:
 
     def settings_changed(self, values=None, *, automatic=False):
         with self._grant_lock:
+            self._steps.clear()
             if self.session:
                 driver = self.session.driver
                 self.session.revoke()
@@ -302,6 +313,7 @@ class ComputerService:
 
     def close(self):
         with self._grant_lock:
+            self._steps.clear()
             if self.session:
                 self.session.revoke()
             self.automatic_session = self.session = self.frame = self.lane = None

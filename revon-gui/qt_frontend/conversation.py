@@ -17,6 +17,7 @@ from work_tools import completed_tool_checkpoint, prepare_calls, invoke
 from revon.toolwire import visual_message
 from revon.tools import rank_tool_matches
 from .visual_tools import REFERENCE
+from .control_trace import describe_control_step
 from . import productivity_tools, question_turn, work_acceptance as acceptance
 
 
@@ -170,6 +171,10 @@ def preview_receipt(name, response):
     meta = result.get('meta')
     value = result.get('error') or result.get('content') or result.get('result')
     detail = str(redact(value)) if isinstance(value, (str, int, float)) else ''
+    if name.removeprefix('keystone_') in ('computer_act', 'computer_observe'):
+        step = describe_control_step(result)
+        if step:
+            detail = step if result.get('ok') else step + '\n' + detail
     if name == decisions.NAME and result.get('ok') and isinstance(meta, dict):
         try:
             answer = json.loads(detail)
@@ -239,6 +244,9 @@ def desktop_discovery(response, arguments, tools):
 
 def model_tool_result(name, response, readers=()):
     """Keep a single source line separate from its display line number."""
+    if name.removeprefix('keystone_') in ('computer_act', 'computer_observe') and 'control_trace' in (response.get('meta') or {}):
+        # The executor and desktop keep phase timings. The model needs the verified state and fresh refs.
+        response = {**response, 'meta': {k: v for k, v in response['meta'].items() if k != 'control_trace'}}
     if name.removeprefix('keystone_') == 'read_range' and response['ok']:
         meta, content = response.get('meta', {}), response.get('content')
         start = meta.get('start')

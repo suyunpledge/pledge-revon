@@ -742,6 +742,27 @@ Item {
                     proposedPoint: page.viewData.point || null; canInput: !!page.viewData.canInput
                     onClickRequested: (observation, x, y) => page.invoke("click", {observation_id: observation, x: x, y: y})
                 }
+                ColumnLayout {
+                    visible: page.pageKey === "computer" && steps.length > 0
+                    Layout.fillWidth: true
+                    property var steps: page.viewData.controlSteps || []
+                    id: controlHistory
+                    property bool expanded: false
+                    onStepsChanged: if (!steps.length) expanded = false
+                    PageButton {
+                        material: page.material
+                        text: (controlHistory.expanded ? "收起后台操作轨迹" : "查看后台操作轨迹") + " (" + controlHistory.steps.length + ")"
+                        onClicked: controlHistory.expanded = !controlHistory.expanded
+                    }
+                    Repeater {
+                        model: controlHistory.visible && controlHistory.expanded ? controlHistory.steps : []
+                        Text {
+                            required property string modelData
+                            Layout.fillWidth: true; text: modelData; textFormat: Text.PlainText
+                            wrapMode: Text.Wrap; color: Theme.textSecondary; font.pixelSize: 12
+                        }
+                    }
+                }
                 Repeater {
                     id: fields; model: page.schema
                     WorkbenchField {

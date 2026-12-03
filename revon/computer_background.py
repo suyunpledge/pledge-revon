@@ -1,10 +1,28 @@
 """Window-scoped Windows accessibility actions that never request desktop input."""
 from contextlib import contextmanager
+from functools import cache
 import hashlib
 import json
 import time
 
 from ._vendor.visfunc.ui_elements import CONTROL_TYPES
+
+
+# Some Qt providers expose a writable ValuePattern on ordinary command buttons.
+_NON_TEXT_ROLES = {'button', 'split_button', 'checkbox', 'radio_button', 'menu_item',
+                   'tab_item', 'hyperlink', 'title_bar'}
+_SELECTION_ROLES = {'radio_button', 'list_item', 'tab_item', 'tree_item'}
+
+
+@cache
+def _automation_types():
+    # Cache only the Python type definitions. Interfaces belong to this operation's COM apartment.
+    import comtypes.client
+    return comtypes.client.GetModule('UIAutomationCore.dll')
+
+
+def _value_digest(value):
+    return hashlib.sha256(value.encode('utf-8', 'surrogatepass')).hexdigest()
 
 
 def _menu_action(role, available, state):
@@ -18,6 +36,9 @@ def _wait_for_readback(matches, refresh, clock, sleep):
     start = clock()
     deadline = start + 1.5
     refreshed = False
+    # Providers may publish a new state one UI frame after returning from dispatch.
+    # Detect short delays promptly, then keep the original long-poll cadence.
+    delays = iter((.01, .015, .025))
     while not matches():
         now = clock()
         if now >= deadline:
@@ -27,11 +48,12 @@ def _wait_for_readback(matches, refresh, clock, sleep):
             refresh = None
             if refreshed:
                 continue
-        sleep(min(.05, deadline - now))
+        sleep(min(next(delays, .05), deadline - now))
     return 'scroll_into_view' if refreshed else None
 
 
-def _act_on_pattern(handle, op, observed, before_input, *, refresh=None, clock=time.monotonic, sleep=time.sleep):
+def _act_on_pattern(handle, op, observed, before_input, *, radio_toggle=None, refresh=None,
+                    clock=time.monotonic, sleep=time.sleep):
     """Dispatch once. Verify stateful actions on the same UIA pattern, never on adjacent controls."""
     if op == 'invoke':
         before_input()
@@ -51,17 +73,32 @@ def _act_on_pattern(handle, op, observed, before_input, *, refresh=None, clock=t
     else:
         raise ValueError('Unsupported background control pattern')
 
-    if getattr(handle, prop) != observed:
+    current = getattr(handle, prop)
+    if current != observed:
         raise ValueError('目标控件状态已变化，请重新观察。')
+    if op == 'select' and current:
+        return 'already_in_state'
+    if op == 'select' and radio_toggle is not None:
+        if radio_toggle.CurrentToggleState != 0:
+            raise ValueError('目标单选按钮的勾选与选中状态不一致，请重新观察。')
+        # Qt Select animates the button. Toggle applies immediately; the same
+        # radio's SelectionItem pattern still verifies the actual selection.
+        perform = radio_toggle.Toggle
     before_input()
     perform()
     _wait_for_readback(lambda: getattr(handle, prop) in expected, refresh, clock, sleep)
     return op + '_readback'
 
 
-def _set_value(handle, text, before_input, *, refresh=None, clock=time.monotonic, sleep=time.sleep):
+def _set_value(handle, text, before_input, *, observed_digest=None, refresh=None,
+               clock=time.monotonic, sleep=time.sleep):
     if handle.CurrentIsReadOnly:
         raise ValueError('文本框已变为只读。')
+    current = handle.CurrentValue
+    if not isinstance(current, str) or (observed_digest is not None and _value_digest(current) != observed_digest):
+        raise ValueError('目标文本已变化，请重新观察。')
+    if current == text:
+        return 'already_in_state'
     before_input()
     handle.SetValue(text)
     return _wait_for_readback(lambda: handle.CurrentValue == text, refresh, clock, sleep)
@@ -98,10 +135,48 @@ def _edge_document(window, client, uia, pid):
     return matches[0]
 
 
+def _cached_children(element):
+    children = element.GetCachedChildren()
+    if children:
+        for index in range(children.Length):
+            yield children.GetElement(index)
+
+
+def _control_tree(window, client, uia, condition, cache):
+    """Read a fresh filtered subtree in one UIA call and preserve provider order."""
+    from comtypes import COMError
+    cache.TreeFilter = condition
+    cache.TreeScope = uia.TreeScope_Descendants
+    try:
+        root = window.BuildUpdatedCache(cache)
+        nodes = []
+        stack = [_cached_children(root)] if root else []
+        while stack:
+            child = next(stack[-1], None)
+            if child is None:
+                stack.pop()
+                continue
+            nodes.append(child)
+            if len(nodes) == 257:  # One lookahead distinguishes a full page from truncation.
+                break
+            stack.append(_cached_children(child))
+        if nodes:
+            return nodes
+    except COMError as exc:
+        # A stale root, a disconnected provider or a timeout needs a new observation.
+        if (exc.hresult & 0xffffffff) in (0x80040201, 0x80010108, 0x80131505):
+            raise
+    # Some proxies reject caching descendants or return an empty cached hierarchy
+    # despite supporting flat enumeration. This fallback never dispatches an action.
+    cache.TreeFilter = client.ControlViewCondition
+    cache.TreeScope = uia.TreeScope_Element
+    found = window.FindAllBuildCache(uia.TreeScope_Descendants, condition, cache)
+    return [found.GetElement(index) for index in range(min(found.Length, 257))]
+
+
 def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
     import comtypes.client
-    comtypes.client.GetModule('UIAutomationCore.dll')
-    from comtypes.gen import UIAutomationClient as uia
+    uia = _automation_types()
 
     targets = {}
     try:
@@ -120,7 +195,7 @@ def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
             document_id = tuple(window.GetRuntimeId())
             if verify_document:
                 verify_document(document_id)
-        properties = ('RuntimeId', 'Name', 'ControlType', 'IsEnabled', 'IsPassword',
+        properties = ('RuntimeId', 'Name', 'ControlType', 'ProcessId', 'IsEnabled', 'IsPassword',
                       'IsInvokePatternAvailable', 'IsTogglePatternAvailable',
                       'IsSelectionItemPatternAvailable', 'IsValuePatternAvailable',
                       'ToggleToggleState', 'SelectionItemIsSelected', 'ValueIsReadOnly', 'ValueValue',
@@ -130,7 +205,9 @@ def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
         for prop in ids.values():
             cache.AddProperty(prop)
         own_process = client.CreatePropertyCondition(uia.UIA_ProcessIdPropertyId, pid)
-        public_controls = client.CreateAndCondition(own_process, client.CreatePropertyCondition(ids['IsPassword'], False))
+        public_controls = client.CreateAndCondition(own_process, client.CreateAndCondition(
+            client.CreatePropertyCondition(ids['IsPassword'], False),
+            client.CreatePropertyCondition(ids['IsEnabled'], True)))
         patterns = [('toggle', 'IsTogglePatternAvailable'), ('select', 'IsSelectionItemPatternAvailable'),
                     ('invoke', 'IsInvokePatternAvailable'), ('value', 'IsValuePatternAvailable')]
         supported = [client.CreatePropertyCondition(ids[prop], True) for _, prop in patterns]
@@ -140,42 +217,48 @@ def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
         condition = supported[0]
         for other in supported[1:]:
             condition = client.CreateOrCondition(condition, other)
-        found = window.FindAllBuildCache(uia.TreeScope_Descendants,
-            client.CreateAndCondition(public_controls, condition), cache)
-        elements, values = [], []
-        for index in range(min(found.Length, 256)):
-            element = found.GetElement(index)
+        found = _control_tree(window, client, uia, client.CreateAndCondition(public_controls, condition), cache)
+        elements, values = [], {}
+        for element in found[:256]:
             def get(name):
                 return element.GetCachedPropertyValue(ids[name])
+            if element.CachedProcessId != pid or element.CachedIsPassword or not element.CachedIsEnabled:
+                continue
             runtime_id = get('RuntimeId')
-            if (not isinstance(runtime_id, (list, tuple)) or not runtime_id
-                    or get('IsPassword') != False or get('IsEnabled') != True):
+            if not isinstance(runtime_id, (list, tuple)) or not runtime_id:
                 continue
             ref = 'uia:' + '.'.join(str(n) for n in runtime_id)
             if ref in targets:
                 raise ValueError('窗口返回了重复控件标识，请重新读取控件。')
-            role = CONTROL_TYPES.get(get('ControlType'), 'control')
+            role = CONTROL_TYPES.get(element.CachedControlType, 'control')
             operations = {}
-            row = {'ref': ref, 'class': role, 'name': str(get('Name') or '')[:256]}
-            menu_state = get('ExpandCollapseExpandCollapseState')
-            menu_action = _menu_action(role, get('IsExpandCollapsePatternAvailable'), menu_state)
-            if menu_action:
-                operations[menu_action] = menu_action
-                row['expand_state'] = menu_state
+            row = {'ref': ref, 'class': role, 'name': str(element.CachedName or '')[:256]}
+            menu_action = None
+            if role == 'menu_item':
+                menu_state = get('ExpandCollapseExpandCollapseState')
+                menu_action = _menu_action(role, get('IsExpandCollapsePatternAvailable'), menu_state)
+                if menu_action:
+                    operations[menu_action] = menu_action
+                    row['expand_state'] = menu_state
             for op, available in patterns:
+                if op == 'value' and role in _NON_TEXT_ROLES:
+                    continue
                 if get(available) != True:
                     continue
                 if op == 'value':
-                    if role != 'title_bar' and get('ValueIsReadOnly') == False:
-                        operations['type_text'] = op
+                    if get('ValueIsReadOnly') == False:
                         # Keep the value out of the agent response and approval, but
                         # detect concurrent edits, including same-length replacements.
                         value = get('ValueValue')
                         if isinstance(value, str):
-                            values.append((ref, hashlib.sha256(value.encode('utf-8', 'surrogatepass')).hexdigest()))
+                            operations['type_text'] = op
+                            values[ref] = _value_digest(value)
                 else:
                     if not menu_action:
-                        operations.setdefault('click', op)
+                        if op == 'select' and role in _SELECTION_ROLES:
+                            operations['click'] = op
+                        else:
+                            operations.setdefault('click', op)
                     if op == 'toggle':
                         row['checked'] = get('ToggleToggleState')
                     if op == 'select':
@@ -184,8 +267,9 @@ def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
                 row['actions'] = list(operations)
                 elements.append(row)
                 targets[ref] = (element, operations, row)
-        state = {'elements': elements, 'truncated': found.Length > 256,
-                 '_value_revision': hashlib.sha256(json.dumps(values).encode()).hexdigest()}
+        state = {'elements': elements, 'truncated': len(found) > 256,
+                 '_value_revision': hashlib.sha256(json.dumps(list(values.items())).encode()).hexdigest(),
+                 '_value_digests': values}
         if edge_page:
             state['document_ref'] = document_id
 
@@ -212,11 +296,18 @@ def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
 
             refresh_state = refresh if edge_page else None
             if op == 'value':
-                return _set_value(handle, text, before_input, refresh=refresh_state)
+                return _set_value(handle, text, before_input, observed_digest=values[ref], refresh=refresh_state)
             state_field = {'toggle': 'checked', 'select': 'selected',
                            'expand': 'expand_state', 'collapse': 'expand_state'}.get(op)
             observed = row.get(state_field)
-            return _act_on_pattern(handle, op, observed, before_input, refresh=refresh_state)
+            radio_toggle = None
+            if (op == 'select' and row['class'] == 'radio_button' and observed == False
+                    and row.get('checked') == 0 and element.CurrentFrameworkId == 'Qt'):
+                raw_toggle = element.GetCurrentPattern(uia.UIA_TogglePatternId)
+                if raw_toggle:
+                    radio_toggle = raw_toggle.QueryInterface(uia.IUIAutomationTogglePattern)
+            return _act_on_pattern(handle, op, observed, before_input, radio_toggle=radio_toggle,
+                                   refresh=refresh_state)
 
         yield state, dispatch
     finally:

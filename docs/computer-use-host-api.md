@@ -61,6 +61,12 @@ server = serve(cfg)
 
 成功返回新的观察、`verification=post_observation` 和 `changed`。`changed` 仅描述观察差异，不证明用户任务目标已经完成。`type_text` 是替换完整 Edit 值，不是键盘追加。
 
+### Windows 后台控件操作
+
+Work 绑定窗口并授权后，可使用 UI Automation 在后台填写、勾选和选择。文本、选择和菜单动作会读回同一控件的状态。如果已满足填写或选择要求，回执标记为 `already_in_state`。按钮的 `dispatched_with_post_observation` 只表明已派发并重新观察，提交是否成功仍需核对应用结果。若控件短暂满足要求又恢复原状，执行器报告结果未知，须先重新观察。
+
+在「电脑操作 → 查看后台操作轨迹」可以展开当前授权最近 20 步，查看控件类型、状态变化、是否派发，以及审批、重查控件、动作与读回的耗时。切换或撤销授权会清空面板轨迹。每次操作的 `meta.control_trace` 也随原有动作回执写入运行日志；轨迹使用本次授权内的控件代号，不包含输入值或截图。
+
 任一输入会作废同一 ComputerSession 其他会话持有的观察，即使界面看似没变化。每个动作请求必须使用所属受保护作用域的观察；Gateway 客户端应保持同一 `X-Keystone-Secret-Scope`。既有 RevonGatewayClient 已这样工作。
 
 | 状态 | 含义 | 下一步 |

@@ -139,6 +139,54 @@ class ComputerTests(unittest.TestCase):
         self.assertFalse(self.act(observation).ok)
         self.assertFalse(self.driver.inputs)
 
+    def test_background_trace_reports_state_reverted_after_dispatch_without_replay(self):
+        @contextmanager
+        def controls():
+            def dispatch(ref, action, text, before_input):
+                before_input()
+                self.driver.inputs.append(ref)
+                return 'toggle_readback'
+            # The provider briefly saw "on"; the application has since toggled it back.
+            yield {'elements': [{'ref': 'check', 'class': 'checkbox', 'name': 'private label',
+                                'actions': ['click'], 'checked': 0}]}, dispatch
+
+        self.driver.background_controls = controls
+        self.registry = ToolRegistry()
+        register_computer_tools(self.registry, background=True)
+        state = self.observe()
+        args = {'ref': 'check', 'action': 'click', 'observation_id': state['observation_id']}
+        result = self.registry.invoke('computer_act', args, self.ctx)
+        self.assertEqual(result.meta['execution_state'], 'unknown')
+        step = result.meta['control_trace']
+        self.assertTrue(step['dispatched'])
+        self.assertEqual((step['before'], step['after']), ({'checked': 0}, {'checked': 0}))
+        self.assertTrue({'queue', 'approval', 'revalidate', 'dispatch_readback', 'observe_after'} <= step['phases_ms'].keys())
+        self.assertNotIn('private label', json.dumps(step))
+        denied = self.registry.invoke('computer_act', args, self.ctx)
+        self.assertEqual(denied.meta['error_code'], 'stale_observation')
+        self.assertFalse(denied.meta['control_trace']['dispatched'])
+        self.assertEqual(self.driver.inputs, ['check'])
+
+    def test_private_text_witness_never_published_and_late_overwrite_is_unknown(self):
+        import hashlib
+        digest = hashlib.sha256(b'other value').hexdigest()
+        @contextmanager
+        def controls():
+            def dispatch(ref, action, text, before_input):
+                before_input()
+                self.driver.inputs.append(text)
+            yield {'elements': [{'ref': 'edit', 'class': 'edit', 'actions': ['type_text']}],
+                   '_value_digests': {'edit': digest}}, dispatch
+        self.driver.background_controls = controls
+        self.registry = ToolRegistry()
+        register_computer_tools(self.registry, background=True)
+        state = self.observe()
+        self.assertNotIn(digest, json.dumps(state))
+        result = self.act(state)
+        self.assertEqual(result.meta['execution_state'], 'unknown')
+        self.assertNotIn('hello', json.dumps(result.as_dict()))
+        self.assertEqual(self.driver.inputs, ['hello'])
+
     def test_revocation_at_dispatch_stops_post_action_reads_and_replay(self):
         from unittest.mock import Mock
         observed = self.observe()

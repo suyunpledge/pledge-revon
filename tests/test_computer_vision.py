@@ -22,7 +22,7 @@ import zlib
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'revon-gui'))
 from computer_panel import ComputerLane, ComputerPanel
 from phase_client import VisionClient
-from revon.computer_capture import _chunk, capture_window
+from revon.computer_capture import _chunk, _encode_png, capture_window
 from revon.computer_use import ComputerSession
 from revon.computer_win32 import WindowsControlDriver
 from revon.model import Completion, Usage
@@ -59,6 +59,18 @@ class VisionTests(unittest.TestCase):
         return ComputerLane(self.session, rows=ROWS, selection=('vision','doubao-seed-evolving'), environment={},
             consent=consent, scope=self.scope, cancel=self.cancel, workspace=Path(self.tmp.name),
             home=Path(self.tmp.name)/'control', policy=Policy(workspace=Path(self.tmp.name), **policy))
+
+    def test_fast_preview_preserves_pixels_and_retries_dense_png_at_original_level(self):
+        pixels = bytes((255, 0, 0, 255, 0, 255, 0, 255))
+        preview = _encode_png(2, 1, pixels, local_preview=True)
+        size, kind = struct.unpack('>I4s', preview[33:41])
+        self.assertEqual(kind, b'IDAT')
+        self.assertEqual(zlib.decompress(preview[41:41+size]), b'\0' + pixels)
+        compact = zlib.compress(b'\0' + pixels, 6)
+        reference = fixture_png()
+        with patch('revon.computer_capture.zlib.compress', side_effect=[bytes(8*1024*1024), compact]) as encode:
+            self.assertEqual(_encode_png(2, 1, pixels, local_preview=True), reference)
+        self.assertEqual([args[1] for args, _ in encode.call_args_list], [3, 6])
 
     def test_local_capture_has_receipt_and_no_pixels_in_journal(self):
         lane = self.lane(False, mode=Mode.READ_ONLY, sandbox=Sandbox.READ_ONLY)
