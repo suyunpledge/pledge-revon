@@ -927,6 +927,7 @@ class WorkbenchController(QObject):
 
     def shutdown(self):
         self._closing = True
+        self._desktop_prefs.shutdown()
         self._decisions.shutdown()
         self._mcp.shutdown()
         self._local_tools.shutdown()

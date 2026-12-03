@@ -20,15 +20,18 @@ class DesktopPreferencesTests(unittest.TestCase):
         self.os.startup_enabled.return_value = False
         self.os.set_awake.return_value = True
         self.prefs = DesktopPreferences(self.home, system=self.os)
+        self.addCleanup(self.prefs.shutdown)
 
     def test_defaults_and_updates_from_another_window(self):
         second = DesktopPreferences(self.home, system=self.os)
+        self.addCleanup(second.shutdown)
         self.assertTrue(second.attachPastedPaths and second.showToolCalls)
         self.assertFalse(second.continueUnanswered or second.keepAwake or second.notifications)
         self.prefs.setOption('attachPastedPaths', False)
         second.setOption('showToolCalls', False)
         until(lambda: not self.prefs.showToolCalls and not second.attachPastedPaths)
         third = DesktopPreferences(self.home, system=self.os)
+        self.addCleanup(third.shutdown)
         self.assertFalse(third.attachPastedPaths or third.showToolCalls)
         self.assertFalse(third.startAtLogin)
         self.os.set_startup.assert_not_called()
@@ -53,6 +56,16 @@ class DesktopPreferencesTests(unittest.TestCase):
         self.os.notify.assert_called_once()
         self.prefs.setOption('notifications', False)
         self.os.clear_notifications.assert_called_once()
+
+    def test_shutdown_removes_the_profile_watch_and_releases_wake_once(self):
+        watcher = self.prefs._watch
+        self.prefs.setOption('keepAwake', True)
+        self.prefs.update_wake(True)
+        self.prefs.shutdown()
+        self.assertEqual(watcher.directories(), [])
+        self.prefs.shutdown()
+        self.prefs.update_wake(True)
+        self.assertEqual([call.args for call in self.os.set_awake.call_args_list], [(True,), (False,)])
 
     def test_code_receipts_stay_with_the_task_and_survive_hiding_details(self):
         bench = WorkbenchController(self.home, demo=True)

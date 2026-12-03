@@ -12,7 +12,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 os.environ.setdefault('QT_QUICK_CONTROLS_STYLE', 'Basic')
-from PySide6.QtCore import QObject, QMetaObject, QProcess, Q_ARG, Qt, QUrl
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QMetaObject, QProcess, Q_ARG, Qt, QUrl
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage, QInputMethodEvent
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuick import QQuickWindow, QSGRendererInterface
@@ -84,6 +84,7 @@ class WorkbenchTests(unittest.TestCase):
             self.window.setProperty('exitConfirmed', True)
             self.window.close()
         self.engine.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         APP.processEvents()
         self.temp.cleanup()
         self.assertFalse(self.warnings, self.warnings)

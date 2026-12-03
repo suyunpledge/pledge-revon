@@ -15,7 +15,7 @@ class DesktopPreferences(QObject):
         super().__init__(parent)
         directory = Path(home) / "gui" / "qt" / "preferences"
         directory.mkdir(parents=True, exist_ok=True)
-        self._store = QSettings(str(directory / "desktop.ini"), QSettings.Format.IniFormat)
+        self._store = QSettings(str(directory / "desktop.ini"), QSettings.Format.IniFormat, self)
         self._system = system
         self._values = {}
         self._startup = False
@@ -25,8 +25,21 @@ class DesktopPreferences(QObject):
         self._watch.directoryChanged.connect(self.reload)
         self.reload()
 
+    def shutdown(self):
+        # Stop the Windows directory watch on its owning GUI thread before closing the profile.
+        if self._watch is None:
+            return
+        watch, self._watch = self._watch, None
+        watch.directoryChanged.disconnect(self.reload)
+        if watch.directories():
+            watch.removePaths(watch.directories())
+        watch.deleteLater()
+        self.update_wake(False)
+
     @Slot()
     def reload(self):
+        if self._watch is None:
+            return
         self._store.sync()
         values = {key: self._store.value(key, default, type=bool) for key, default in _DEFAULTS.items()}
         startup = bool(self._system and self._system.startup_enabled())
@@ -56,6 +69,7 @@ class DesktopPreferences(QObject):
 
     @Slot(str, bool)
     def setOption(self, key, enabled):
+        previous_error = self._error
         self._error = ""
         try:
             if key not in (*_DEFAULTS, "startAtLogin") or (enabled and not self.available(key)):
@@ -72,10 +86,11 @@ class DesktopPreferences(QObject):
         except OSError as exc:
             self._error = str(exc)
         self.reload()
-        self.changed.emit()
+        if self._error != previous_error:
+            self.changed.emit()
 
     def update_wake(self, active):
-        requested = bool(self.keepAwake and active and self.available("keepAwake"))
+        requested = bool(self._watch is not None and active and self.keepAwake and self.available("keepAwake"))
         if requested != self._wake_requested:
             self._wake_requested = requested
             if not self._system.set_awake(requested) and requested:
