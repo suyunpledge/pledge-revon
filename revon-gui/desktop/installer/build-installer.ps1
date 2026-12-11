@@ -19,15 +19,19 @@ param(
     [string]$PythonExe = '',
     [string]$Iscc = '',
     [string]$RuntimeCache = '',
-    [switch]$SkipPyInstaller
+    [switch]$SkipPyInstaller,
+    [string]$ArtifactDirectory = '',
+    [string]$SourceRoot = '',
+    [string]$CompressionMonitorPython = ''
 )
 $ErrorActionPreference = 'Stop'
-$here = $PSScriptRoot
+$here = if ($SourceRoot) { Join-Path ([IO.Path]::GetFullPath($SourceRoot)) 'revon-gui/desktop/installer' } else { $PSScriptRoot }
 $gui = Split-Path -Parent (Split-Path -Parent $here)
 $root = Split-Path -Parent $gui
-$work = Join-Path $here 'build'
-$dist = Join-Path $here 'dist'
-$out = Join-Path $here 'output'
+$artifactRoot = if ($ArtifactDirectory) { [IO.Path]::GetFullPath($ArtifactDirectory) } else { $here }
+$work = Join-Path $artifactRoot 'build'
+$dist = Join-Path $artifactRoot 'dist'
+$out = Join-Path $artifactRoot 'output'
 $bundle = Join-Path $dist 'Revon'
 $runtimeScript = Join-Path $root 'scripts/prepare_pack_runtimes.py'
 $runtimeLock = Get-Content -LiteralPath (Join-Path $here 'runtimes.lock.json') -Raw | ConvertFrom-Json
@@ -121,10 +125,23 @@ $lines = foreach ($ext in $extensions) {
 }
 Set-Content -LiteralPath (Join-Path $here 'openwith.iss') -Value $lines -Encoding UTF8
 [IO.Directory]::CreateDirectory($out) | Out-Null
-& $Iscc /Q "/DAppVersion=$version" "/DDistDir=$bundle" "/DOutputDir=$out" (Join-Path $here 'revon.iss')
+$compilerArgs = @('/Q', "/DAppVersion=$version", "/DDistDir=$bundle", "/DOutputDir=$out", (Join-Path $here 'revon.iss'))
+if ($CompressionMonitorPython) {
+    $monitor = Join-Path $PSScriptRoot '../../../verify/windows_release_memory.py'
+    & $CompressionMonitorPython $monitor $Iscc @compilerArgs
+} else {
+    & $Iscc @compilerArgs
+}
 if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed.' }
 $setup = Join-Path $out "Revon-Setup-$version.exe"
-$hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+$sha256 = [Security.Cryptography.SHA256]::Create()
+$stream = [IO.File]::OpenRead($setup)
+try {
+    $hash = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+} finally {
+    $stream.Dispose()
+    $sha256.Dispose()
+}
 Set-Content -LiteralPath "$setup.sha256" -Value "$hash  Revon-Setup-$version.exe" -Encoding ASCII
 Write-Output ("Installer: {0} ({1:N0} MB)" -f $setup, ((Get-Item -LiteralPath $setup).Length / 1MB))
 Write-Output "SHA256: $hash"

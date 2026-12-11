@@ -142,6 +142,24 @@ Windows x64 安装包自带桌面 CPython 3.12.16、插件 CPython 3.14.10、Nod
 
 能力包在独立子进程运行，依赖存于 revon 数据目录的 `pack-environments/<插件 ID>/<版本摘要>`。Python 包和 npm 包都要通过归档和解包内容校验。离线部署时可将同版本的 wheel 和 tgz 放进安装目录下的 `offline-packs`；文件名和 SHA-256 见 `revon-gui/pack_runtime.py`。本地第三方 Python 插件仍需单独确认信任。
 
+## Windows 发布验收与内存采样
+
+在登录的 Windows 桌面，从仓库根目录运行以下命令。使用 Python 3.12 及以上版本，验收主机需要 `psutil`、`pywin32`、`requests`，滑槽用例另需 `pywinauto`。指定已安装 Revon 的目录、干净的发布源码和本轮专用的新输出目录。使用滑槽用例时，当前模型应支持全部五档。
+
+```powershell
+python verify/windows_release.py --source D:/src/revon-release --install-dir D:/Revon/Desktop --output D:/QA/release-001 --receipt D:/QA/published.json --desktop-test verify/windows_effort_popup.py
+```
+
+流程依次打包并运行冻结版内核自检、覆盖安装并读回文件、从桌面快捷方式启动和测试、匿名回下载验。默认重建冻结运行时。若只改了应用源码，可用 `--frozen-runtime` 指向已核验的同版运行时目录。`--qt-python`、`--runtime-cache` 和 `--iscc` 可指定构建工具及缓存。
+
+复测已有发布时，回执列出该版本的 `url`、`tag`、完整提交 `sha` 及 `assets`。每个附件映射到 `[字节数, "sha256:十六进制摘要"]`。重复打包会写入新的构建时间。覆盖安装校验对照本次构建，公开下载校验对照发布回执。首次发版时可指定尚不存在的回执路径。桌面通过后生成 `desktop-passed.json`，发布方上传其中的安装包并原子写入回执，验收器会额外核对公开安装包和本次安装包的摘要。
+
+打包和可能加载模型的桌面验收使用同一把 Windows 互斥锁。其他验收脚本可用 `python verify/windows_release.py model-load -- 命令 参数` 包裹同步加载或首次推理，命令应在模型就绪后返回。已驻留且内存稳定的推理服务可以继续工作。对于独立启动的 llama.cpp 和 Ollama，验收器观察新进程及五秒内的私有内存增长，压缩期间遇到加载会结束自己的 Inno 子进程，等模型稳定后仅重试压缩。已完成的运行时检查和内核自检继续有效。`--min-commit-mib` 设置阶段开始所需的系统提交余量，`--wait-seconds` 设置就绪等待上限。
+
+每个阶段的 JSONL 每约 250 毫秒保存系统提交余量和 Windows Job Object 的进程树私有提交峰值；该峰值包括已经退出的子进程。每次尝试单独留档，`summary.json` 汇总四阶段结果。整机余量也受其他应用影响。
+
+复测已有发布时，如果打包和安装均成功、桌面验收失败，可以用原命令和原输出目录追加 `--resume-desktop`。验收器先核对发布提交、重新计算安装包摘要、逐文件读回已安装内容，再启动桌面并生成新的尝试记录。
+
 ## 已知取舍
 
 - **单文件模式**首次启动有约 1–3 秒解包时间（exe 内部的运行时解到临时目录）；
