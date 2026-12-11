@@ -24,7 +24,8 @@ Popup {
     readonly property string current: service.effectiveReasoning
     readonly property bool usable: !service.busy
     focus: true
-    width: 340; padding: 18
+    popupType: Popup.Item
+    margins: 12; padding: 18
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
     background: GlassSurface { material: picker.material; radius: 20; emphasis: 0.4 }
 
@@ -39,7 +40,6 @@ Popup {
     function choose(level) {
         if (!picker.usable || picker.allowed.indexOf(level) < 0) return
         picker.service.setReasoning(level)
-        track.value = picker.levels.indexOf(picker.current)
     }
 
     contentItem: Column {
@@ -63,65 +63,50 @@ Popup {
                 HoverHandler { id: hover }
             }
         }
-        Slider {
+        GlassSlider {
             id: track
             objectName: "effortSlider"
-            width: parent.width; height: 34
+            width: parent.width; height: 44
+            prominent: true
             from: 0; to: 4; stepSize: 1; snapMode: Slider.SnapAlways
             enabled: picker.usable
-            value: picker.levels.indexOf(picker.current)
+            material: picker.material
+            stops: picker.levels.map(level => picker.allowed.indexOf(level) >= 0)
+            Binding {
+                target: track; property: "value"; value: picker.levels.indexOf(picker.current)
+                when: !track.pressed; restoreMode: Binding.RestoreNone
+            }
+            function moveAllowed(direction) {
+                for (let i = picker.levels.indexOf(picker.current) + direction;
+                     i >= 0 && i < picker.levels.length; i += direction) {
+                    if (picker.allowed.indexOf(picker.levels[i]) >= 0) {
+                        picker.choose(picker.levels[i])
+                        break
+                    }
+                }
+            }
+            Keys.onRightPressed: moveAllowed(mirrored ? -1 : 1)
+            Keys.onLeftPressed: moveAllowed(mirrored ? 1 : -1)
             onMoved: {
                 const level = picker.nearestAllowed(Math.round(value))
                 if (level !== picker.service.reasoning) picker.service.setReasoning(level)
             }
-            onPressedChanged: if (!pressed) value = picker.levels.indexOf(picker.current)
             Accessible.name: "思考强度"
-            background: Item {
-                x: track.leftPadding; y: track.topPadding + track.availableHeight / 2 - 5
-                width: track.availableWidth; height: 10
-                GlassSurface { anchors.fill: parent; material: picker.material; radius: 5; tint: "#3a1c2533" }
-                Rectangle {
-                    height: parent.height; radius: 5
-                    width: Math.max(10, track.visualPosition * parent.width)
-                    opacity: track.enabled ? 0.9 : 0.25
-                    gradient: Gradient {
-                        orientation: Gradient.Horizontal
-                        GradientStop { position: 0; color: "#4f7fd8" }
-                        GradientStop { position: 0.75; color: "#8f6ef0" }
-                        GradientStop { position: 1; color: Theme.ember }
-                    }
-                }
-                Repeater {
-                    model: picker.levels
-                    Rectangle {
-                        required property string modelData
-                        required property int index
-                        readonly property bool ok: picker.allowed.indexOf(modelData) >= 0
-                        x: index / 4 * (parent.width - 6); y: 2
-                        width: 6; height: 6; radius: 3
-                        color: ok ? "#e7edf5" : "#4a5566"; opacity: ok ? 0.85 : 0.6
-                    }
-                }
-            }
-            handle: Rectangle {
-                x: track.leftPadding + track.visualPosition * (track.availableWidth - width)
-                y: track.topPadding + track.availableHeight / 2 - height / 2
-                width: 22; height: 22; radius: 11
-                color: track.enabled ? "#eef2f7" : "#6d7888"
-                border.color: track.pressed ? Theme.accent : "#7f919ca9"; border.width: track.pressed ? 2 : 1
-            }
         }
-        Row {
+        Item {
             objectName: "effortLabels"
-            width: parent.width
+            width: parent.width; height: 20
             Repeater {
                 model: picker.levels
                 Text {
                     required property string modelData
                     required property int index
                     readonly property bool ok: picker.allowed.indexOf(modelData) >= 0
-                    width: parent.width / 5
-                    horizontalAlignment: index === 0 ? Text.AlignLeft : index === 4 ? Text.AlignRight : Text.AlignHCenter
+                    readonly property real fraction: index / (picker.levels.length - 1)
+                    readonly property real center: track.centerAt(track.mirrored ? 1 - fraction : fraction)
+                    width: Math.min(parent.width / picker.levels.length, 2 * center, 2 * (parent.width - center))
+                    x: center - width / 2; height: parent.height
+                    horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
                     text: picker.labels[modelData]
                     color: picker.current === modelData ? (modelData === "contemplate" ? Theme.ember : Theme.textPrimary) : ok ? Theme.textSecondary : Theme.textDim
                     font.pixelSize: 12; font.weight: picker.current === modelData ? Font.DemiBold : Font.Normal

@@ -987,9 +987,10 @@ ApplicationWindow {
         id: effortPicker
         modelTitle: modelButton.text
         modelIcon: modelButton.icon.source
-        parent: Overlay.overlay
-        x: Math.max(16, Math.min(effortButton.mapToItem(window.contentItem, 0, 0).x, window.width - width - 16))
-        y: Math.max(16, composer.y - height - 10)
+        parent: effortButton.visible ? effortButton : window.contentItem
+        width: Math.min(408, window.width - 2 * margins)
+        x: (parent.width - width) / 2
+        y: parent === effortButton ? -height - 8 : (parent.height - height) / 2
         material: window.material
         service: controller
         onClosed: if (window.chatVisible) window.focusWorkComposer()

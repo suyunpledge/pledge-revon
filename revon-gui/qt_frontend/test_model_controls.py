@@ -7,7 +7,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from PySide6.QtCore import QCoreApplication, QMetaObject, QObject, QUrl
+from PySide6.QtCore import QCoreApplication, QMetaObject, QObject, QPointF, Qt, QUrl
 from PySide6.QtGui import QAccessible
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtTest import QTest
@@ -522,6 +522,69 @@ class MainScreenControlTests(unittest.TestCase):
         self.controller.setReasoning('contemplate')
         self.assertEqual(slider.property('value'), 4)
         self.assertIn('沉思', button.property('text'))
+
+    def test_effort_popup_tracks_button_when_centered_and_resized(self):
+        window = self.window
+        button = window.findChild(QObject, 'effortButton')
+        picker = window.findChild(QObject, 'effortPicker')
+        slider = window.findChild(QObject, 'effortSlider')
+        center = window.screen().availableGeometry().center()
+
+        def aligned():
+            content = picker.property('contentItem')
+            midpoint = content.mapToGlobal(QPointF(content.width() / 2, content.height()))
+            anchor = button.mapToGlobal(QPointF(button.width() / 2, 0))
+            return (abs(midpoint.x() - anchor.x()) <= 1
+                    and abs(midpoint.y() + picker.property('bottomPadding') + 8 - anchor.y()) <= 1)
+
+        for width, height in [(1000, 680), (1280, 860), (900, 640)]:
+            window.resize(width, height)
+            window.setPosition(center.x() - width // 2, center.y() - height // 2)
+            if not picker.property('opened'):
+                QTest.qWait(80)
+                point = button.mapToScene(QPointF(button.width() / 2, button.height() / 2))
+                QTest.mouseClick(window, Qt.LeftButton, pos=point.toPoint())
+                until(lambda: picker.property('opened'))
+            until(aligned)
+            self.assertEqual(slider.property('background').height(), 24)
+            self.assertEqual(slider.height(), 44)
+        for resize, maximized, target in [(window.showMaximized, True, 4),
+                                          (window.showNormal, False, 0)]:
+            QMetaObject.invokeMethod(picker, 'close')
+            until(lambda: not picker.property('visible'))
+            resize()
+            until(lambda: (window.windowState() == Qt.WindowMaximized) == maximized)
+            point = button.mapToScene(QPointF(button.width() / 2, button.height() / 2))
+            QTest.mouseClick(window, Qt.LeftButton, pos=point.toPoint())
+            until(lambda: picker.property('opened') and aligned())
+            handle = slider.property('handle')
+            start = handle.mapToScene(QPointF(handle.width() / 2, handle.height() / 2))
+            end = slider.mapToScene(QPointF(slider.width() - 2 if target else 2, slider.height() / 2))
+            QTest.mousePress(window, Qt.LeftButton, pos=start.toPoint())
+            QTest.mouseMove(window, end.toPoint())
+            QTest.mouseRelease(window, Qt.LeftButton, pos=end.toPoint())
+            self.assertEqual(slider.property('value'), target)
+            self.assertEqual(self.controller.effectiveReasoning, ('contemplate' if target else 'off'))
+            until(aligned)
+
+    def test_effort_keyboard_skips_unavailable_stops_and_mouse_snaps_back(self):
+        capabilities = effort.support({'routeCapabilities': {'reasoningEfforts': []}})
+        with patch.object(self.controller, '_effort_info', return_value=capabilities):
+            self.controller.setReasoning('off')
+            self.window.findChild(QObject, 'effortButton').clicked.emit()
+            picker = self.window.findChild(QObject, 'effortPicker')
+            until(lambda: picker.property('opened'))
+            slider = self.window.findChild(QObject, 'effortSlider')
+            slider.forceActiveFocus(Qt.TabFocusReason)
+            QTest.keyClick(self.window, Qt.Key_Right)
+            self.assertEqual(self.controller.reasoning, 'contemplate')
+            QTest.keyClick(self.window, Qt.Key_Left)
+            self.assertEqual(self.controller.reasoning, 'off')
+            point = slider.mapToScene(QPointF(slider.width() * 0.25, slider.height() / 2))
+            QTest.mouseClick(self.window, Qt.LeftButton, pos=point.toPoint())
+            self.assertEqual(slider.property('value'), 0)
+            self.controller.setReasoning('contemplate')
+            self.assertEqual(slider.property('value'), 4)
 
     @staticmethod
     def preset_buttons(field):
