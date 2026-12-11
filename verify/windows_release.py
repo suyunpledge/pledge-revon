@@ -117,11 +117,19 @@ def install(args):
             raise RuntimeError(
                 "Close the existing Revon window before running the update"
             )
+    setup_start = time.time()
     run(*install_command(args, setup))
     started = time.time()
     count = verify_install(args, file_hash)
     (args.output / "install-readback.json").write_text(
-        json.dumps({"start": started, "end": time.time(), "files": count}),
+        json.dumps(
+            {
+                "setup_start": setup_start,
+                "start": started,
+                "end": time.time(),
+                "files": count,
+            }
+        ),
         encoding="utf-8",
     )
 

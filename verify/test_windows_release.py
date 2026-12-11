@@ -44,7 +44,14 @@ class ReleaseMemoryTests(unittest.TestCase):
             )
             base = datetime.fromisoformat(stamp + "00+05:30").timestamp()
             (root / "install-readback.json").write_text(
-                json.dumps({"start": base + 7, "end": base + 9, "files": 6117})
+                json.dumps(
+                    {
+                        "setup_start": base - 0.5,
+                        "start": base + 7,
+                        "end": base + 9,
+                        "files": 6117,
+                    }
+                )
             )
             samples = [(0, 999, 0), (2, 42, 0), (5, 827, 785), (8, 19, 0)]
             (root / "install-1.jsonl").write_text(
@@ -60,7 +67,11 @@ class ReleaseMemoryTests(unittest.TestCase):
                 )
             )
             phases = install_phases(root, "install-1")
+            self.assertEqual(phases["inno_startup"]["seconds"], 1.5)
+            self.assertEqual(phases["inno_startup"]["sampled_tree_peak_bytes"], 999)
             self.assertEqual(phases["inno_unpack"]["sampled_tree_peak_bytes"], 42)
+            self.assertEqual(phases["inno_finish"]["seconds"], 4)
+            self.assertEqual(phases["inno_finish"]["sampled_tree_peak_bytes"], 827)
             self.assertEqual(phases["font_index"]["worker_peak_bytes"], 785)
             self.assertEqual(
                 phases["readback"],

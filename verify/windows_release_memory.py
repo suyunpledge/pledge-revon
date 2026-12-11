@@ -191,6 +191,10 @@ def install_phases(run_dir, prefix):
         (run_dir / "install-readback.json").read_text(encoding="utf-8")
     )
     periods["readback"] = (readback["start"], readback["end"])
+    if "setup_start" in readback:
+        periods["inno_startup"] = (readback["setup_start"], unpack_start)
+        # Includes shortcuts, registry, the separately reported font worker, and Setup exit.
+        periods["inno_finish"] = (periods["inno_unpack"][1], readback["start"])
     result = {
         key: {
             "seconds": round(end - start, 3),
