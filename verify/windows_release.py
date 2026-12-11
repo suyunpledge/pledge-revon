@@ -118,7 +118,12 @@ def install(args):
                 "Close the existing Revon window before running the update"
             )
     run(*install_command(args, setup))
-    verify_install(args, file_hash)
+    started = time.time()
+    count = verify_install(args, file_hash)
+    (args.output / "install-readback.json").write_text(
+        json.dumps({"start": started, "end": time.time(), "files": count}),
+        encoding="utf-8",
+    )
 
 
 def verify_install(args, file_hash):
@@ -139,6 +144,7 @@ def verify_install(args, file_hash):
         f"Installed and read back {count} files; rebuilt setup SHA-256 {file_hash}",
         flush=True,
     )
+    return count
 
 
 def desktop(args):

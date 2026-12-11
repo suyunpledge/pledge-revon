@@ -96,4 +96,7 @@ def load_font_manager():
 
 
 if __name__ == '__main__':
+    # The installer only builds a font catalogue. Set this before Matplotlib
+    # imports NumPy so OpenBLAS doesn't allocate a worker pool for that scan.
+    os.environ['OPENBLAS_NUM_THREADS'] = '1'
     load_font_manager()

@@ -4,6 +4,7 @@ import ctypes
 import json
 import msvcrt
 import os
+import re
 import subprocess
 import sys
 import time
@@ -122,6 +123,104 @@ def wait_for_capacity(minimum, timeout, *, watch_models):
         time.sleep(0.5)
 
 
+def install_sample(job):
+    """Only processes in the measured install job, including the live Inno loader."""
+    total = font_peak = 0
+    for pid in win32job.QueryInformationJobObject(
+        job, win32job.JobObjectBasicProcessIdList
+    ):
+        try:
+            proc = psutil.Process(pid)
+            mem = proc.memory_info()
+            total += mem.private
+            if proc.name().casefold() == "revon-python.exe" and proc.cmdline()[1:] == [
+                "-m",
+                "qt_frontend.chart_fonts",
+            ]:
+                font_peak = max(font_peak, mem.peak_pagefile)
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            # A departing process can briefly be inaccessible. Drop the partial
+            # snapshot rather than interrupting an installation in progress.
+            return {
+                "epoch": time.time(),
+                "tree_private_bytes": None,
+                "font_peak_bytes": 0,
+            }
+    return {
+        "epoch": time.time(),
+        "tree_private_bytes": total,
+        "font_peak_bytes": font_peak,
+    }
+
+
+def install_phases(run_dir, prefix):
+    """Match the English Inno log to live samples. A cumulative job peak cannot be reset."""
+    periods = {}
+    unpack_start = unpack_end = font_start = None
+    with (run_dir / "install.log").open(encoding="utf-8-sig") as log:
+        header = log.readline()
+        match = re.search(r"Time zone: UTC([+-]\d\d:\d\d)?\)", header)
+        if not match:
+            raise ValueError("Missing time zone in Inno log")
+        zone = datetime.fromisoformat(
+            "2000-01-01T00:00:00" + (match[1] or "+00:00")
+        ).tzinfo
+
+        def epoch(line):
+            return datetime.fromisoformat(line[:23]).replace(tzinfo=zone).timestamp()
+
+        for line in log:
+            message = line[23:].strip()
+            if message == "Starting the installation process.":
+                unpack_start = epoch(line)
+            elif message == "Successfully installed the file.":
+                unpack_end = line[:23]
+            elif message == "Parameters: -m qt_frontend.chart_fonts":
+                font_start = epoch(line)
+            elif font_start is not None and message.startswith("Process exit code:"):
+                if message != "Process exit code: 0":
+                    raise RuntimeError("Font indexing failed: " + message)
+                periods["font_index"] = (font_start, epoch(line))
+                font_start = None
+    if unpack_start is None or unpack_end is None or "font_index" not in periods:
+        raise ValueError("Missing installer phase boundaries")
+    periods["inno_unpack"] = (unpack_start, epoch(unpack_end))
+    readback = json.loads(
+        (run_dir / "install-readback.json").read_text(encoding="utf-8")
+    )
+    periods["readback"] = (readback["start"], readback["end"])
+    result = {
+        key: {
+            "seconds": round(end - start, 3),
+            "sampled_tree_peak_bytes": 0,
+            "samples": 0,
+        }
+        for key, (start, end) in periods.items()
+    }
+    font_peak = 0
+    with (run_dir / (prefix + ".jsonl")).open(encoding="utf-8") as trace:
+        for line in trace:
+            sample = json.loads(line)
+            if sample["tree_private_bytes"] is None:
+                continue
+            for key, (start, end) in periods.items():
+                if start <= sample["epoch"] <= end:
+                    if key == "font_index":
+                        font_peak = max(font_peak, sample["font_peak_bytes"])
+                    part = result[key]
+                    part["samples"] += 1
+                    part["sampled_tree_peak_bytes"] = max(
+                        part["sampled_tree_peak_bytes"], sample["tree_private_bytes"]
+                    )
+    if not font_peak or any(not part["samples"] for part in result.values()):
+        raise ValueError("Insufficient install samples for phase attribution")
+    result["font_index"]["worker_peak_bytes"] = font_peak
+    result["readback"]["files"] = readback["files"]
+    return result
+
+
 def measure(name, command, run_dir, env, *, baseline=None, attempt=1):
     """Start suspended so even the first child is accounted for. Persist every sample."""
     job_name = "Local\\Revon.Release." + uuid.uuid4().hex
@@ -197,6 +296,8 @@ def measure(name, command, run_dir, env, *, baseline=None, attempt=1):
                     "headroom_bytes": free,
                     "peak_tree_private_bytes": private,
                 }
+                if name == "install":
+                    sample.update(install_sample(job))
                 now = time.monotonic()
                 if baseline is not None and now - last_models >= 0.5:
                     current = model_memory()
@@ -237,7 +338,9 @@ def measure(name, command, run_dir, env, *, baseline=None, attempt=1):
                         raise RuntimeError(
                             f"{name} left {active} child processes running"
                         )
-                time.sleep(POLL)
+                time.sleep(0.04 if name == "install" else POLL)
+            if name == "install":
+                row["phases"] = install_phases(run_dir, prefix)
             row["status"] = "passed"
     except BaseException as error:
         row.update(status="failed", error=str(error))

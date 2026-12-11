@@ -20,6 +20,66 @@ if AVAILABLE:
 
 @unittest.skipUnless(AVAILABLE, "requires the Windows release QA environment")
 class ReleaseMemoryTests(unittest.TestCase):
+    def test_install_peaks_belong_to_their_own_time_intervals(self):
+        from datetime import datetime
+
+        from windows_release_memory import install_phases
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stamp = "2026-12-11 09:00:"
+            log = root / "install.log"
+            log.write_text(
+                stamp
+                + "00.000   Log opened. (Time zone: UTC+05:30)\n"
+                + stamp
+                + "01.000   Starting the installation process.\n"
+                + stamp
+                + "03.000   Successfully installed the file.\n"
+                + stamp
+                + "04.000   Parameters: -m qt_frontend.chart_fonts\n"
+                + stamp
+                + "06.000   Process exit code: 0\n",
+                encoding="utf-8-sig",
+            )
+            base = datetime.fromisoformat(stamp + "00+05:30").timestamp()
+            (root / "install-readback.json").write_text(
+                json.dumps({"start": base + 7, "end": base + 9, "files": 6117})
+            )
+            samples = [(0, 999, 0), (2, 42, 0), (5, 827, 785), (8, 19, 0)]
+            (root / "install-1.jsonl").write_text(
+                "\n".join(
+                    json.dumps(
+                        {
+                            "epoch": base + at,
+                            "tree_private_bytes": total,
+                            "font_peak_bytes": font,
+                        }
+                    )
+                    for at, total, font in samples
+                )
+            )
+            phases = install_phases(root, "install-1")
+            self.assertEqual(phases["inno_unpack"]["sampled_tree_peak_bytes"], 42)
+            self.assertEqual(phases["font_index"]["worker_peak_bytes"], 785)
+            self.assertEqual(
+                phases["readback"],
+                {
+                    "files": 6117,
+                    "seconds": 2,
+                    "samples": 1,
+                    "sampled_tree_peak_bytes": 19,
+                },
+            )
+            log.write_text(
+                log.read_text(encoding="utf-8-sig").replace(
+                    "exit code: 0", "exit code: 1"
+                ),
+                encoding="utf-8-sig",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Font indexing failed"):
+                install_phases(root, "install-1")
+
     def test_short_lived_child_peak_is_counted_after_exit(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
