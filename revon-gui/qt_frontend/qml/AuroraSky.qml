@@ -1,22 +1,29 @@
 import QtQuick
 
 // One cached landscape. Tags, the focus halo and keyboard navigation are
-// separate scene graph items, so moving between models never repaints the sky.
+// separate scene graph items. A page of models shares one spectral backdrop.
 Canvas {
     id: sky
     required property int peaks
+    required property string form
+    required property var tones
     readonly property int slots: Math.max(1, peaks)
     readonly property real step: Math.min(width / slots, width * 0.275)
     function summitX(i) { return width / 2 + (i - (slots - 1) / 2) * step }
     readonly property var heights: [[0.39], [0.46, 0.34], [0.48, 0.32, 0.44],
                                     [0.48, 0.34, 0.46, 0.39], [0.51, 0.405, 0.31, 0.475, 0.365],
                                     [0.51, 0.415, 0.315, 0.45, 0.37, 0.505]]
-    function summitY(i) { return height * heights[slots - 1][i] }
+    function summitY(i) {
+        // Leave room for the two-line nameplate and the family caption.
+        return Math.max(form ? 164 : 146, height * heights[slots - 1][i])
+    }
 
     renderStrategy: Canvas.Threaded
     property bool rendered: false
     onPainted: rendered = true
     onPeaksChanged: requestPaint()
+    onFormChanged: requestPaint()
+    onTonesChanged: requestPaint()
     onWidthChanged: resize.restart()
     onHeightChanged: resize.restart()
     Timer { id: resize; interval: 80; onTriggered: sky.requestPaint() }
@@ -84,38 +91,73 @@ Canvas {
             glow(xs[i], ys[i]*h, 0.14*h, i < slots/2 ? "#4351cbb3" : "#527f89ff")
         }
 
-        // Two folded curtains. Individual shafts share a vanishing point,
-        // with narrow spectral fringes at the luminous lower edge.
+        // The portrait keeps the original teal-to-violet panorama. When
+        // filtered, blend the light between neighboring model markers.
+        const palette = (tones || []).map(hex => [1, 3, 5].map(offset =>
+            Math.pow(parseInt(hex.substr(offset, 2), 16) / 255, 2.6)))
+        function light(x, q) {
+            if (!palette.length) {
+                const v = Math.max(0, Math.min(1, (x/w-0.28)*1.65 + 0.09*Math.sin(q)))
+                return [(39+143*v)/255, (255-156*v)/255, (170+85*Math.sin(1.57*v))/255]
+            }
+            const p = Math.min(palette.length-1, Math.max(0, (x-xs[0])/step))
+            const a = palette[Math.floor(p)], b = palette[Math.ceil(p)]
+            const k = 0.5 - 0.5*Math.cos(Math.PI*(p-Math.floor(p)))
+            return a.map((c, i) => c + (b[i]-c)*k)
+        }
+        function lowerEdge(t, q, fold, layer) {
+            const arc = 0.48 + 0.84*(t-0.5)*(t-0.5)
+            switch (form) {
+            case "arc": case "beads": return arc + 0.009*fold
+            case "twin": return arc - 0.095*(1-layer)
+            case "wave": return 0.57 + 0.05*Math.sin(q*1.8) + 0.06*(1-layer)
+            case "curtain": return 0.6 + 0.07*Math.sin(q*1.45) + 0.045*fold
+            case "glow": return 0.73 + 0.014*fold
+            case "veil": return 0.63 + 0.04*Math.sin(q*0.6)
+            case "rays": return 0.62 + 0.02*fold
+            case "corona": return 0.56 + 0.08*Math.sin(2*q)
+            default: return 0.625 + 0.092*Math.cos(q+0.5*Math.sin(1.5*q)) + 0.028*fold + 0.04*(1-layer)
+            }
+        }
+        const soft = form === "veil" || form === "glow" || form === "patch"
         for (let layer = 0; layer < 2; ++layer) {
-            const p = layer ? 0 : 2.15
+            const p = layer || form === "wave" ? 0 : 2.15
             for (let x = -50; x < w+50; x += 1.4) {
                 const t = x / w, q = t*13 + p
                 const fold = Math.sin(2*q+Math.sin(q)) + 0.44*Math.sin(4*q+Math.cos(3*q))
-                const foot = 0.625 + 0.092*Math.cos(q+0.5*Math.sin(1.5*q)) + 0.028*fold + 0.04*(1-layer)
+                const foot = lowerEdge(t, q, fold, layer)
                 const top = ridge(x) - (layer ? 0.025 : 0.065) + 0.021*fold
-                const reach = Math.max(0.12, foot - top) * (0.94 + 0.15*rand())
-                const x0 = x + (t-0.47)*w*0.106 + 0.008*w*fold, y0 = foot*h
+                const reach = form === "corona" ? foot-0.23
+                    : Math.max(0.12, foot - top) * (0.94 + 0.15*rand())
+                const x0 = form === "rays" ? x : x + (t-0.47)*w*0.106 + 0.008*w*fold
+                const y0 = foot*h
                 const y1 = (foot-reach)*h
-                const v = Math.max(0, Math.min(1, (t-0.28)*1.65 + 0.09*Math.sin(q)))
-                const r = 39 + 143*v, green = 255 - 156*v, b = 170 + 85*Math.sin(1.57*v)
+                const [r, green, b] = light(x, q)
                 const grad = g.createLinearGradient(0, y1-0.1*h, 0, y0+0.07*h)
                 const line = reach / (reach + 0.17)
                 const end = (reach+0.10)/(reach+0.17)
                 grad.addColorStop(0, "transparent")
                 grad.addColorStop(end-0.89*line, Qt.rgba(0.32,0.48,0.99,0.12))
-                grad.addColorStop(end-0.48*line, Qt.rgba(r/255,green/255,b/255,0.52))
-                grad.addColorStop(end-0.045*line, Qt.rgba(r/255,green/255,b/255,0.92))
-                grad.addColorStop(end, Qt.rgba((r+35)/255,Math.min(1,(green+35)/255),0.98,1))
-                grad.addColorStop(end+0.025, Qt.rgba(r/255,green/255,b/255,0.34))
+                grad.addColorStop(end-0.48*line, Qt.rgba(r,green,b,0.52))
+                grad.addColorStop(end-0.045*line, Qt.rgba(r,green,b,0.92))
+                grad.addColorStop(end, Qt.rgba(Math.min(1,r+0.14),Math.min(1,green+0.14),
+                                               palette.length ? Math.min(1,b+0.18) : 0.98,1))
+                grad.addColorStop(end+0.025, Qt.rgba(r,green,b,0.34))
                 grad.addColorStop(1, "transparent")
                 g.strokeStyle = grad
-                g.globalAlpha = (layer ? 0.27 : 0.11) * (0.50 + 0.50*rand()) * (0.78+0.22*Math.cos(5*q))
-                g.lineWidth = 4.1
+                let alpha = (layer ? 0.27 : 0.11) * (0.50 + 0.50*rand()) * (0.78+0.22*Math.cos(5*q))
+                if (form === "twin" && !layer) alpha *= 1.9
+                if (form === "rays") alpha *= 0.16 + 2*Math.pow(Math.cos(5*q), 12)
+                if (form === "pulse" || form === "patch")
+                    alpha *= 0.08 + Math.pow(Math.cos(q + 0.4*Math.sin(q)), 4)
+                if (form === "corona") alpha *= 0.34 + 0.7*Math.pow(Math.cos(9*q), 8)
+                g.globalAlpha = soft ? alpha*0.29 : alpha
+                g.lineWidth = soft ? 13 : 4.1
                 g.beginPath()
                 g.moveTo(x0, y0 + 0.07*h)
-                g.lineTo(x, y1 - 0.10*h)
+                g.lineTo(form === "corona" ? w/2 : x, y1 - 0.10*h)
                 g.stroke()
-                if (layer && rand() > 0.58) {
+                if (layer && !soft && form !== "rays" && rand() > 0.58) {
                     g.globalAlpha = 0.08 + 0.25*rand()
                     g.lineWidth = 0.85
                     g.stroke()
@@ -123,10 +165,17 @@ Canvas {
             }
         }
         g.globalAlpha = 1
+        if (form === "beads") {
+            for (let x = 18; x < w; x += 32) {
+                const y = h*lowerEdge(x/w, 0, 0, 1)
+                glow(x, y, 13, "#bfcefffc")
+                glow(x, y, 4, "#ffffff")
+            }
+        }
         for (let i = 0; i < slots; ++i) {
             const x = xs[i], y = ys[i]*h
             const tail = g.createLinearGradient(x, y, x, y+0.28*h)
-            tail.addColorStop(0, "#bfe4fffa")
+            tail.addColorStop(0, tones[i] || "#bfe4fffa")
             tail.addColorStop(0.3, "#388ceafa")
             tail.addColorStop(1, "transparent")
             g.fillStyle = tail

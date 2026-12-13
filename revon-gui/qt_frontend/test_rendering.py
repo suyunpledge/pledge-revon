@@ -197,23 +197,21 @@ class RenderingTests(unittest.TestCase):
             return samples
         self.assertGreater(sum(c.green() - c.red() > 50 for c in band(10)), 20)
         self.assertGreater(sum(c.blue() - c.green() > 40 for c in band(62)), 20)
-        for width, height in [(1280, 860), (820, 620)]:
-            window.resize(width, height)
-            QTest.qWait(110)
-            names = set()
-            for _ in range(46):
-                names.add(gallery.property("selectedName"))
-                peaks = sorted((c for c in gallery.childItems() if c.objectName().startswith("auroraPeak")),
-                               key=lambda c: c.x())
-                self.assertIn(gallery.property("selectedName"), [p.property("text") for p in peaks])
-                right = 0
-                for peak in peaks:
-                    self.assertGreaterEqual(peak.x(), right)
-                    self.assertGreaterEqual(peak.y(), 60)
-                    right = peak.x() + peak.width()
-                self.assertLessEqual(right, gallery.width())
-                QTest.keyClick(window, Qt.Key_Right)
-            self.assertEqual(len(names), 46)
+        portrait = gallery.findChild(QObject, "auroraPortrait")
+        note = gallery.findChild(QObject, "auroraNote")
+        self.assertTrue(portrait.isVisible())
+        self.assertFalse(note.isVisible())
+        names = {b.property("text") for b in portrait.childItems() if b.objectName().startswith("auroraBadge")}
+        self.assertEqual(len(names), 46)
+        all_names = set()
+        for _ in range(46):
+            QTest.keyClick(window, Qt.Key_Right)
+            self.assertTrue(note.isVisible())
+            all_names.add(gallery.property("selectedName"))
+        self.assertEqual(names, all_names)
+        QTest.keyClick(window, Qt.Key_Escape)
+        self.assertTrue(portrait.isVisible())
+        self.assertFalse(note.isVisible())
 
         def descendants(item):
             for child in item.childItems():
@@ -227,12 +225,28 @@ class RenderingTests(unittest.TestCase):
             QTest.qWait(30)
 
         families = set()
+        shapes = set()
         for index in range(1, 13):
             click(f"auroraFamily{index}")
+            self.assertFalse(portrait.isVisible())
+            shapes.add(sky.property("form"))
+            self.assertTrue(gallery.findChild(QObject, "auroraPhenomenon").property("text"))
             for _ in range(gallery.property("count")):
-                families.add(gallery.property("selectedName"))
+                selected = gallery.property("selectedName")
+                families.add(selected)
+                peaks = sorted((c for c in gallery.childItems() if c.objectName().startswith("auroraPeak")),
+                               key=lambda c: c.x())
+                self.assertIn(selected, [p.property("text") for p in peaks])
+                right = 0
+                for peak in peaks:
+                    self.assertGreaterEqual(peak.x(), right)
+                    self.assertGreaterEqual(peak.y(), 60)
+                    right = peak.x() + peak.width()
+                self.assertLessEqual(right, gallery.width())
                 QTest.keyClick(window, Qt.Key_Right)
         self.assertEqual(names, families)
+        self.assertEqual(len(shapes), 12)
+        self.assertNotIn("", shapes)
         click("auroraFamily5")
         click("auroraPeak1")
         self.assertEqual(gallery.property("selectedName"), "Kimi K3.1 Pro")
@@ -245,8 +259,103 @@ class RenderingTests(unittest.TestCase):
         self.assertEqual(gallery.property("count"), 0)
         click("auroraReset")
         self.assertEqual(gallery.property("count"), 46)
+        self.assertTrue(portrait.isVisible())
+        self.assertFalse(note.isVisible())
         click("auroraClose")
         until(lambda: window.findChild(QObject, "auroraGallery") is None)
+
+    def test_aurora_portrait_shows_all_models_with_individual_notes(self):
+        window = self.window
+        window.findChild(QObject, "auroraEntry").clicked.emit()
+        until(lambda: window.findChild(QObject, "auroraGallery") is not None)
+        gallery = window.findChild(QObject, "auroraGallery")
+        photo = gallery.findChild(QObject, "auroraPortrait")
+        note = gallery.findChild(QObject, "auroraNote")
+        title = note.findChild(QObject, "auroraModel")
+        story = note.findChild(QObject, "auroraStory")
+        alias = note.findChild(QObject, "auroraAlias")
+
+        def click(item):
+            point = item.mapToScene(QPointF(item.width()/2, item.height()/2)).toPoint()
+            QTest.mouseClick(window, Qt.LeftButton, pos=point)
+            QTest.qWait(5)
+
+        for width, height in [(1280, 860), (820, 620), (964, 708), (1029, 758), (1280, 620), (820, 860)]:
+            window.resize(width, height)
+            QTest.qWait(120)
+            badges = [c for c in photo.childItems() if c.objectName().startswith("auroraBadge")]
+            self.assertEqual(len(badges), 46)
+            boxes = []
+            for badge in badges:
+                self.assertTrue(badge.isVisible())
+                self.assertGreaterEqual(badge.height(), 24)
+                rect = badge.mapRectToItem(gallery, badge.boundingRect())
+                self.assertTrue(gallery.boundingRect().contains(rect))
+                self.assertGreaterEqual(rect.top(), 60)
+                self.assertLess(rect.bottom(), note.y())
+                self.assertFalse(any(rect.intersects(other) for other in boxes))
+                boxes.append(rect)
+                label = badge.findChild(QObject, "auroraBadgeLabel")
+                self.assertEqual(label.property("text"), badge.property("text"))
+                nickname = badge.findChild(QObject, "auroraBadgeAlias")
+                for line in (label, nickname):
+                    box = line.mapRectToItem(badge, line.boundingRect())
+                    self.assertGreaterEqual(box.top(), 1)
+                    self.assertLessEqual(box.bottom(), badge.height() - 1)
+                    self.assertLessEqual(box.right(), badge.width() - 3)
+                if (width, height) in [(1280, 860), (820, 620)]:
+                    click(badge)
+                    self.assertTrue(note.isVisible())
+                    self.assertTrue(badge.property("picked"))
+                    self.assertEqual(title.property("text"), badge.property("text"))
+                    self.assertEqual(alias.property("text"), nickname.property("text"))
+                    self.assertTrue(story.property("text"))
+                    self.assertEqual(story.property("text"), badge.property("record").toVariant()["story"][0])
+                    self.assertEqual(rect, badge.mapRectToItem(gallery, badge.boundingRect()))
+            if note.isVisible():
+                click(note.findChild(QObject, "auroraNoteClose"))
+                self.assertFalse(note.isVisible())
+                self.assertTrue(photo.isVisible())
+
+    def test_aurora_aliases_are_unique_searchable_and_color_filters_keep_identity(self):
+        self.window.resize(820, 620)
+        self.window.findChild(QObject, "auroraEntry").clicked.emit()
+        until(lambda: self.window.findChild(QObject, "auroraGallery") is not None)
+        gallery = self.window.findChild(QObject, "auroraGallery")
+        photo = gallery.findChild(QObject, "auroraPortrait")
+        search = gallery.findChild(QObject, "auroraSearch")
+        sky = gallery.findChild(QObject, "auroraSky")
+        records = [b.property("record").toVariant() for b in photo.childItems()
+                   if b.objectName().startswith("auroraBadge")]
+        self.assertEqual(len(records), 46)
+        for lang in (0, 1):
+            gallery.setProperty("english", bool(lang))
+            QTest.qWait(50)
+            self.assertEqual(len({m["alias"][lang] for m in records}), 46)
+            for m in records:
+                query = m["alias"][lang]
+                search.setProperty("text", query)
+                self.assertEqual(gallery.property("count"), 1, query)
+                self.assertEqual(gallery.property("selectedName"), m["name"])
+                self.assertEqual(gallery.property("selectedAlias"), query)
+            search.setProperty("text", "")
+            QTest.qWait(50)
+            seen = set()
+            for i in range(8):
+                hue = next(b for b in gallery.findChild(QObject, "auroraLegend").childItems()
+                           if b.objectName() == f"auroraHue{i}")
+                point = hue.mapToScene(QPointF(hue.width()/2, hue.height()/2)).toPoint()
+                QTest.mouseClick(self.window, Qt.LeftButton, pos=point)
+                QTest.qWait(35)
+                results = gallery.property("results").toVariant()
+                self.assertTrue(results)
+                self.assertEqual(len({m["hue"] for m in results}), 1)
+                self.assertEqual(len({m["family"] for m in results}), len(results))
+                self.assertEqual(sky.property("tones").toVariant()[0], results[0]["color"])
+                seen.update(m["name"] for m in results)
+                search.setProperty("text", "")
+                QTest.qWait(35)
+            self.assertEqual(seen, {m["name"] for m in records})
 
     def test_work_footer_stays_below_scrollable_content_and_keeps_permissions(self):
         window = self.window
