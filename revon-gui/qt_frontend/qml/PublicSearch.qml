@@ -120,7 +120,7 @@ Popup {
             delegate: GlassRow {
                 required property var modelData
                 material: panel.material; width: ListView.view.rowWidth
-                glyph: modelData.engine === "github" ? "code" : "globe"
+                glyph: modelData.engine === "github" ? "code" : "globe"; illustrated: true
                 text: modelData.title; detail: modelData.snippet || modelData.url
                 actionGlyph: "external-link"
                 onClicked: { workbench.openBrowser(modelData.url); panel.close() }

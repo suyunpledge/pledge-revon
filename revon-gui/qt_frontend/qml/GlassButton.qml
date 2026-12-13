@@ -5,6 +5,8 @@ AbstractButton {
     id: control
     required property var material
     property string glyph: ""
+    property bool illustrated: false
+    property bool compactContent: width > 0 && width < 80
     property bool selected: false
     property bool primary: false
     // Hero action in the aurora gradient (at most one or two per screen).
@@ -13,6 +15,9 @@ AbstractButton {
     property bool leftAligned: false
     property bool rail: false
     property bool quiet: false
+    // Toolbars supply a shared glass surface. Inlay their controls into it.
+    property bool sharedIndicator: false
+    property bool embedded: sharedIndicator
     property bool flat: false
     // Destructive/irreversible choice: danger-coloured text so it never reads as the default.
     property bool danger: false
@@ -20,29 +25,47 @@ AbstractButton {
     property real maximumTextWidth: -1
     property bool wrapLabel: false
     property real cornerRadius: 12
-    property color ink: brand ? "#ffffff" : primary ? Theme.accentInk : danger ? Theme.dangerText : selected ? Theme.textPrimary : "#dce3ec"
-    property color glyphInk: brand ? "#ffffff" : primary ? Theme.accentInk : danger ? Theme.danger : selected ? Theme.accent : ink
+    property color ink: brand ? "#ffffff" : primary ? Theme.accentInk : danger ? Theme.dangerText : selected || hovered ? Theme.textPrimary : Theme.textBody
+    property color glyphInk: brand || primary || danger ? ink : selected ? Theme.activeIcon : hovered ? Theme.textPrimary : Theme.iconInk
     implicitHeight: wrapLabel ? Math.max(36, contentRow.implicitHeight + 12) : 36
-    implicitWidth: Math.max(36, content.implicitWidth + 24)
+    implicitWidth: Math.max(36, content.implicitWidth + (embedded ? 18 : 24))
     hoverEnabled: true
     focusPolicy: Qt.StrongFocus
     opacity: enabled ? 1 : 0.42
     Accessible.name: text || tip
     Accessible.role: Accessible.Button
+    Accessible.selected: selected
     ToolTip.visible: hovered && tip.length > 0
     ToolTip.text: tip
     ToolTip.delay: 650
     background: Item {
-    GlassSurface {
+    Loader {
         anchors.fill: parent
-        material: control.material
-        flat: control.flat
+        active: !control.brand && !control.embedded
+        visible: !control.quiet || control.hovered || control.selected || control.primary || control.visualFocus
+        sourceComponent: GlassSurface {
+            material: control.material
+            flat: control.flat
+            radius: control.cornerRadius
+            tint: control.flat ? "#25292f" : control.primary ? Theme.accentTint : control.selected ? Theme.selectedTint : Theme.glassTint
+            emphasis: control.primary ? 1.15 : control.selected ? 1 : control.visualFocus ? 0.65 : 0
+            hoverAmount: control.hovered || control.down ? 1 : 0
+
+            pointer: hover.point.position
+        }
+    }
+    Rectangle {
+        readonly property bool highlighted: control.selected && !control.sharedIndicator
+        anchors.fill: parent
+        visible: control.embedded
         radius: control.cornerRadius
-        tint: control.flat ? "#25292f" : control.primary ? Theme.accentTint : control.selected ? Theme.selectedTint : Theme.glassTint
-        visible: !control.brand && (!control.quiet || control.hovered || control.selected || control.primary || control.visualFocus)
-        emphasis: control.primary ? 1.15 : control.selected ? 1 : control.visualFocus ? 0.65 : 0
-        hoverAmount: control.hovered || control.down ? 1 : 0
-        pointer: hover.point.position
+        color: highlighted ? "#72afff" : "#ffffff"
+        opacity: control.down ? 0.26 : highlighted ? 0.22 : control.hovered ? 0.10 : control.quiet ? 0 : 0.055
+        border.color: highlighted ? "#c9e3ff" : "transparent"
+        Behavior on opacity {
+            enabled: control.embedded && !control.material.reduced
+            NumberAnimation { duration: 110 }
+        }
     }
     // Primary actions get a solid fill on top of the glass so they win the
     // preattentive contest against every tinted secondary control.
@@ -59,9 +82,9 @@ AbstractButton {
     Rectangle {
         objectName: "brandGlow"
         visible: control.brand && control.enabled
-        anchors.fill: parent; anchors.margins: -4
-        radius: control.cornerRadius + 4
-        color: "transparent"; border.color: Theme.brandGlow; border.width: 4
+        anchors.fill: parent; anchors.margins: -2
+        radius: control.cornerRadius + 2
+        color: "transparent"; border.color: Theme.brandGlow; border.width: 2
         opacity: control.hovered ? 0.9 : 0.5
     }
     Rectangle {
@@ -98,7 +121,7 @@ AbstractButton {
     contentItem: Item {
         id: content
         readonly property bool hasIcon: control.glyph.length > 0 || control.icon.source.toString().length > 0
-        readonly property bool compact: control.width > 0 && control.width < 80 && control.text.length > 0 && hasIcon
+        readonly property bool compact: control.compactContent && control.text.length > 0 && hasIcon
         implicitWidth: contentRow.implicitWidth
         implicitHeight: 18
         Row {
@@ -118,10 +141,11 @@ AbstractButton {
         }
         Glyph {
             visible: !brandIcon.visible && control.glyph.length > 0
-            width: visible ? (content.compact ? 14 : 17) : 0; height: content.compact ? 14 : 17
+            width: visible ? (content.compact ? 15 : control.illustrated ? 20 : 18) : 0; height: width
             anchors.verticalCenter: parent.verticalCenter
             name: control.glyph; ink: control.glyphInk
-            glowing: control.selected || control.primary || control.brand
+            illustrated: control.illustrated
+            emphasized: control.selected || control.primary || control.brand || (control.illustrated && control.hovered)
         }
         Text {
             objectName: "glassButtonLabel"
@@ -131,7 +155,8 @@ AbstractButton {
             elide: control.wrapLabel ? Text.ElideNone : Text.ElideRight
             textFormat: Text.PlainText
             color: control.ink
-            font.pixelSize: content.compact ? 12 : 13
+            font.pixelSize: content.compact ? Theme.captionSize : control.brand ? Theme.itemSize : Theme.labelSize
+            font.weight: control.brand || control.sharedIndicator && control.selected ? Font.DemiBold : Font.Normal
             anchors.verticalCenter: parent.verticalCenter
         }
         }

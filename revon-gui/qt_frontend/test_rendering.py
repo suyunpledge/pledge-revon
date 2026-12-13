@@ -14,6 +14,7 @@ from PySide6.QtTest import QTest
 from .controller import ChatController
 from .workbench import WorkbenchController
 from ._test_app import APP, FONT
+from .test_backend import until
 ROOT = Path(__file__).parent
 
 
@@ -175,6 +176,145 @@ class RenderingTests(unittest.TestCase):
         type_keys(self.window, "123")
         self.assertEqual(self.controller.draft, "draft123")
 
+    def test_aurora_catalog_filter_navigation_and_compact_layout(self):
+        window = self.window
+        self.assertIsNone(window.findChild(QObject, "auroraGallery"))
+        window.findChild(QObject, "auroraEntry").clicked.emit()
+        until(lambda: window.findChild(QObject, "auroraGallery") is not None)
+        gallery = window.findChild(QObject, "auroraGallery")
+        self.assertEqual(gallery.property("count"), 46)
+        sky = gallery.findChild(QObject, "auroraSky")
+        until(lambda: sky.property("rendered"))
+        capture = window.grabWindow()
+        # A missing Canvas can still leave the labels and controls intact.
+        def band(start):
+            samples = []
+            for x in range(start, start + 25, 2):
+                for y in range(52, 74, 2):
+                    pt = sky.mapToScene(QPointF(sky.width()*x/100, sky.height()*y/100))
+                    samples.append(capture.pixelColor(round(pt.x()*capture.width()/window.width()),
+                                                      round(pt.y()*capture.height()/window.height())))
+            return samples
+        self.assertGreater(sum(c.green() - c.red() > 50 for c in band(10)), 20)
+        self.assertGreater(sum(c.blue() - c.green() > 40 for c in band(62)), 20)
+        for width, height in [(1280, 860), (820, 620)]:
+            window.resize(width, height)
+            QTest.qWait(110)
+            names = set()
+            for _ in range(46):
+                names.add(gallery.property("selectedName"))
+                peaks = sorted((c for c in gallery.childItems() if c.objectName().startswith("auroraPeak")),
+                               key=lambda c: c.x())
+                self.assertIn(gallery.property("selectedName"), [p.property("text") for p in peaks])
+                right = 0
+                for peak in peaks:
+                    self.assertGreaterEqual(peak.x(), right)
+                    self.assertGreaterEqual(peak.y(), 60)
+                    right = peak.x() + peak.width()
+                self.assertLessEqual(right, gallery.width())
+                QTest.keyClick(window, Qt.Key_Right)
+            self.assertEqual(len(names), 46)
+
+        def descendants(item):
+            for child in item.childItems():
+                yield child
+                yield from descendants(child)
+
+        def click(name):
+            item = next(c for c in descendants(gallery) if c.objectName() == name)
+            point = item.mapToScene(QPointF(item.width()/2, item.height()/2)).toPoint()
+            QTest.mouseClick(window, Qt.LeftButton, pos=point)
+            QTest.qWait(30)
+
+        families = set()
+        for index in range(1, 13):
+            click(f"auroraFamily{index}")
+            for _ in range(gallery.property("count")):
+                families.add(gallery.property("selectedName"))
+                QTest.keyClick(window, Qt.Key_Right)
+        self.assertEqual(names, families)
+        click("auroraFamily5")
+        click("auroraPeak1")
+        self.assertEqual(gallery.property("selectedName"), "Kimi K3.1 Pro")
+        self.assertEqual(gallery.findChild(QObject, "auroraRole").property("text"), "维护者补录")
+        QTest.keyClick(window, Qt.Key_F, Qt.ControlModifier)
+        type_keys(window, "seedcode")
+        self.assertEqual(gallery.property("count"), 1)
+        self.assertEqual(gallery.property("selectedName"), "Seed Code")
+        type_keys(window, "z")
+        self.assertEqual(gallery.property("count"), 0)
+        click("auroraReset")
+        self.assertEqual(gallery.property("count"), 46)
+        click("auroraClose")
+        until(lambda: window.findChild(QObject, "auroraGallery") is None)
+
+    def test_work_footer_stays_below_scrollable_content_and_keeps_permissions(self):
+        window = self.window
+        entry = window.findChild(QObject, "auroraEntry")
+        permission = window.findChild(QObject, "permissionButton")
+        navigation = window.findChild(QObject, "workToolsEntry")
+        popup = window.findChild(QObject, "permissionPopup")
+
+        def top(item):
+            return item.mapToScene(QPointF(0, 0)).y()
+
+        def click(item):
+            center = item.mapToScene(QPointF(item.width()/2, item.height()/2)).toPoint()
+            QTest.mouseClick(window, Qt.LeftButton, pos=center)
+            QTest.qWait(40)
+
+        for size in ((1280, 860), (820, 620)):
+            window.resize(*size)
+            QTest.qWait(100)
+            self.assertTrue(entry.isVisible())
+            self.assertEqual(entry.width(), permission.width())
+            self.assertLessEqual(top(entry) + entry.height(), top(permission))
+            self.assertLessEqual(top(permission) - top(entry) - entry.height(), 8)
+            for name in ("sessionList", "workNavigation"):
+                scroll = window.findChild(QObject, name)
+                self.assertTrue(scroll.isVisible())
+                self.assertLess(top(scroll) + scroll.height(), top(entry))
+                click(navigation)
+
+        for profile in ("manual", "full", "sandbox"):
+            click(permission)
+            self.assertTrue(popup.property("opened"))
+            self.assertLess(popup.property("y") + popup.property("height"), top(permission))
+            choices = popup.property("contentItem")
+            button = next(button for column in choices.childItems() for button in column.childItems()
+                          if button.objectName() == "permissionChoice_" + profile)
+            click(button)
+            self.assertEqual(permission.property("glyph"), profile)
+            click(entry)
+            self.assertTrue(window.findChild(QObject, "auroraPopup").property("opened"))
+            QTest.keyClick(window, Qt.Key_Escape)
+            self.assertEqual(self.workbench.permission, profile)
+
+    def test_aurora_escape_preserves_active_task_and_draft(self):
+        window = self.window
+        editor = window.findChild(QObject, "messageEditor")
+        editor.forceActiveFocus()
+        type_keys(window, "draft")
+        self.controller._busy = True
+        self.controller.changed.emit()
+        popup = window.findChild(QObject, "auroraPopup")
+        try:
+            QTest.keyClick(window, Qt.Key_K, Qt.ControlModifier)
+            until(lambda: window.findChild(QObject, "paletteField").hasActiveFocus())
+            type_keys(window, "aurora")
+            QTest.keyClick(window, Qt.Key_Return)
+            until(lambda: popup.property("opened"))
+            self.controller.setReduceMotion(True)
+            self.assertTrue(window.findChild(QObject, "auroraGallery").property("reduced"))
+            QTest.keyClick(window, Qt.Key_Escape)
+            until(lambda: not popup.property("visible"))
+            self.assertTrue(self.controller.busy)
+            self.assertTrue(editor.hasActiveFocus())
+            self.assertEqual(self.controller.draft, "draft")
+        finally:
+            self.controller._busy = False
+            self.controller.changed.emit()
+
     def test_quick_setup_restores_provider_and_selected_region(self):
         setup = self.workbench.onboarding
         setup._preferred_vendor = 'openrouter'
@@ -279,6 +419,44 @@ class RenderingTests(unittest.TestCase):
         self.assertLess(point.x() + send.width(), 820)
         self.assertGreater(composer.y(), 150)
         self.assertEqual(editor.property("text"), self.controller.draft)
+
+    def test_role_grid_and_side_panel_label_fit_at_each_breakpoint(self):
+        self.controller.newSession()
+        roles = self.window.findChild(QObject, "templatePicker")
+        button = self.window.findChild(QObject, "sidePanelEntry")
+        tools = self.window.findChild(QObject, "composerToolsViewport")
+        label = button.findChild(QObject, "glassButtonLabel")
+        for width in (820, 999, 1000, 1080, 1280):
+            self.window.resize(width, 720)
+            QTest.qWait(80)
+            self.assertTrue(roles.isVisible())
+            self.assertLessEqual(tools.property("contentWidth"), tools.width() + 1)
+            left = label.mapToItem(button, 0, 0).x()
+            self.assertGreaterEqual(left, 4)
+            self.assertLessEqual(left + label.width(), button.width() - 4)
+            chips = [child for child in roles.childItems() if child.objectName().startswith("templateChip_")]
+            self.assertGreater(len(chips), 1)
+            for chip in chips:
+                self.assertGreaterEqual(chip.x(), 0)
+                self.assertLessEqual(chip.x() + chip.width(), roles.width() + 1)
+                self.assertLessEqual(chip.y() + chip.height(), roles.height() + 1)
+        starters = self.window.findChild(QObject, "templateStarters")
+        action = next(child for child in starters.childItems() if child.property("text"))
+        action.clicked.emit()
+        self.assertEqual(self.controller.draft, action.property("text"))
+
+    def test_mode_group_uses_one_surface_and_tracks_the_selected_button(self):
+        group = self.window.findChild(QObject, "modeSegments")
+        mark = group.findChild(QObject, "modeIndicator")
+        self.assertEqual(len(group.findChildren(QObject, "glassShader")), 1)
+        for mode, width, reduced in (("Chat", 900, False), ("Work", 1280, True)):
+            self.controller.setReduceMotion(reduced)
+            self.window.resize(width, 750)
+            button = group.findChild(QObject, "select" + mode + "Mode")
+            button.clicked.emit()
+            until(lambda: button.property("selected") and mark.isVisible()
+                  and abs(mark.mapToItem(button, 0, 0).x()) < 0.5)
+            self.assertAlmostEqual(mark.width(), button.width(), delta=0.5)
 
     def test_gpu_shader_refracts_live_background_pixels(self):
         probe_engine = QQmlApplicationEngine()

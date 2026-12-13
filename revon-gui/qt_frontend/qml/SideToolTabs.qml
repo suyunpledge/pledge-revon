@@ -7,12 +7,12 @@ Row {
     spacing: 4
     Repeater {
         model: [{key: "browser", label: "浏览器", glyph: "globe"},
-                {key: "office", label: "办公", glyph: "panels-top-left"}].concat(
+                {key: "office", label: "办公", glyph: "office"}].concat(
                     workbench.previewFiles.length ? [{key: "preview", label: "预览", glyph: "eye"}] : [])
         GlassButton {
             required property var modelData
             objectName: "sideTool_" + modelData.key
-            material: tabs.material; quiet: true; height: 32
+            material: tabs.material; quiet: true; height: 32; illustrated: true
             glyph: modelData.glyph; text: tabs.parent.width < 365 && workbench.previewFiles.length ? "" : modelData.label
             selected: workbench.sideTool === modelData.key
             tip: modelData.key === "office" ? "内置办公：查看和编辑 Work 生成的文档、表格、演示" : modelData.label

@@ -6,6 +6,7 @@ AbstractButton {
     id: row
     required property var material
     property string glyph: "plug"
+    property bool illustrated: false
     property url iconUrl: ""
     property string detail: ""
     property string status: ""
@@ -22,6 +23,7 @@ AbstractButton {
         material: row.material; radius: 12; tint: "#53232f3b"
         emphasis: row.checked ? 0.55 : row.activeFocus ? 0.4 : 0
         hoverAmount: row.hovered ? 1 : 0; pointer: hoverPoint.point.position
+
     }
     HoverHandler { id: hoverPoint; cursorShape: Qt.PointingHandCursor }
     contentItem: RowLayout {
@@ -33,7 +35,11 @@ AbstractButton {
             sourceSize.width: 20 * Screen.devicePixelRatio; sourceSize.height: 20 * Screen.devicePixelRatio
             asynchronous: true
         }
-        Glyph { name: row.glyph; ink: row.glyphInk; visible: !brand.visible; Layout.preferredWidth: 20; Layout.preferredHeight: 18 }
+        Glyph {
+            name: row.glyph; ink: row.glyphInk; visible: !brand.visible
+            illustrated: row.illustrated; emphasized: row.illustrated && row.checked
+            Layout.preferredWidth: 20; Layout.preferredHeight: row.illustrated ? 20 : 18
+        }
         Text {
             objectName: "glassRowTitle"
             text: row.text.replace(/[\r\n\u2028\u2029]+/g, " ")

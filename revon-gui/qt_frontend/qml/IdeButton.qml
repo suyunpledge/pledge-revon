@@ -26,7 +26,7 @@ AbstractButton {
         implicitWidth: content.implicitWidth
         RowLayout {
             id: content; anchors.centerIn: parent; spacing: 6
-            Glyph { visible: !!control.glyph; name: control.glyph; ink: control.iconColor; glowing: control.selected; Layout.preferredWidth: 16; Layout.preferredHeight: 16 }
+            Glyph { visible: !!control.glyph; name: control.glyph; ink: control.iconColor; emphasized: control.selected; Layout.preferredWidth: 16; Layout.preferredHeight: 16 }
             Text { visible: !!control.text; text: control.text; color: "#d0d6de"; font.pixelSize: 12 }
         }
     }

@@ -20,7 +20,7 @@ Item {
     property string lastResult: ""
     property var pendingSelection: null
     property var cursorPositions: ({})
-    component PageButton: GlassButton { flat: page.ide }
+    component PageButton: GlassButton { flat: page.ide; illustrated: !page.ide }
     component PageSurface: GlassSurface { flat: page.ide }
     property var schema: []
     property var values: ({})
@@ -358,7 +358,14 @@ Item {
                             width: tree.rowWidth; material: page.material; text: modelData.title; glyph: modelData.directory ? "folder" : "file"
                             quiet: true; selected: page.editorPath.endsWith(modelData.id.replace(/\//g, "\\")) || page.editorPath.endsWith(modelData.id)
                             tip: modelData.title; enabled: !workbench.busy
-                            contentItem: Text { text: modelData.title; color: "#c7d0db"; font.pixelSize: 12; verticalAlignment: Text.AlignVCenter; elide: Text.ElideMiddle; leftPadding: 8 }
+                            contentItem: Text {
+                                text: modelData.title; textFormat: Text.PlainText; color: "#c7d0db"; font.pixelSize: 12
+                                verticalAlignment: Text.AlignVCenter; elide: Text.ElideMiddle; leftPadding: page.ide ? 8 : 32
+                                Glyph {
+                                    visible: !page.ide; illustrated: true; name: modelData.directory ? "folder" : "file"
+                                    x: 8; anchors.verticalCenter: parent.verticalCenter; width: 17; height: 17
+                                }
+                            }
                             onClicked: page.invoke("open", {id:modelData.id})
                         }
                     }
@@ -427,7 +434,7 @@ Item {
                                                         Glyph {
                                                             name: "file-code"; width: 14; height: 14
                                                             ink: page.fileIconColor(fileTab.modelData.name)
-                                                            glowing: fileTab.selected
+                                                            emphasized: fileTab.selected
                                                             anchors.verticalCenter: parent.verticalCenter
                                                         }
                                                         Text {

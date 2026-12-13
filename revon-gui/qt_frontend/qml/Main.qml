@@ -42,7 +42,7 @@ ApplicationWindow {
         if (chatVisible) Qt.callLater(focusWorkComposer)
     }
     function focusWorkComposer() {
-        if (chatVisible && !onboarding.opened && !localToolSetup.opened && !mediaModels.opened && !toolCatalog.opened && !modelEditor.opened && !decisionDialogs.opened) {
+        if (chatVisible && !aurora.visible && !onboarding.opened && !localToolSetup.opened && !mediaModels.opened && !toolCatalog.opened && !modelEditor.opened && !decisionDialogs.opened) {
             if (!active || !visible || visibility === Window.Minimized) {
                 composerFocusPending = true
                 return
@@ -434,38 +434,46 @@ ApplicationWindow {
             Column {
                 id: welcomeContent
                 width: welcome.width - welcome.ScrollBar.vertical.implicitWidth
-                spacing: 16
-                Item {
-                    width: 48; height: 48
-                    Canvas {
-                        id: brandHalo
-                        anchors.centerIn: parent; width: 112; height: 112
-                        property bool warm: !window.conversationOnly
-                        onWarmChanged: requestPaint()
-                        onPaint: {
-                            const ctx = getContext("2d")
-                            ctx.clearRect(0, 0, width, height)
-                            const g = ctx.createRadialGradient(width / 2, height / 2, 4, width / 2, height / 2, width / 2)
-                            const rgb = warm ? "232, 157, 90" : "91, 155, 248"
-                            g.addColorStop(0.0, `rgba(${rgb}, 0.28)`)
-                            g.addColorStop(0.45, `rgba(${rgb}, 0.10)`)
-                            g.addColorStop(1.0, `rgba(${rgb}, 0.0)`)
-                            ctx.fillStyle = g
-                            ctx.fillRect(0, 0, width, height)
+                spacing: 14
+                RowLayout {
+                    width: parent.width; spacing: 14
+                    Image {
+                        Layout.preferredWidth: 45; Layout.preferredHeight: 45
+                        source: brandUrl; smooth: true; mipmap: true
+                    }
+                    ColumnLayout {
+                        Layout.fillWidth: true; spacing: 3
+                        Text {
+                            text: window.conversationOnly ? "今天想聊些什么？" : "今天想完成什么？"
+                            color: Theme.textPrimary; font.pixelSize: Theme.displaySize; font.weight: Font.DemiBold
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            text: window.conversationOnly ? "可以使用已连接且获准的 MCP。需要实际操作时，AI 可切换到 Work。" : "描述目标，或添加文件开始。"
+                            color: Theme.textSecondary; font.pixelSize: Theme.itemSize; wrapMode: Text.Wrap
                         }
                     }
-                    Image { anchors.centerIn: parent; source: brandUrl; width: 42; height: 42; smooth: true }
                 }
-                Text { text: window.conversationOnly ? "今天想聊些什么？" : "今天想完成什么？"; color: "#f0f1f3"; font.pixelSize: 30; font.weight: Font.DemiBold }
-                Text { text: window.conversationOnly ? "可以使用已连接且获准的 MCP。需要实际操作时，AI 可切换到 Work。" : "描述目标，带上上下文，让想法成为下一步。"; color: "#9fa8b4"; font.pixelSize: 15; wrapMode: Text.Wrap; width: parent.width }
-                Item { width: 1; height: 4 }
-                Text { text: "选择角色"; color: Theme.textMuted; font.pixelSize: 12 }
-                // 角色模板：一键换成预设角色（指引、工具、权限上限、步数预算都随之切换）。
-                Flow {
-                    objectName: "templatePicker"
-                    width: parent.width; spacing: 8
+                RowLayout {
+                    width: parent.width
+                    Text { text: "选择角色"; color: Theme.textSecondary; font.pixelSize: Theme.labelSize; font.weight: Font.DemiBold }
+                    Item { Layout.fillWidth: true }
                     GlassButton {
-                        material: window.material; glyph: "bot"; text: "通用"; height: 34
+                        material: window.material; glyph: "sliders-horizontal"; illustrated: true; text: "管理"; quiet: true
+                        Layout.preferredHeight: 30
+                        tip: "复制并自定义角色"; onClicked: rolePicker.open()
+                    }
+                }
+                GridLayout {
+                    id: roles
+                    objectName: "templatePicker"
+                    width: parent.width; columnSpacing: 8; rowSpacing: 8
+                    columns: Math.max(1, Math.min(4, Math.floor((width + columnSpacing) / 160)))
+                    readonly property real cell: (width - (columns - 1) * columnSpacing) / columns
+                    GlassButton {
+                        material: window.material; glyph: "bot"; illustrated: true; text: "通用"
+                        Layout.fillWidth: true; Layout.preferredWidth: Math.floor(roles.cell); Layout.preferredHeight: 38
+                        embedded: true; leftAligned: true
                         selected: controller.templates.activeId === ""; enabled: !controller.busy
                         onClicked: controller.templates.select("")
                     }
@@ -474,30 +482,36 @@ ApplicationWindow {
                         GlassButton {
                             required property var modelData
                             objectName: "templateChip_" + modelData.id
-                            material: window.material; glyph: modelData.icon; text: modelData.name; height: 34
-                            selected: modelData.active; enabled: !controller.busy; tip: modelData.description
+                            material: window.material; glyph: modelData.icon; illustrated: true; text: modelData.name
+                            Layout.fillWidth: true; Layout.preferredWidth: Math.floor(roles.cell); Layout.preferredHeight: 38
+                            embedded: true; leftAligned: true; maximumTextWidth: roles.cell - 50
+                            selected: modelData.active; enabled: !controller.busy
+                            tip: modelData.name + "  " + modelData.description
                             onClicked: controller.templates.select(modelData.id)
                         }
                     }
-                    GlassButton {
-                        material: window.material; glyph: "sliders-horizontal"; text: "管理"; quiet: true; height: 34
-                        tip: "复制并自定义角色"; onClicked: rolePicker.open()
-                    }
                 }
                 Text {
-                    text: controller.templates.activeDescription; color: "#a9b4c1"; font.pixelSize: 13
+                    text: controller.templates.activeDescription; color: Theme.textSecondary; font.pixelSize: Theme.itemSize
+                    visible: text.length > 0
                     wrapMode: Text.Wrap; width: parent.width
                 }
-                Flow {
+                GridLayout {
+                    id: starters
                     objectName: "templateStarters"
                     visible: controller.templates.activeStarters.length > 0
-                    width: parent.width; spacing: 6
+                    width: parent.width; columnSpacing: 8; rowSpacing: 5
+                    columns: width >= 540 ? 2 : 1
+                    readonly property real cell: (width - (columns - 1) * columnSpacing) / columns
                     Repeater {
                         model: controller.templates.activeStarters
                         GlassButton {
                             required property string modelData
-                            material: window.material; glyph: "sparkles"; text: modelData; quiet: true; height: 32
-                            tip: "填入输入框"; onClicked: controller.templates.useStarter(modelData)
+                            material: window.material; glyph: "sparkles"; illustrated: true; text: modelData
+                            Layout.fillWidth: true; Layout.preferredWidth: Math.floor(starters.cell); Layout.preferredHeight: 32
+                            quiet: true; embedded: true; leftAligned: true
+                            glyphInk: Theme.activeIcon; maximumTextWidth: starters.cell - 50
+                            tip: modelData; onClicked: controller.templates.useStarter(modelData)
                         }
                     }
                 }
@@ -547,13 +561,13 @@ ApplicationWindow {
 
     Row {
         visible: !window.codingVisible; x: 22; y: 23; spacing: 10
-        Image { width: 27; height: 27; source: brandUrl; smooth: true }
-        Text { text: "revon"; color: "#f2f3f5"; font.pixelSize: 21; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter }
+        Image { width: 29; height: 29; source: brandUrl; smooth: true; mipmap: true }
+        Text { text: "Revon"; color: Theme.textPrimary; font.pixelSize: 21; font.weight: Font.DemiBold; font.letterSpacing: -0.45; anchors.verticalCenter: parent.verticalCenter }
     }
     GlassButton {
         visible: !window.codingVisible && !workbench.navigationOpen
         material: window.material; x: 18; y: 184; width: window.sideWidth - 36; height: 42
-        glyph: "square-pen"; text: window.label("新建对话", "New chat"); brand: true; enabled: !controller.changeReview.busy
+        glyph: "square-pen"; illustrated: true; text: window.label("新建对话", "New chat"); brand: true; enabled: !controller.changeReview.busy
         onClicked: { workbench.navigate("chat"); controller.newSession() }
     }
     TextField {
@@ -561,17 +575,18 @@ ApplicationWindow {
         visible: !window.codingVisible && !workbench.navigationOpen
         x: 18; y: 238; width: window.sideWidth - 36; height: 36
         placeholderText: window.label("搜索对话", "Search chats"); placeholderTextColor: Theme.textMuted
-        color: Theme.textPrimary; leftPadding: 34; rightPadding: 10
+        color: Theme.textPrimary; font.pixelSize: Theme.labelSize; leftPadding: 36; rightPadding: 10
         onTextChanged: window.sessionQuery = text.toLowerCase()
         background: GlassSurface { material: window.material; radius: 11; emphasis: search.activeFocus ? 0.6 : 0; tint: "#18263140" }
-        Glyph { x: 11; anchors.verticalCenter: parent.verticalCenter; name: "search"; ink: search.activeFocus ? Theme.accent : Theme.textMuted; width: 15; height: 15 }
+        Glyph { x: 11; anchors.verticalCenter: parent.verticalCenter; name: "search"; illustrated: true; emphasized: search.activeFocus; width: 17; height: 17 }
     }
-    Text { visible: !window.codingVisible && !workbench.navigationOpen; x: 24; y: 298; text: window.label("最近对话", "Recent chats"); color: Theme.textMuted; font.pixelSize: Theme.captionSize }
+    Text { id: recentHeading; visible: !window.codingVisible && !workbench.navigationOpen; x: 24; y: sidebarFooter.compact ? 283 : 296; text: window.label("最近对话", "Recent chats"); color: Theme.textMuted; font.pixelSize: Theme.captionSize; font.weight: Font.DemiBold }
     AppListView {
         id: history
         visible: !window.codingVisible && !workbench.navigationOpen
         objectName: "sessionList"
-        x: 12; y: 324; width: window.sideWidth - 24; height: window.height - y - 163
+        x: 12; y: recentHeading.y + 28; width: window.sideWidth - 24
+        height: Math.max(0, sidebarFooter.y - y - sidebarFooter.gap)
         clip: true; spacing: 7
         model: controller.sessions
         delegate: AbstractButton {
@@ -632,10 +647,34 @@ ApplicationWindow {
         }
     }
     Column {
-        visible: !window.codingVisible; x: 18; y: window.height - 148; width: window.sideWidth - 36; spacing: 8
-        GlassButton { objectName: "permissionButton"; material: window.material; width: parent.width; glyph: "shield"; text: workbench.permissionLabel; leftAligned: true; tip: "切换执行权限"; enabled: !controller.busy && !workbench.busy && workbench.approvals.length === 0; onClicked: permissionPopup.open() }
-        GlassButton { material: window.material; width: parent.width; glyph: "panels-top-left"; text: "Agent 协作设置"; quiet: true; leftAligned: true; onClicked: workbench.navigate("agents") }
-        GlassButton { material: window.material; objectName: "connectionSettingsEntry"; width: parent.width; glyph: "settings-2"; text: window.label("桌面设置", "Desktop settings"); quiet: true; leftAligned: true; onClicked: settings.open() }
+        id: sidebarFooter
+        readonly property bool compact: window.height < 710
+        readonly property int gap: compact ? 8 : 14
+        visible: !window.codingVisible; x: 18; width: window.sideWidth - 36
+        anchors.bottom: parent.bottom; anchors.bottomMargin: compact ? 12 : 20
+        spacing: compact ? 4 : 8
+        GlassButton {
+            objectName: "auroraEntry"
+            material: window.material; width: parent.width; leftAligned: true; quiet: true
+            glyph: "aurora"; illustrated: true
+            text: window.label("极光域", "Aurora")
+            tip: window.label("探索参与 Revon 开发的模型", "Meet the models behind Revon")
+            onClicked: aurora.open()
+        }
+        GlassButton {
+            id: permissionButton
+            objectName: "permissionButton"; material: window.material; width: parent.width
+            illustrated: true; glyph: workbench.permission; text: workbench.permissionLabel
+            leftAligned: true; tip: "切换执行权限"; selected: permissionPopup.opened
+            enabled: !controller.busy && !workbench.busy && workbench.approvals.length === 0
+            onClicked: permissionPopup.open()
+            Glyph {
+                anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter
+                name: permissionPopup.opened ? "chevron-down" : "chevron-up"; width: 15; height: width
+            }
+        }
+        GlassButton { material: window.material; width: parent.width; illustrated: true; glyph: "network"; text: "Agent 协作设置"; quiet: true; leftAligned: true; onClicked: workbench.navigate("agents") }
+        GlassButton { material: window.material; objectName: "connectionSettingsEntry"; width: parent.width; illustrated: true; glyph: "settings-2"; text: window.label("桌面设置", "Desktop settings"); quiet: true; leftAligned: true; onClicked: settings.open() }
     }
     Text {
         objectName: "pageTitle"
@@ -647,16 +686,17 @@ ApplicationWindow {
     Rectangle { visible: window.chatVisible; x: window.sideWidth; y: 75; width: window.mainRight - x; height: 1; color: Theme.divider; opacity: messages.contentY > -messages.topMargin + 4 ? 1 : 0 }
     Row {
         visible: !window.codingVisible; x: window.mainRight - width - 20; y: 20; spacing: 8
-        GlassButton { objectName: "quickSetupToolbar"; visible: workbench.page === "config"; material: window.material; glyph: "plug"; text: window.label("一键配置", "Quick setup"); onClicked: onboarding.showSetup() }
-        GlassButton { objectName: "manageModelsToolbar"; visible: workbench.page === "config"; material: window.material; glyph: "settings-2"; text: "管理模型"; onClicked: window.openModelEditor("") }
-        GlassButton { objectName: "mediaModelsToolbar"; visible: workbench.page === "config"; material: window.material; glyph: "image"; text: window.label("图片与视频", "Image and video"); onClicked: mediaModels.showSettings() }
-        GlassButton { visible: workbench.page === "config" && setup.developer; material: window.material; glyph: "box"; text: "模型厂商"; onClicked: workbench.showProviderCatalog("") }
+        GlassButton { objectName: "quickSetupToolbar"; visible: workbench.page === "config"; material: window.material; glyph: "plug"; illustrated: true; text: window.label("一键配置", "Quick setup"); onClicked: onboarding.showSetup() }
+        GlassButton { objectName: "manageModelsToolbar"; visible: workbench.page === "config"; material: window.material; glyph: "settings-2"; illustrated: true; text: "管理模型"; onClicked: window.openModelEditor("") }
+        GlassButton { objectName: "mediaModelsToolbar"; visible: workbench.page === "config"; material: window.material; glyph: "image"; illustrated: true; text: window.label("图片与视频", "Image and video"); onClicked: mediaModels.showSettings() }
+        GlassButton { visible: workbench.page === "config" && setup.developer; material: window.material; glyph: "box"; illustrated: true; text: "模型厂商"; onClicked: workbench.showProviderCatalog("") }
         GlassButton { visible: workbench.page === "connector_accounts"; material: window.material; glyph: "chevron-left"; text: "MCP 接口"; onClicked: workbench.navigate("connectors") }
-        GlassButton { visible: workbench.page === "tools"; material: window.material; glyph: "book-open-check"; text: window.label("技能", "Skills"); onClicked: skillsDialog.open() }
-        GlassButton { visible: workbench.page === "tools"; material: window.material; glyph: "blocks"; text: "Work 工具"; onClicked: toolCatalog.open() }
-        GlassButton { visible: window.chatVisible; material: window.material; glyph: "pencil"; quiet: true; tip: "重命名对话"; onClicked: { renameField.text = controller.title; renamePopup.open() } }
+        GlassButton { visible: workbench.page === "tools"; material: window.material; glyph: "book-open-check"; illustrated: true; text: window.label("技能", "Skills"); onClicked: skillsDialog.open() }
+        GlassButton { visible: workbench.page === "tools"; material: window.material; glyph: "blocks"; illustrated: true; text: "Work 工具"; onClicked: toolCatalog.open() }
+        GlassButton { visible: window.chatVisible; material: window.material; glyph: "pencil"; illustrated: true; quiet: true; tip: "重命名对话"; onClicked: { renameField.text = controller.title; renamePopup.open() } }
         GlassButton {
             objectName: "filesToggle"; material: window.material
+            illustrated: workbench.page !== "files"
             glyph: workbench.page === "files" ? "chevron-left" : "folder-open"
             text: workbench.page === "files" ? "收起文件" : "展开文件"
             quiet: workbench.page !== "files"; onClicked: workbench.toggleFiles()
@@ -755,11 +795,13 @@ ApplicationWindow {
                     RowLayout {
                         id: composerTools; spacing: 6
                         width: Math.max(implicitWidth, toolsViewport.width)
+                        readonly property bool compact: toolsViewport.width < 580
                         readonly property bool roomy: toolsViewport.width > 680
                         GlassButton {
                             id: modelButton
+                            embedded: true
                             objectName: "modelButton"
-                            material: window.material; glyph: "box"
+                            material: window.material; glyph: "box"; illustrated: true
                             readonly property string providerName: controller.routeProviders[controller.model] || ""
                             icon.source: window.modelIcon(controller.model)
                             text: window.modelTitle(controller.model)
@@ -773,9 +815,12 @@ ApplicationWindow {
                         }
                         GlassButton {
                             id: effortButton
+                            embedded: true
                             objectName: "effortButton"
-                            material: window.material; glyph: "gauge"
-                            text: (window.columnWidth > 520 ? "思考 · " : "") + controller.effectiveReasoningLabel
+                            material: window.material; glyph: contemplating ? "contemplate" : "gauge"
+                            illustrated: contemplating || (controller.reasoningSupported && controller.effectiveReasoning !== "off")
+                            text: (composerTools.compact ? "" : "思考 · ") + controller.effectiveReasoningLabel
+                            Accessible.name: "思考强度 · " + controller.effectiveReasoningLabel
                             selected: effortPicker.opened
                             readonly property bool contemplating: controller.effectiveReasoning === "contemplate"
                             ink: controller.reasoningSupported || contemplating ? "#dce3ec" : Theme.textMuted
@@ -786,38 +831,44 @@ ApplicationWindow {
                         }
                         GlassButton {
                             id: roleButton
+                            embedded: true
                             objectName: "templateButton"
-                            material: window.material; glyph: controller.templates.activeIcon
-                            text: window.columnWidth > 600 ? controller.templates.activeName : ""
+                            material: window.material; glyph: controller.templates.activeIcon; illustrated: true
+                            text: composerTools.compact ? "" : controller.templates.activeName
+                            maximumTextWidth: 112
                             selected: controller.templates.activeId !== ""
                             enabled: !controller.busy; tip: "当前角色：" + controller.templates.activeName + "（点击切换）"
                             onClicked: rolePicker.open()
                         }
                         GlassButton {
                             id: optionsButton
-                            material: window.material; glyph: "list-checks"; text: window.columnWidth > 600 ? "规划" : ""
+                            embedded: true
+                            material: window.material; glyph: "list-checks"; illustrated: true; text: composerTools.compact ? "" : "规划"
                             selected: options.opened; tip: "任务决策、事前规划与外观"; onClicked: options.open()
                         }
                         Item { Layout.fillWidth: true }
-                        GlassButton { objectName: "attachButton"; material: window.material; glyph: "paperclip"; quiet: true; tip: "添加文本附件"; enabled: !controller.busy; onClicked: files.open() }
+                        GlassButton { objectName: "attachButton"; embedded: true; material: window.material; glyph: "paperclip"; illustrated: true; quiet: true; tip: "添加文本附件"; enabled: !controller.busy; onClicked: files.open() }
                         GlassButton {
                             objectName: "publicSearchButton"
+                            embedded: true
                             visible: !window.conversationOnly
-                            material: window.material; glyph: "search"; quiet: true
+                            material: window.material; glyph: "search"; illustrated: true; quiet: true
                             text: composerTools.roomy ? "搜索" : ""
                             tip: "联网搜索"; onClicked: searchPanel.open()
                         }
                         GlassButton {
                             objectName: "workToolCatalogButton"
-                            material: window.material; glyph: "wrench"; quiet: true
+                            embedded: true
+                            material: window.material; glyph: "wrench"; illustrated: true; quiet: true
                             text: composerTools.roomy ? "工具" : ""
                             tip: controller.toolSettings.enabled ? "管理当前模式的工具" : "工具调用已关闭"
                             onClicked: toolCatalog.open()
                         }
                         GlassButton {
                             objectName: "chatMcpButton"
+                            embedded: true
                             visible: window.conversationOnly
-                            material: window.material; glyph: "plug"; text: "MCP"; quiet: true
+                            material: window.material; glyph: "plug"; illustrated: true; text: "MCP"; quiet: true
                             tip: "管理 Chat 可用的远程 MCP"; onClicked: workbench.navigate("connectors")
                         }
                     }
@@ -919,7 +970,7 @@ ApplicationWindow {
                 delegate: GlassRow {
                     required property string modelData
                     material: window.material; width: modelList.rowWidth; height: 36; padding: 7
-                    text: window.modelTitle(modelData); glyph: "box"; checked: controller.model === modelData
+                    text: window.modelTitle(modelData); glyph: "box"; illustrated: true; checked: controller.model === modelData
                     iconUrl: window.modelIcon(modelData)
                     status: controller.routeProviders[modelData] || ""
                     ToolTip.visible: hovered; ToolTip.delay: 650
@@ -933,7 +984,7 @@ ApplicationWindow {
                 width: parent.width; spacing: 6
                 GlassButton {
                     objectName: "manageModelsButton"
-                    width: (parent.width - 6) / 2; material: window.material; glyph: "settings-2"; text: "管理模型"; quiet: true
+                    width: (parent.width - 6) / 2; material: window.material; glyph: "settings-2"; illustrated: true; text: "管理模型"; quiet: true
                     enabled: !controller.isDemo
                     onClicked: { modelMenu.close(); window.openModelEditor("") }
                 }
@@ -1169,7 +1220,15 @@ ApplicationWindow {
                 id: settingsFields
                 width: settingsScroll.availableWidth
                 spacing: 10
-                Text { text: window.label("桌面设置", "Desktop settings"); color: Theme.textPrimary; font.pixelSize: 20; font.weight: Font.DemiBold; bottomPadding: 4 }
+                RowLayout {
+                    width: parent.width
+                    Text { Layout.fillWidth: true; text: window.label("桌面设置", "Desktop settings"); color: Theme.textPrimary; font.pixelSize: 20; font.weight: Font.DemiBold }
+                    GlassButton {
+                        objectName: "settingsAuroraEntry"
+                        material: window.material; glyph: "aurora"; illustrated: true; text: window.label("极光域", "Aurora")
+                        onClicked: { settings.close(); aurora.open() }
+                    }
+                }
                 Text { objectName: "settingsGroupConnection"; text: "连接"; color: Theme.textMuted; font.pixelSize: Theme.captionSize; font.weight: Font.DemiBold }
                 Row {
                     width: parent.width; spacing: 8
@@ -1202,6 +1261,25 @@ ApplicationWindow {
                     Text { width: parent.width - fullBench.width; anchors.verticalCenter: parent.verticalCenter; text: gpuEnabled ? "GPU 渲染 · 原生文本输入" : "兼容渲染 · 玻璃光学效果不可用"; color: Theme.textMuted; font.pixelSize: Theme.captionSize; elide: Text.ElideRight }
                     GlassButton { id: fullBench; material: window.material; text: "打开完整工作台"; glyph: "panels-top-left"; quiet: true; onClicked: controller.openWorkbench("config") }
                 }
+            }
+        }
+    }
+    Popup {
+        id: aurora
+        objectName: "auroraPopup"
+        parent: Overlay.overlay; anchors.centerIn: parent
+        width: Math.min(1160, window.width - 44); height: Math.min(790, window.height - 48)
+        modal: true; focus: true; padding: 0
+        onClosed: if (window.chatVisible && !approvalCard.visible) window.focusWorkComposer()
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        Overlay.modal: Rectangle { color: "#b8040911" }
+        background: Rectangle { color: "#080f1e"; radius: 22 }
+        contentItem: Loader {
+            active: aurora.visible
+            focus: true
+            sourceComponent: AuroraGallery {
+                english: window.english; reduced: controller.reduceMotion
+                onDismiss: aurora.close()
             }
         }
     }
@@ -1391,40 +1469,78 @@ ApplicationWindow {
         Item {
             objectName: "modeSegments"
             width: parent.width; height: 42
-            GlassSurface { anchors.fill: parent; material: window.material; radius: 14; tint: Theme.glassTint; emphasis: 0.15 }
-        Row {
-            id: modeBar
-            anchors.fill: parent; anchors.margins: 3; spacing: 2
-            readonly property real buttonWidth: setup.developer ? (width - 2 * spacing) / 3 : (width - spacing) / 2
-            GlassButton {
-                objectName: "selectChatMode"; material: window.material; width: modeBar.buttonWidth; height: 36; quiet: true; cornerRadius: 11
-                glyph: modeBar.buttonWidth >= 68 ? "message-square" : ""; text: "Chat"; selected: window.chatVisible && window.conversationOnly
-                tip: "普通对话及 MCP"; enabled: !controller.busy
-                onClicked: { controller.setConversationMode("chat"); workbench.navigate("chat"); window.focusWorkComposer() }
+            GlassSurface {
+                anchors.fill: parent; material: window.material; radius: 14; emphasis: 0.15
+                hoverAmount: modeHover.hovered ? 1 : 0; pointer: modeHover.point.position
             }
-            GlassButton {
-                objectName: "selectWorkMode"; material: window.material; width: modeBar.buttonWidth; height: 36; quiet: true; cornerRadius: 11
-                glyph: modeBar.buttonWidth >= 68 ? "wrench" : ""; text: "Work"; selected: window.chatVisible && !window.conversationOnly
-                tip: "执行任务与使用工具"; enabled: !controller.busy
-                onClicked: { controller.setConversationMode("work"); workbench.navigate("chat"); window.focusWorkComposer() }
+            HoverHandler { id: modeHover }
+            // One moving inlay for the group. Only the selection animates on a mode switch.
+            Rectangle {
+                objectName: "modeIndicator"
+                visible: window.chatVisible
+                property real progress: window.conversationOnly ? 0 : 1
+                Behavior on progress {
+                    enabled: !window.material.reduced
+                    NumberAnimation { duration: 200; easing.type: Easing.InOutCubic }
+                }
+                readonly property real stretch: 24 * progress * (1 - progress)
+                x: modeBar.x + chatMode.x + (workMode.x - chatMode.x) * progress - stretch / 2
+                y: modeBar.y
+                width: modeBar.buttonWidth + stretch; height: modeBar.height; radius: 11
+                border.color: "#628fcaff"
+                gradient: Gradient {
+                    GradientStop { position: 0; color: window.material.solid ? "#36567a" : "#555da1f2" }
+                    GradientStop { position: 1; color: window.material.solid ? "#284866" : "#295a99e4" }
+                }
             }
-            GlassButton { material: window.material; width: modeBar.buttonWidth; height: 36; quiet: true; cornerRadius: 11; glyph: modeBar.buttonWidth >= 68 ? "code" : ""; text: "Code"; visible: setup.developer; selected: window.codingVisible; onClicked: workbench.navigate("development") }
-        }
+            Row {
+                id: modeBar
+                anchors.fill: parent; anchors.margins: 3; spacing: 2
+                readonly property real buttonWidth: setup.developer ? (width - 2 * spacing) / 3 : (width - spacing) / 2
+                GlassButton {
+                    id: chatMode
+                    sharedIndicator: true
+                    objectName: "selectChatMode"; material: window.material; width: modeBar.buttonWidth; height: 36; quiet: true; cornerRadius: 11
+                    glyph: "message-square"; illustrated: true; text: "Chat"; selected: window.chatVisible && window.conversationOnly
+                    tip: "普通对话及 MCP"; enabled: !controller.busy
+                    onClicked: { controller.setConversationMode("chat"); workbench.navigate("chat"); window.focusWorkComposer() }
+                }
+                GlassButton {
+                    id: workMode
+                    sharedIndicator: true
+                    objectName: "selectWorkMode"; material: window.material; width: modeBar.buttonWidth; height: 36; quiet: true; cornerRadius: 11
+                    glyph: "briefcase-business"; illustrated: true; text: "Work"; selected: window.chatVisible && !window.conversationOnly
+                    tip: "执行任务与使用工具"; enabled: !controller.busy
+                    onClicked: { controller.setConversationMode("work"); workbench.navigate("chat"); window.focusWorkComposer() }
+                }
+                GlassButton {
+                    id: codeMode
+                    sharedIndicator: true
+                    material: window.material; width: modeBar.buttonWidth; height: 36; quiet: true; cornerRadius: 11
+                    glyph: "code"; illustrated: true; text: "Code"; visible: setup.developer
+                    selected: window.codingVisible; onClicked: workbench.navigate("development")
+                }
+            }
         }
         Row {
             spacing: 8
-            GlassButton { material: window.material; width: (parent.parent.width - 8) / 2; text: window.label("功能", "Tools"); glyph: "grid-2x2"; selected: workbench.navigationOpen; onClicked: workbench.toggleNavigation() }
+            GlassButton { id: toolsEntry; objectName: "workToolsEntry"; material: window.material; width: Math.round((parent.parent.width - 8) * 0.41); text: window.label("功能", "Tools"); glyph: "grid-2x2"; illustrated: true; selected: workbench.navigationOpen; onClicked: workbench.toggleNavigation() }
             GlassButton {
-                material: window.material; width: (parent.parent.width - 8) / 2
-                text: workbench.browserVisible ? "收起侧栏" : "浏览器 · 办公"
+                objectName: "sidePanelEntry"
+                compactContent: width < 116
+                material: window.material; width: parent.parent.width - parent.spacing - toolsEntry.width
+                text: workbench.browserVisible ? "收起侧栏" : "浏览器·办公"
                 glyph: workbench.browserVisible ? "chevron-right" : "globe"
+                illustrated: !workbench.browserVisible
                 selected: workbench.browserVisible; onClicked: workbench.toggleBrowser()
             }
         }
     }
     Flickable {
+        objectName: "workNavigation"
         visible: !window.codingVisible && workbench.navigationOpen
-        x: 18; y: 184; width: window.sideWidth - 36; height: window.height - y - 164
+        x: 18; y: 184; width: window.sideWidth - 36
+        height: Math.max(0, sidebarFooter.y - y - sidebarFooter.gap)
         contentHeight: navigation.height; clip: true; boundsBehavior: Flickable.StopAtBounds
         ScrollBar.vertical: AppScrollBar {}
         Column {
@@ -1433,7 +1549,7 @@ ApplicationWindow {
                 model: [
                     {key:"task", label:window.label("任务", "Tasks"), icon:"list-checks"},
                     {key:"files", label:window.label("文件与项目", "Files & projects"), icon:"folder"},
-                    {key:"office", label:window.label("办公", "Office"), icon:"briefcase-business"},
+                    {key:"office", label:window.label("办公", "Office"), icon:"office"},
                     {key:"search", label:window.label("联网搜索", "Web search"), icon:"search"},
                     {key:"skills", label:window.label("技能", "Skills"), icon:"book-open-check"},
                     {key:"tools", label:window.label("工具与插件", "Tools & plugins"), icon:"blocks"},
@@ -1449,7 +1565,7 @@ ApplicationWindow {
                 GlassButton {
                     required property var modelData
                     material: window.material; width: navigation.width
-                    text: modelData.label; glyph: modelData.icon; quiet: true
+                    text: modelData.label; glyph: modelData.icon; illustrated: true; quiet: true
                     leftAligned: true; rail: true; height: 40
                     selected: workbench.page === modelData.key
                     onClicked: {
@@ -1625,7 +1741,8 @@ ApplicationWindow {
     }
     Popup {
         id: permissionPopup; objectName: "permissionPopup"
-        parent: Overlay.overlay; x: 14; y: Math.max(80, window.height - height - 160)
+        parent: Overlay.overlay; x: 14
+        y: Math.max(12, (window.codingVisible ? window.height - 148 : sidebarFooter.y + permissionButton.y) - height - 10)
         width: window.sideWidth - 28; padding: 16; focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         background: GlassSurface { material: window.material; radius: 18; emphasis: 0.4 }
@@ -1634,7 +1751,13 @@ ApplicationWindow {
             Text { text: "运行权限"; color: "#ecf0f4"; font.pixelSize: 15; font.weight: Font.DemiBold }
             Repeater { model: [{key:"sandbox",label:"沙箱运行",hint:"工作区内读写，系统命令关闭"}, {key:"manual",label:"手动批准",hint:"每次工具执行前由你确认"}, {key:"full",label:"完全访问",hint:"不限工作区，保留工具拒绝规则"}]
                 Column { required property var modelData; width: parent.width; spacing: 6
-                    GlassButton { material: window.material; width: parent.width; text: modelData.label; selected: workbench.permission === modelData.key; enabled: !controller.busy && !workbench.busy && workbench.approvals.length === 0; onClicked: {workbench.setPermission(modelData.key); permissionPopup.close()} }
+                    GlassButton {
+                        objectName: "permissionChoice_" + modelData.key
+                        material: window.material; width: parent.width; text: modelData.label
+                        glyph: modelData.key; illustrated: true; selected: workbench.permission === modelData.key
+                        enabled: !controller.busy && !workbench.busy && workbench.approvals.length === 0
+                        onClicked: {workbench.setPermission(modelData.key); permissionPopup.close()}
+                    }
                     Text { width: parent.width; text: modelData.hint; wrapMode: Text.Wrap; color: Theme.textMuted; font.pixelSize: Theme.captionSize }
                 }
             }
@@ -1740,10 +1863,10 @@ ApplicationWindow {
             }
         }
     }
-    Shortcut { sequence: "Ctrl+N"; enabled: window.chatVisible && !decisionDialogs.opened && !reviseMessage.opened && !onboarding.opened; onActivated: controller.newSession() }
-    Shortcut { sequence: "Ctrl+K"; enabled: !decisionDialogs.opened && !reviseMessage.opened && !onboarding.opened && !commandPalette.opened; onActivated: window.openPalette("") }
-    Shortcut { sequence: "Ctrl+L"; enabled: !decisionDialogs.opened && !reviseMessage.opened && !onboarding.opened; onActivated: { if (!window.chatVisible) workbench.navigate("chat"); Qt.callLater(window.focusWorkComposer) } }
-    Shortcut { sequence: "Alt+Left"; enabled: !window.chatVisible && !decisionDialogs.opened && !onboarding.opened; onActivated: workbench.navigate("chat") }
+    Shortcut { sequence: "Ctrl+N"; enabled: !aurora.visible && window.chatVisible && !decisionDialogs.opened && !reviseMessage.opened && !onboarding.opened; onActivated: controller.newSession() }
+    Shortcut { sequence: "Ctrl+K"; enabled: !aurora.visible && !decisionDialogs.opened && !reviseMessage.opened && !onboarding.opened && !commandPalette.opened; onActivated: window.openPalette("") }
+    Shortcut { sequence: "Ctrl+L"; enabled: !aurora.visible && !decisionDialogs.opened && !reviseMessage.opened && !onboarding.opened; onActivated: { if (!window.chatVisible) workbench.navigate("chat"); Qt.callLater(window.focusWorkComposer) } }
+    Shortcut { sequence: "Alt+Left"; enabled: !aurora.visible && !window.chatVisible && !decisionDialogs.opened && !onboarding.opened; onActivated: workbench.navigate("chat") }
     CommandPalette {
         id: commandPalette
         parent: Overlay.overlay
@@ -1773,10 +1896,11 @@ ApplicationWindow {
         add("思考强度…", "命令", "gauge", () => effortPicker.open(), "effort reasoning /effort")
         add("切换角色…", "命令", "bot", () => rolePicker.open(), "role template /role")
         add("技能 · Skills", "页面", "book-open-check", () => skillsDialog.open(), "技能 skills")
+        add(window.label("极光域", "Aurora"), "页面", "aurora", () => aurora.open(), "极光域 贡献 模型 鸣谢 aurora credits contributors")
         add("管理模型", "命令", "settings-2", () => window.openModelEditor(""), "model edit key /models")
         add("添加模型", "命令", "plus", () => onboarding.showSetup(), "model add setup")
         add("切换到 Chat", "命令", "message-square", () => { controller.setConversationMode("chat"); workbench.navigate("chat") }, "mode chat")
-        add("切换到 Work", "命令", "wrench", () => { controller.setConversationMode("work"); workbench.navigate("chat") }, "mode work")
+        add("切换到 Work", "命令", "briefcase-business", () => { controller.setConversationMode("work"); workbench.navigate("chat") }, "mode work")
         add("壁纸", "命令", "image", () => wallpaperSettings.open(), "wallpaper background")
         add("桌面宠物…", "命令", "sparkles", () => petSettings.open(), "pet desktop 宠物")
         add(workbench.pets.enabled ? "隐藏桌面宠物" : "显示桌面宠物", "命令", "sparkles", () => workbench.pets.toggle(), "pet toggle show hide 宠物")
@@ -1789,7 +1913,7 @@ ApplicationWindow {
                        ["config", "模型与配置", "cpu"], ["agents", "Agents", "network"], ["knowledge", "知识库", "library-big"],
                        ["schedules", "定时任务", "calendar-clock"], ["connectors", "连接器", "cable"], ["preview", "代码预览", "file-code"],
                        ["computer", "电脑操作", "mouse-pointer-2"], ["development", "Coding", "code"], ["evolution", "演化", "sparkles"]]
-        if (!window.conversationOnly) pages.push(["office", "办公", "briefcase-business"])
+        if (!window.conversationOnly) pages.push(["office", "办公", "office"])
         for (const page of pages)
             if (setup.developer || (page[0] !== "development" && page[0] !== "evolution"))
                 add("打开 " + page[1], "页面", page[2], () => window.go(page[0]), page[0])
@@ -1809,7 +1933,7 @@ ApplicationWindow {
         }
         return out
     }
-    Shortcut { sequence: "Escape"; enabled: controller.busy && !decisionDialogs.opened && workbench.approvals.length === 0 && !options.opened && !settings.opened && !wallpaperSettings.opened && !petSettings.opened && !searchPanel.opened && !modelMenu.opened && !effortPicker.opened && !modelEditor.opened && !onboarding.opened && !localToolSetup.opened && !mediaModels.opened && !toolCatalog.opened && !skillsDialog.opened; onActivated: controller.stop() }
+    Shortcut { sequence: "Escape"; enabled: !aurora.visible && controller.busy && !decisionDialogs.opened && workbench.approvals.length === 0 && !options.opened && !settings.opened && !wallpaperSettings.opened && !petSettings.opened && !searchPanel.opened && !modelMenu.opened && !effortPicker.opened && !modelEditor.opened && !onboarding.opened && !localToolSetup.opened && !mediaModels.opened && !toolCatalog.opened && !skillsDialog.opened; onActivated: controller.stop() }
     Connections {
         target: controller
         function onDraftChanged() { if (editor.text !== controller.draft) editor.text = controller.draft }

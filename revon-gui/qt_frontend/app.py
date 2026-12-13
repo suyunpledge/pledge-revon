@@ -224,7 +224,15 @@ def main(argv=None):
         window.frameSwapped.connect(launch.markReady, Qt.ConnectionType.SingleShotConnection)
     if args.smoke:
         window.setFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
-        window.setPosition(-4000, -3000)
+        if sys.platform == 'win32' and args.page == 'aurora':
+            # D3D11 skips the threaded Canvas on a fully off-screen surface.
+            # Keep the surface exposed, invisible and transparent to input.
+            window.setFlag(Qt.WindowType.WindowTransparentForInput, True)
+            window.setFlag(Qt.WindowType.Tool, True)
+            window.setOpacity(0)
+            window.setPosition(app.primaryScreen().availableGeometry().topLeft())
+        else:
+            window.setPosition(-4000, -3000)
         window.show()
     app.aboutToQuit.connect(controller.shutdown)
     app.aboutToQuit.connect(workbench.shutdown)
@@ -242,7 +250,13 @@ def main(argv=None):
         open_requests.received.connect(open_requested)
         if args.paths:
             QTimer.singleShot(0, lambda: workbench.openPaths(args.paths))
-    if args.page != 'chat':
+    # Aurora is an overlay. Opening it must not navigate the workbench or
+    # start a page service in the isolated preview.
+    if args.page == 'aurora':
+        from PySide6.QtCore import QMetaObject, QObject
+        aurora = window.findChild(QObject, 'auroraPopup')
+        QTimer.singleShot(100, lambda: QMetaObject.invokeMethod(aurora, 'open'))
+    elif args.page != 'chat':
         QTimer.singleShot(100, lambda: workbench.navigate(args.page))
     if args.browser:
         QTimer.singleShot(150, lambda: workbench.openBrowser(args.browser))
@@ -257,7 +271,13 @@ def main(argv=None):
                     "qml_warnings": warnings, "render_messages": render_messages,
                     "workbench": {"page": workbench.page, "ready": workbench.nativePageReady,
                                   "error": workbench.error, "status": workbench.status}}
-            if args.page == 'connectors':
+            if args.page == 'aurora':
+                gallery = window.findChild(QObject, 'auroraGallery')
+                sky = window.findChild(QObject, 'auroraSky')
+                painted = bool(sky and sky.property('rendered'))
+                ready = bool(aurora.property('opened') and gallery and gallery.property('selectedName') and painted)
+                data["aurora"] = {"models": gallery.property('count') if gallery else 0, "painted": painted}
+            elif args.page == 'connectors':
                 ready = workbench.page == 'connectors' and workbench.mcp.loaded
             elif args.page == 'office':
                 ready = workbench.page == 'office' and window.property('officeReady')

@@ -71,7 +71,8 @@ Popup {
                 TapHandler { enabled: panel.changesAllowed; onTapped: { panel.service.select(entry.modelData.id); panel.close() } }
                 Glyph {
                     x: 18; anchors.verticalCenter: parent.verticalCenter; width: 22; height: 22
-                    name: entry.modelData.icon; ink: entry.modelData.active ? Theme.accent : Theme.textSecondary
+                    name: entry.modelData.icon; illustrated: true; emphasized: entry.modelData.active
+                    ink: entry.modelData.active ? Theme.accent : Theme.textSecondary
                 }
                 Column {
                     x: 56; anchors.verticalCenter: parent.verticalCenter; spacing: 5

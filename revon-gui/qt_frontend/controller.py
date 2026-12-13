@@ -1,7 +1,6 @@
 """Qt model/controller boundary; reuse revon's real transport and secret scope."""
 import copy
 from contextlib import contextmanager
-from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -19,6 +18,7 @@ from revon_client import ChatMessage, RevonGatewayClient, GenerationCancelled, M
 from interaction_model import ATTACHMENT_HEADER, MAX_CONTEXT_CHARS, compose_prompt, read_attachment
 from revon.secrets import redact
 from .conversation import preview_receipt
+from .appearance import glyph_source
 from .effort import LABELS as EFFORT_LABELS
 from .store import SessionStore
 from .tool_settings import WorkToolSettings
@@ -26,32 +26,6 @@ from .planning_settings import PlanningSettings, make_plan
 from phase_client import planning_selection
 from work_tools import completed_tool_checkpoint
 from revon.compat import desktop_config
-
-
-@lru_cache(maxsize=384)
-def glyph_source(name, color):
-    import base64
-    import re
-    if not re.fullmatch(r"[a-z0-9-]+", name) or not re.fullmatch(r"#[0-9a-fA-F]{6,8}", color):
-        return ""
-    lucide_dir = Path(__file__).resolve().parents[1] / "assets" / "ui" / "lucide"
-    path = lucide_dir / (name + ".svg")
-    if not path.is_file():
-        fallback = {
-            "pencil": "square-pen", "panel-right": "panels-top-left", "arrow-down": "chevron-down",
-            "code": "code-xml", "blocks": "puzzle", "grid-2x2": "layers", "list-checks": "clipboard-check",
-            "users": "user-round", "sparkles": "dna", "calendar-clock": "clock-3", "file-code": "file-text",
-            "refresh": "refresh-cw", "file": "file-text", "wrench": "sliders-horizontal",
-        }.get(name, name)
-        path = lucide_dir / (fallback + ".svg")
-    if not path.is_file():
-        path = path.with_name("info.svg")
-    try:
-        svg = path.read_text(encoding="utf-8").replace("currentColor", color)
-        svg = svg.replace('stroke-width="2"', 'stroke-width="1.75"')
-        return "data:image/svg+xml;base64," + base64.b64encode(svg.encode()).decode("ascii")
-    except OSError:
-        return ""
 
 
 class RowsModel(QAbstractListModel):
@@ -1523,8 +1497,10 @@ class ChatController(QObject):
             cursor.endEditBlock()
 
     @Slot(str, str, result=str)
-    def iconSource(self, name, color):
-        return glyph_source(name, color)
+    @Slot(str, str, int, bool, result=str)
+    @Slot(str, str, int, bool, bool, result=str)
+    def iconSource(self, name, color, size=18, emphasized=False, illustrated=False):
+        return glyph_source(name, color, size, emphasized, illustrated)
 
     @Slot(str)
     def openAttachment(self, reference):

@@ -15,7 +15,14 @@ QtObject {
     // band (~#24384a); dim is for decorative/disabled text only (>= 3:1).
     readonly property color textMuted: "#9eabbb"
     readonly property color textDim: "#8392a5"
+    readonly property color textBody: "#e0e7f1"
     readonly property int captionSize: 12
+    readonly property int labelSize: 13
+    readonly property int itemSize: 14
+    readonly property int titleSize: 17
+    readonly property int displaySize: 28
+    readonly property color iconInk: "#c1d0e4"
+    readonly property color activeIcon: "#92caff"
 
     // Brand & interactive accents (Sapphire Steel + revon Ember)
     readonly property color accent: "#5b9bf8"

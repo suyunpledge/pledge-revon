@@ -83,7 +83,7 @@ Popup {
                             id: entryLogo; anchors.fill: parent; source: entry.modelData.iconUrl || ""
                             fillMode: Image.PreserveAspectFit; visible: status === Image.Ready
                         }
-                        Glyph { anchors.fill: parent; visible: !entryLogo.visible; name: entry.modelData.icon || "sparkles"; ink: Theme.textSecondary }
+                        Glyph { anchors.fill: parent; visible: !entryLogo.visible; name: entry.modelData.icon || "sparkles"; illustrated: true; ink: Theme.textSecondary }
                     }
                     Text {
                         width: list.rowWidth - 190; elide: Text.ElideRight

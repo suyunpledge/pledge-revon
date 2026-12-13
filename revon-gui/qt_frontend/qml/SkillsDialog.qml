@@ -51,7 +51,7 @@ Popup {
             delegate: GlassRow {
                 required property var modelData
                 material: panel.material; width: list.rowWidth; height: 40
-                glyph: "book-open"; text: modelData.name; checked: panel.inspected === modelData.id
+                glyph: "book-open"; illustrated: true; text: modelData.name; checked: panel.inspected === modelData.id
                 status: panel.service.activeId === modelData.id ? "已选择" : modelData.source
                 actionGlyph: panel.service.activeId === modelData.id ? "check" : "chevron-right"
                 onClicked: panel.showSkill(modelData.id)
@@ -81,7 +81,7 @@ Popup {
         }
         RowLayout {
             Layout.fillWidth: true
-            GlassButton { material: panel.material; glyph: "blocks"; text: "插件市场"; quiet: true; onClicked: panel.managePlugins() }
+            GlassButton { material: panel.material; glyph: "blocks"; illustrated: true; text: "插件市场"; quiet: true; onClicked: panel.managePlugins() }
             Item { Layout.fillWidth: true }
             GlassButton {
                 material: panel.material; text: "清除选择"; quiet: true; enabled: !!panel.service.activeId
