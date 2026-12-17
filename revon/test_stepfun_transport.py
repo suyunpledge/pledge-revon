@@ -81,6 +81,7 @@ class StepTransportTests(unittest.TestCase):
             return sock
         timings = {}
         with (patch('revon.seed_transport.monotonic', side_effect=lambda: clock[0]),
+              patch('revon.seed_transport.perf_counter', side_effect=lambda: clock[0]),
               patch.object(ssl.SSLContext, 'wrap_socket', stall),
               self.pool.open(self.request, timeout=6, timings=timings) as response):
             self.assertEqual(response.fp.raw._sock.gettimeout(), 6)
@@ -122,10 +123,10 @@ class StepTransportTests(unittest.TestCase):
         self.assertIsNone(self.pool.idle)
         self.assertEqual(self.peer.bodies, [b'200', b'302'])
 
-    def test_work_budget_excludes_retries_other_models_and_remote_tool_execution(self):
+    def test_work_budget_excludes_unmarked_calls_other_models_and_remote_tool_execution(self):
         body = {'model': 'step-3.7-flash', 'reasoning_effort': 'low', 'stream': True,
                 'tools': [{'type': 'function', 'function': {'name': 'read'}}]}
-        self.assertEqual(step_work_stream_limits(body, STEP_WORK_WAIT, 600), (60, 60))
+        self.assertEqual(step_work_stream_limits(body, STEP_WORK_WAIT, 600), (40, 40))
         self.assertEqual(step_work_stream_limits(body, STEP_WORK_WAIT, 9), (9, 9))
         for policy in ('idle', 'continuation', 'initial', None):
             self.assertEqual(step_work_stream_limits(body, policy, 600), (None, None))
@@ -133,7 +134,7 @@ class StepTransportTests(unittest.TestCase):
                        {'reasoning_effort': 'high'}, {'tools': []}, {'tools': [{'type': 'web_search'}]}):
             self.assertEqual(step_work_stream_limits({**body, **change}, STEP_WORK_WAIT, 600), (None, None))
 
-    def test_work_stalled_stream_is_discarded_without_reposting_and_reasoning_resets_idle(self):
+    def work_endpoint(self):
         model = 'step-3.7-flash'
         cfg = GatewayConfig(upstream=PLAN_URL, api_key='test-only', models=[model], port=0,
                             wire='openai', upstream_wire='openai')
@@ -146,6 +147,43 @@ class StepTransportTests(unittest.TestCase):
                            'messages': [{'role': 'user', 'content': 'test'}]}).encode()
         req = Request(url, data=body, headers={'Content-Type': 'application/json',
                                                'X-Revon-Stream-Wait': STEP_WORK_WAIT})
+        return cfg, opener, req
+
+    def test_slow_incomplete_sse_frame_cannot_extend_a_work_deadline(self):
+        cfg, opener, req = self.work_endpoint()
+
+        def drip(handler):
+            self.peer.bodies.append(handler.rfile.read(int(handler.headers['Content-Length'])))
+            handler.send_response(200)
+            handler.send_header('Content-Type', 'text/event-stream')
+            handler.send_header('Connection', 'close')
+            handler.end_headers()
+            try:
+                handler.wfile.write(b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n')
+                handler.wfile.write(b'data: {"choices":[{"delta":{"content":"')
+                for _ in range(22):
+                    handler.wfile.write(b'x')
+                    handler.wfile.flush()
+                    time.sleep(.05)
+                handler.wfile.write(b'"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+            except OSError:
+                pass
+
+        with (patch.object(Handler, 'do_POST', drip),
+              patch('revon.request_timing.STEP_WORK_PROGRESS_TIMEOUT', .25)):
+            with opener.open(req, timeout=4) as response:
+                start = time.perf_counter()
+                data = response.read()
+                elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, .85)
+        self.assertIn(b'keystone_upstream_failure', data)
+        self.assertNotIn(b'[DONE]', data)
+        self.assertNotIn(b'xxxx', data)
+        self.assertIsNone(cfg.step_transport.idle)
+        self.assertEqual(len(self.peer.bodies), 1)
+
+    def test_work_stalled_stream_is_discarded_without_reposting_and_reasoning_resets_idle(self):
+        cfg, opener, req = self.work_endpoint()
         forwarded = []
         def answer(handler):
             self.peer.bodies.append(handler.rfile.read(int(handler.headers['Content-Length'])))
@@ -184,6 +222,33 @@ class StepTransportTests(unittest.TestCase):
             self.assertNotIn(b'keystone_upstream_failure', complete)
         self.assertEqual(forwarded, [None, None, None])
         self.assertEqual(len(self.peer.bodies), 3)
+
+    def test_work_200_non_stream_body_stall_does_not_restore_default_timeout(self):
+        cfg, opener, req = self.work_endpoint()
+        stop = threading.Event()
+
+        def stall(handler):
+            self.peer.bodies.append(handler.rfile.read(int(handler.headers['Content-Length'])))
+            handler.send_response(200)
+            handler.send_header('Content-Type', 'application/json')
+            handler.send_header('Connection', 'close')
+            handler.end_headers()
+            handler.wfile.write(b'{"partial":')
+            stop.wait(2)
+
+        try:
+            with (patch.object(Handler, 'do_POST', stall),
+                  patch('revon.request_timing.STEP_WORK_PROGRESS_TIMEOUT', .3),
+                  self.assertRaises(HTTPError) as failed):
+                with opener.open(req, timeout=1.5):
+                    self.fail('Incomplete body returned')
+            with failed.exception as response:
+                self.assertEqual(response.code, 502)
+                self.assertTrue(json.loads(response.read())['error']['retryable'])
+        finally:
+            stop.set()
+        self.assertEqual(len(self.peer.bodies), 1)
+        self.assertIsNone(cfg.step_transport.idle)
 
     def test_gateway_only_reuses_a_terminated_stream_and_never_relays_peer_diagnostics(self):
         model = 'step-3.7-flash'

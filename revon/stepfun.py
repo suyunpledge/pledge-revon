@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import http.client
+import threading
+import time
 from urllib.parse import urlsplit
 
 
@@ -68,6 +71,77 @@ def response_filter(provider, model):
     if provider and provider.adapt and plan_model(provider.base_url, model, provider.wire):
         return normalize_event
     return None
+
+
+class StreamWatch:
+    """One Step response lease. A partial SSE line must not reset the progress budget."""
+
+    def __init__(self, sock, timings, first_deadline):
+        self.sock = sock
+        self.timings = timings
+        self.headers_at = timings.get('headers_at', time.perf_counter())
+        self.deadline = first_deadline
+        self.expired = False
+        self._changed = threading.Condition()
+        self._thread = None
+
+    def __enter__(self):
+        if self.deadline is not None and self.sock is not None:
+            self._thread = threading.Thread(target=self._watch, name='step-stream-deadline', daemon=True)
+            self._thread.start()
+        return self
+
+    def _watch(self):
+        # socket.settimeout bounds a single recv. HTTPResponse.readline may do
+        # arbitrarily many recvs for a partial HTTP chunk or an unfinished line.
+        with self._changed:
+            while self.deadline is not None:
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    self.expired = True
+                    break
+                self._changed.wait(remaining)
+        if self.expired:
+            from .http_transport import abort_socket
+            abort_socket(self.sock)
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._thread is not None:
+            with self._changed:
+                self.deadline = None
+                self._changed.notify()
+            # Never let a late shutdown follow this connection into the idle pool.
+            self._thread.join()
+        if self.expired:
+            # A slow trailer may be abandoned after a complete choice. The
+            # choice is still valid, but the shut-down socket must be retired.
+            self.timings['expired'] = True
+
+    def read(self, response, *, line_size=None, deadline=None):
+        # A proxy error page or JSON error can also arrive with HTTP 200.
+        # Keep its body on the initial deadline even though it has no SSE lines.
+        if line_size is None:
+            deadline = self.deadline
+        if self._thread is not None:
+            with self._changed:
+                if deadline is not None and self.deadline is not None and deadline < self.deadline:
+                    self._changed.notify()
+                self.deadline = deadline
+        try:
+            chunk = response.read() if line_size is None else response.readline(line_size)
+        except (OSError, http.client.HTTPException) as exc:
+            if self.expired:
+                raise TimeoutError('Step stream progress deadline expired') from exc
+            raise
+        if self.expired or deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError('Step stream progress deadline expired')
+        if chunk and line_size is not None and 'first_line_ms' not in self.timings:
+            self.timings['first_line_ms'] = round((time.perf_counter() - self.headers_at) * 1000)
+        return chunk
+
+    def note_delta(self):
+        if 'first_delta_ms' not in self.timings:
+            self.timings['first_delta_ms'] = round((time.perf_counter() - self.headers_at) * 1000)
 
 
 def prepare_chat(payload: dict) -> None:

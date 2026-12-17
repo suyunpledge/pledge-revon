@@ -106,8 +106,27 @@ def recent_requests(home, *, limit=100):
         return []
 
 
+class StreamRecord:
+    """Let the gateway read SSE immediately, but join the status write before [DONE]."""
+
+    def __init__(self, executor):
+        self.executor = executor
+        self.future = None
+
+    def start(self, *args):
+        try:
+            self.future = self.executor.submit(_record, *args)
+        except RuntimeError:  # Pool shutting down. Still record the attempt once.
+            _record(*args)
+
+    def wait(self):
+        if self.future is not None:
+            self.future.result()
+            self.future = None
+
+
 @contextmanager
-def open_recorded(opener, request, *, home, provider_id, base_url, source, **options):
+def open_recorded(opener, request, *, home, provider_id, base_url, source, stream_record=None, **options):
     """Count the initial request target and its observed HTTP status, before response body decoding."""
     with ExitStack() as stack:
         try:
@@ -127,5 +146,10 @@ def open_recorded(opener, request, *, home, provider_id, base_url, source, **opt
         except (OSError, http.client.HTTPException):
             _record(home, provider_id, base_url, request.full_url, source, None)
             raise
-        _record(home, provider_id, base_url, request.full_url, source, getattr(response, 'status', None))
+        args = (home, provider_id, base_url, request.full_url, source, getattr(response, 'status', None))
+        if stream_record is not None and home is not None and 'text/event-stream' in response.headers.get('content-type', ''):
+            stream_record.start(*args)
+            stack.callback(stream_record.wait)  # Disconnects and early EOF have no completion marker.
+        else:
+            _record(*args)
         yield response

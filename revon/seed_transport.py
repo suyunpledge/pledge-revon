@@ -6,7 +6,7 @@ import select
 import socket
 import ssl
 from threading import Lock
-from time import monotonic
+from time import monotonic, perf_counter
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, ProxyHandler, build_opener, getproxies, proxy_bypass
@@ -86,8 +86,8 @@ class _ConnectedHTTPSHandler(HTTPSHandler):
 def _connect_plan(host, timeout, timings, *, label, first_limit, first_progress_deadline=None):
     """Only TCP/TLS may retry here. No headers, credentials or request body have been sent."""
     from .request_timing import transient_disconnect
-    start = monotonic()
-    deadline = start + min(timeout, first_limit + CONNECT_TIMEOUT)
+    start = perf_counter()
+    deadline = monotonic() + min(timeout, first_limit + CONNECT_TIMEOUT)
     if first_progress_deadline is not None:
         deadline = min(deadline, first_progress_deadline)
     for attempt in range(2):
@@ -101,13 +101,13 @@ def _connect_plan(host, timeout, timings, *, label, first_limit, first_progress_
             conn.connect()
             _time_left(conn.dial_deadline)
             if timings is not None:
-                timings[label + '_connection'] = f'{label}_connect;dur={round((monotonic() - start) * 1000)}'
+                timings[label + '_connection'] = f'{label}_connect;dur={round((perf_counter() - start) * 1000)}'
                 timings[label + '_connect_attempts'] = attempt + 1
             break
         except OSError as exc:
             conn.close()
             if timings is not None:
-                timings[label + '_connection'] = f'{label}_connect_failed;dur={round((monotonic() - start) * 1000)}'
+                timings[label + '_connection'] = f'{label}_connect_failed;dur={round((perf_counter() - start) * 1000)}'
                 timings[label + '_connect_attempts'] = attempt + 1
             if (attempt or isinstance(exc, ssl.SSLCertVerificationError) or
                     not transient_disconnect(exc) or monotonic() >= deadline):
@@ -260,9 +260,9 @@ class _ChatTransport:
             timings[timing_key] = f'{self.label}_connect;dur={duration}'
         sock = conn.sock
         sock.settimeout(timeout)
-        sent_at = monotonic()
+        sent_at = perf_counter()
         conn.request('POST', urlsplit(self.url).path, body=request.data, headers=dict(request.header_items()))
-        waiting_at = monotonic()
+        waiting_at = perf_counter()
         probe = probe_reuse and not fresh
         header_timeout = min(timeout, REUSED_HEADER_TIMEOUT) if probe else timeout
         if timings is not None:
@@ -280,7 +280,10 @@ class _ChatTransport:
             raise
         finally:
             if timings is not None:
-                timings['header_wait_ms'] = round((monotonic() - waiting_at) * 1000)
+                received = perf_counter()
+                timings['header_wait_ms'] = round((received - waiting_at) * 1000)
+                if self.label == 'step':
+                    timings['headers_at'] = received
         with response:
             if probe:
                 sock.settimeout(timeout)  # Keep the provider's body inactivity timeout.

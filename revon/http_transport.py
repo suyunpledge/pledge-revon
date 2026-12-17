@@ -5,12 +5,28 @@ import socket
 import threading
 import urllib.error
 import urllib.request
-from revon.secret_http import NoCredentialRedirect, open_authenticated
+from revon.secret_http import NoCredentialRedirect, loopback_opener, open_authenticated
 from revon.secrets import redact
 
 
 class RequestCancelled(RuntimeError):
     pass
+
+
+def abort_socket(sock):
+    """Interrupt a leased HTTP socket, including a blocked Windows makefile read."""
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    # Windows buffered reads need the handle closed. Detaching avoids a
+    # later response.close() closing a handle that the OS has already reused.
+    try:
+        handle = sock.detach()
+        if handle != -1:
+            socket.close(handle)
+    except OSError:
+        pass
 
 
 class _Scope:
@@ -33,20 +49,8 @@ class _Scope:
 
     def _abort(self):
         sock, self.sock = self.sock, None
-        if sock is None:
-            return
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        # Windows buffered reads need the handle closed. Detaching avoids a
-        # later response.close() closing a handle that the OS has already reused.
-        try:
-            handle = sock.detach()
-            if handle != -1:
-                socket.close(handle)
-        except OSError:
-            pass
+        if sock is not None:
+            abort_socket(sock)
 
     def watch(self):
         while not self.done.wait(.05):
@@ -133,7 +137,7 @@ def scoped_https_connection(scope, host, timeout):
 
 class _HTTPHandler(urllib.request.HTTPHandler):
     def __init__(self, scope):
-        super().__init__()
+        super().__init__(debuglevel=0)
         self.scope = scope
 
     def http_open(self, req):
@@ -162,7 +166,10 @@ def open_response(request, *, timeout, cancel_event=None):
     watcher.start()
     try:
         # Keep cancellation/proxy/TLS handling; never redirect an auth credential.
-        opener = urllib.request.build_opener(_HTTPHandler(scope), _HTTPSHandler(scope), NoCredentialRedirect())
+        plain = _HTTPHandler(scope)
+        opener = loopback_opener(request, plain)
+        if opener is None:
+            opener = urllib.request.build_opener(plain, _HTTPSHandler(scope), NoCredentialRedirect())
         with opener.open(request, timeout=timeout) as response:
             scope.check()
             yield response

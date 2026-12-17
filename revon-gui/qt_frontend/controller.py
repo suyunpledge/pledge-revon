@@ -206,7 +206,7 @@ class ChatController(QObject):
         self._generation_seq = 0
         self._runs = {}            # sid -> _BackgroundRun still generating out of view
         self._detached = False     # True while a background run's state is swapped in
-        self._turn_start = time.monotonic()
+        self._turn_start = time.perf_counter()
         self._reply, self._reply_index = "", 0
         self._connection_epoch = 0
         self._closed = False
@@ -1025,7 +1025,7 @@ class ChatController(QObject):
         cancel = self._cancel
         self._busy, self._error, self._status = True, "", "正在生成…"
         self._run_error = ''
-        self._turn_start = time.monotonic()
+        self._turn_start = time.perf_counter()
         task_index = next(i for i in reversed(range(len(self._history))) if self._history[i].role == 'user')
         self._history[task_index].reply_error = ''
         messages, model, effort = copy.deepcopy(self._history), self._model, self._effective_reasoning()
@@ -1127,7 +1127,7 @@ class ChatController(QObject):
             self._events.message.emit('status', (generation, value))
 
         def progress(kind, label):
-            step = (kind, str(redact(label))[:160], int((time.monotonic() - turn_start) * 1000))
+            step = (kind, str(redact(label))[:160], int((time.perf_counter() - turn_start) * 1000))
             self._events.message.emit('timeline', (generation, step))
 
         # 角色指引整轮会话不变：走系统上下文（稳定前缀、可缓存）；工作台背景才是逐轮的轮次上下文。
@@ -1455,7 +1455,7 @@ class ChatController(QObject):
 
     @Slot(result=int)
     def turnElapsedMs(self):
-        return int((time.monotonic() - self._turn_start) * 1000)
+        return int((time.perf_counter() - self._turn_start) * 1000)
 
     def _finish_step(self, elapsed):
         steps = list(self._messages.rows[self._reply_index].get('steps', ()))

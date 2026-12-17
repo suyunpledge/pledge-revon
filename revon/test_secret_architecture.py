@@ -38,6 +38,18 @@ class SecretArchitectureTests(unittest.TestCase):
                       'audit-text-{{SECRET_REF:NOT_A_REFERENCE}}-792'):
             self.assertNotIn(value, self.scope.protect_text('PASSWORD="' + value + '"'))
 
+    def test_short_schema_fast_path_preserves_credentials_and_known_substrings(self):
+        self.assertEqual(self.scope.protect_text('tool_calls'), 'tool_calls')
+        self.assertTrue(REF.fullmatch(self.scope.protect({'api_key': 'xyz'})['api_key']))
+        for text in ('pwd=xyz', 'Bearer xyz'):
+            with self.subTest(text=text):
+                self.assertNotIn('xyz', self.scope.protect_text(text))
+        # The shortest registered substring must still match without an assignment.
+        known = 'fake12-chars'
+        self.scope.reference(known)
+        self.assertNotIn(known, self.scope.protect_text(known))
+        self.assertNotIn(known, self.scope.protect_text('prefix' + known + 'suffix'))
+
     def test_declared_secret_containers_protect_scalar_leaves(self):
         data = {'access_token': ['audit-token-array-801', 'audit-token-array-802'],
                 'password': {'value': 'audit-nested-password-803'},

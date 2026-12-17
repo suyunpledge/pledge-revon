@@ -23,6 +23,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -161,6 +162,8 @@ class GatewayConfig:
         self.seed_transport = SeedTransport()
         self.mimo_transport = MimoTransport()
         self.step_transport = StepPlanTransport()
+        # One SQLite writer, created lazily. Each active stream owns at most one pending record.
+        self.step_records = ThreadPoolExecutor(max_workers=1, thread_name_prefix='step-receipts')
         self.gateway_token = gateway_token    # trusted gateway authentication only
         if gateway_token:
             from .secrets import _remember
@@ -332,6 +335,7 @@ class GatewayConfig:
         self.seed_transport.close()
         self.mimo_transport.close()
         self.step_transport.close()
+        self.step_records.shutdown(wait=True)
         with self._context_lock:
             for ctx in self._contexts.values():
                 ctx.session.close()
@@ -1003,7 +1007,7 @@ def build_handler(cfg: GatewayConfig):
                 seed = (url == CHAT_URL and self.command == 'POST' and provider is not None
                         and provider.wire == 'openai' and payload.get('model') == 'doubao-seed-evolving')
                 wait_policy = self.headers.get('X-Revon-Stream-Wait')
-                from .provider_requests import open_recorded
+                from .provider_requests import open_recorded, StreamRecord
                 from .stepfun import response_filter
                 normalize = response_filter(provider, payload.get("model"))
                 step_stream = (normalize is not None and cfg.proxy == '' and self.command == 'POST'
@@ -1026,7 +1030,7 @@ def build_handler(cfg: GatewayConfig):
                 elif step_stream:
                     opener, options = cfg.step_transport.open, {
                         'timings': timings, 'route': ('', provider._credential._account_fingerprint),
-                        'can_reuse': lambda: stream_complete}
+                        'can_reuse': lambda: stream_complete and not timings.get('expired')}
                 elif seed and not cfg.proxy:
                     opener, options = cfg.seed_transport.open, {'timings': timings}
                 else:
@@ -1035,19 +1039,26 @@ def build_handler(cfg: GatewayConfig):
                         options.update(first_progress_deadline=first_deadline, timings=timings)
                 is_model_request = self.command == 'POST' and self.path.split('?')[0].rstrip('/').endswith(
                     ('/chat/completions', '/messages', '/responses'))
+                record = StreamRecord(cfg.step_records) if step_stream else None
                 with open_recorded(opener, request, home=cfg.home if is_model_request else None,
                                    provider_id=cfg.provider_options.get('providerId'), base_url=cfg.upstream,
-                                   source='gateway', timeout=header_timeout, **options) as response:
+                                   stream_record=record,
+                                   source='gateway', timeout=header_timeout, **options) as response, ExitStack() as stream_scope:
                     from .request_execution import UsageObserver
+                    from .secret_http import response_socket
                     if first_deadline is not None:
-                        from .secret_http import response_socket
                         elapsed = time.monotonic() - (first_deadline - header_timeout)
-                        cfg.log.write(f"{wait_source} received headers after {elapsed:.3f}s")
+                        if not step_stream:
+                            cfg.log.write(f"{wait_source} received headers after {elapsed:.3f}s")
                         sock = response_socket(response)
                         if sock is not None:
                             sock.settimeout(timeout)
                     observer = UsageObserver()
                     ctype = response.headers.get("content-type", "")
+                    watch = None
+                    if step_stream:
+                        from .stepfun import StreamWatch
+                        watch = stream_scope.enter_context(StreamWatch(response_socket(response), timings, first_deadline))
                     if "text/event-stream" in ctype:
                         self.send_response(response.status)
                         self.send_header("Content-Type", ctype)
@@ -1073,9 +1084,10 @@ def build_handler(cfg: GatewayConfig):
                             chunks = iter_model_sse(response, expected_choices=(payload or {}).get('n', 1),
                                                     progress_timeout=idle_limit or progress_timeout,
                                                     first_progress_deadline=first_deadline,
-                                                    require_productive_delta=idle_limit is not None)
+                                                    require_productive_delta=idle_limit is not None, watch=watch)
                         for chunk in chunks:
                             if step_stream and chunk.startswith(b'data:') and chunk[5:].strip() == b'[DONE]':
+                                record.wait()
                                 stream_complete = True
                             observer.feed(chunk)
                             self.wfile.write(fence.feed(chunk))
@@ -1085,7 +1097,7 @@ def build_handler(cfg: GatewayConfig):
                     else:
                         from .secrets import redact
                         from .secret_http import redact_response
-                        data = redact_response(response.read(), normalize_event=normalize)
+                        data = redact_response(watch.read(response) if watch else response.read(), normalize_event=normalize)
                         if responses:
                             data = json.dumps(openai_responses.to_chat(json.loads(data), response_scope),
                                               ensure_ascii=False).encode("utf-8")
@@ -1120,12 +1132,15 @@ def build_handler(cfg: GatewayConfig):
                 connect = timings.get('seed_connection')
                 if connect and 'seed_connect_attempts' in timings:
                     cfg.log.write(f"Seed connection: {connect}, handshake attempts={timings['seed_connect_attempts']}")
+                cfg.log.write(f"upstream error: {exc!r}")
+                self._upstream_failure(exc)
+            finally:
                 if 'step_connection' in timings:
                     cfg.log.write(f"Step connection: {timings['step_connection']}, "
                                   f"handshakes={timings.get('step_connect_attempts', 0)}, "
-                                  f"header_wait_ms={timings.get('header_wait_ms')}")
-                cfg.log.write(f"upstream error: {exc!r}")
-                self._upstream_failure(exc)
+                                  f"send_ms={timings.get('send_ms')}, header_wait_ms={timings.get('header_wait_ms')}, "
+                                  f"first_line_ms={timings.get('first_line_ms')}, first_delta_ms={timings.get('first_delta_ms')}, "
+                                  f"complete={stream_complete}")
 
         def _upstream_failure(self, exc):
             from .secrets import redact

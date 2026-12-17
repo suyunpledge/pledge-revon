@@ -115,6 +115,7 @@ class SeedTransportTests(unittest.TestCase):
             return sock
         with (self.agent_plan_peer(), patch('revon.seed_transport.CONNECT_TIMEOUT', .35),
               patch('revon.seed_transport.monotonic', side_effect=lambda: clock[0]),
+              patch('revon.seed_transport.perf_counter', side_effect=lambda: clock[0]),
               patch.object(ssl.SSLContext, 'wrap_socket', handshake),
               open_agent_plan(req, timeout=3, timings=timings) as response):
             self.assertEqual(response.read(), b'data: [DONE]\n\n')

@@ -8,18 +8,60 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 
 from .config import Config
 from .development.models import ModelSettingsSource
 from .gateway import GatewayConfig, serve
-from .provider_requests import open_recorded, recent_requests, safe_url
+from .provider_requests import StreamRecord, open_recorded, recent_requests, safe_url
 
 
 class ProviderRequestTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_streaming_starts_during_a_slow_ledger_write_and_disconnect_joins_it(self):
+        from .provider_requests import _record
+
+        def open_stream(_):
+            response = io.BytesIO(b'data: first')
+            response.status = 200
+            response.headers = {'content-type': 'text/event-stream'}
+            return response
+
+        started, release = threading.Event(), threading.Event()
+        def slow_write(*args):
+            started.set()
+            if not release.wait(3):
+                raise AssertionError('Ledger write blocked first event')
+            _record(*args)
+
+        base = 'https://api.stepfun.com/step_plan/v1'
+        req = urllib.request.Request(base + '/chat/completions')
+        with ThreadPoolExecutor(max_workers=1) as writer, patch('revon.provider_requests._record', slow_write):
+            for i in (1, 2):
+                started.clear()
+                release.clear()
+                record = StreamRecord(writer)
+                try:
+                    with open_recorded(open_stream, req, home=self.home, provider_id='step-plan',
+                                       base_url=base, source='gateway', stream_record=record) as response:
+                        self.assertTrue(started.wait(2))
+                        self.assertEqual(response.read(), b'data: first')
+                        release.set()
+                        if i == 1:
+                            record.wait()
+                            self.assertEqual(recent_requests(self.home)[0]['attempts'], 1)
+                        else:
+                            raise ConnectionResetError('offline test')
+                except ConnectionResetError:
+                    self.assertEqual(i, 2)
+                finally:
+                    release.set()
+                self.assertIsNone(record.future)
+                self.assertEqual(recent_requests(self.home)[0]['attempts'], i)
 
     def test_legacy_history_upgrades_and_records_only_the_latest_reason(self):
         path = self.home / 'provider-requests.sqlite3'

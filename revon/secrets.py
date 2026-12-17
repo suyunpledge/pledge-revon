@@ -25,6 +25,7 @@ _LOCK = threading.RLock()
 _KNOWN: set[str] = set()
 _NUMERIC_VALUES: set[tuple[type, object]] = set()
 _KNOWN_BYTES = 0
+_MIN_KNOWN_LENGTH = 12
 _SOURCE_DIGESTS = OrderedDict()
 
 
@@ -92,6 +93,7 @@ _ASSIGN = re.compile(
 _VALUE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\r\n,;}{\[\]"\']+')
 _COOKIE_VALUE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\r\n"\']+')
 _AUTH = re.compile(r'\bBearer\s+([^\s"\'<>;,]+)', re.I)
+_PRIVATE_KEY_START = re.compile(r'-----BEGIN ([A-Z ]*PRIVATE KEY)-----')
 # Source files: an unquoted right-hand side is an expression (``token = args.get(...)``),
 # never a literal credential. Hard-coded secrets in code are quoted and stay protected.
 CODE_SUFFIXES = frozenset({
@@ -116,11 +118,10 @@ _URL_PASSWORD = re.compile(r'(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{0,31}://[^\s/@:]+
 
 def secret_field(name: str, *, vendor: bool = False) -> bool:
     key = re.sub(r'[^a-z0-9]', '', str(name).lower())
-    return (key in _KEYS or any(key.endswith(t) for t in
-            ('apikey', 'password', 'passwd', 'accesstoken', 'refreshtoken',
-             'clientsecret', 'privatekey', 'sessiontoken', 'accesskeysecret'))
+    return (key in _KEYS or key.endswith(('apikey', 'password', 'passwd', 'accesstoken', 'refreshtoken',
+                                          'clientsecret', 'privatekey', 'sessiontoken', 'accesskeysecret'))
             or (vendor and key in {'key', 'auth', 'secret'})
-            or any(key.startswith(v) and key.endswith(('key', 'token', 'secret')) for v in _VENDORS))
+            or key.startswith(_VENDORS) and key.endswith(('key', 'token', 'secret')))
 
 
 def _variants(value: str) -> set[str]:
@@ -151,7 +152,7 @@ def _remember(value: str) -> None:
         # 标识符和配置值误杀（子串命中即替换）。真实凭据几乎全部 ≥16
         # 字符；12 以下短值的保护价值远低于全局误伤。REF 精确匹配路径
         # 不经过 _KNOWN 子串，不受影响。
-        variants = {v for v in variants if len(v) >= 12}
+        variants = {v for v in variants if len(v) >= _MIN_KNOWN_LENGTH}
         if not variants:
             return
         with _LOCK:
@@ -177,8 +178,16 @@ def forget_known_secrets() -> None:
 
 
 def _known_text(text: str, replace) -> str:
+    # Most function-schema fields are shorter than any registered substring.
+    # This only short-circuits substring lookup, never field or format detection.
+    if len(text) < _MIN_KNOWN_LENGTH:
+        return text
     with _LOCK:
-        values = sorted(_KNOWN, key=len, reverse=True)
+        values = tuple(_KNOWN)
+    present = [v for v in values if v in text]
+    if not present:
+        return text
+    present.sort(key=len, reverse=True)
     # Protect existing opaque references from short-value substitutions.
     parts = re.split(r'(\{\{SECRET_REF:[A-F0-9]{32}\}\}|\[REDACTED_SECRET\])', text)
     # A forged syntactically valid ID can itself be a 32-hex credential.
@@ -187,12 +196,9 @@ def _known_text(text: str, replace) -> str:
         ref = REF.fullmatch(parts[i])
         if ref and ref[1] in values:
             parts[i] = replace(ref[1])
-    present = [v for v in values if v in text]
-    if present:
-        pattern = re.compile('|'.join((r'(?<!\w)' + re.escape(v) + r'(?!\w)')
-                                      if len(v) < 8 else re.escape(v) for v in present))
-        for i in range(0, len(parts), 2):
-            parts[i] = pattern.sub(lambda m: replace(m[0]), parts[i])
+    pattern = re.compile('|'.join(re.escape(v) for v in present))
+    for i in range(0, len(parts), 2):
+        parts[i] = pattern.sub(lambda m: replace(m[0]), parts[i])
     return ''.join(parts)
 
 
@@ -305,10 +311,9 @@ class SecretScope:
         text = _known_text(text, self.reference)
         # Deterministic scanning also protects unterminated private-key blocks.
         # A regex searching for END repeatedly is quadratic on hostile inputs.
-        start_pattern = re.compile(r'-----BEGIN ([A-Z ]*PRIVATE KEY)-----')
         pieces, offset = [], 0
         while True:
-            begin = start_pattern.search(text, offset)
+            begin = _PRIVATE_KEY_START.search(text, offset)
             if not begin: break
             end_tag = '-----END ' + begin[1] + '-----'
             end = text.find(end_tag, begin.end())
@@ -318,9 +323,10 @@ class SecretScope:
         if pieces:
             text = ''.join(pieces) + text[offset:]
         pieces, offset = [], 0
-        vendor = any(re.sub(r'[^a-z0-9]', '', m['key'].lower()) in
-                     {'vendor', 'baseurl', 'provider'} for m in _ASSIGN.finditer(text))
-        for m in _ASSIGN.finditer(text):
+        assignments = ':' in text or '=' in text
+        vendor = assignments and any(re.sub(r'[^a-z0-9]', '', m['key'].lower()) in
+                                      {'vendor', 'baseurl', 'provider'} for m in _ASSIGN.finditer(text))
+        for m in _ASSIGN.finditer(text) if assignments else ():
             if m.start() < offset or not secret_field(m['key'], vendor=vendor):
                 continue
             # An inline audit receipt has an explicit closing backtick. Only

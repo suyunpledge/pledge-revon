@@ -170,6 +170,36 @@ class StepWorkTests(unittest.TestCase):
             self.assertIn('context-' + mark, start[-1]['content'])
             self.assertFalse(any(other in json.dumps(sample) for other in markers if other != mark))
 
+    def test_only_a_matching_recovered_read_is_coalesced(self):
+        for retry, changed, expected in ((True, False, 1), (False, False, 2), (True, True, 2)):
+            with self.subTest(retry=retry, changed=changed):
+                repeated = call(identifier='new-call')
+                repeated['function']['arguments'] = json.dumps({
+                    'mode': 'text', 'path': 'other.txt' if changed else 'ticket.txt'})
+                replies = [CompletionResult('', tool_calls=[call()])]
+                if retry:
+                    replies.append(ModelStreamInterrupted('interrupted at final answer'))
+                replies.extend((CompletionResult('', tool_calls=[repeated]), CompletionResult('ok')))
+                with (patch.object(conversation, 'MODEL_RETRY_DELAYS', (0,)),
+                      patch.object(Client, 'stream_chat', side_effect=replies)):
+                    client, saved = work('run-local-only')
+                self.assertEqual(len(client.calls), expected)
+                last = saved[-1][-1]
+                self.assertEqual(last.tool_call_id, 'new-call')
+                reply = json.loads(last.content)
+                self.assertEqual(reply['meta'].get('reused_read', False), expected == 1)
+                self.assertEqual(reply['meta']['action_id'], 'local-action')
+
+    def test_replayed_reads_require_an_entire_matching_batch(self):
+        args = json.loads(call()['function']['arguments'])
+        completed = (READ, args, receipt('evidence'))
+        self.assertFalse(step_work.repeated_reads([call()], [completed, completed], {READ}))
+        self.assertFalse(step_work.repeated_reads([call()], [completed], set()))
+        self.assertFalse(step_work.repeated_reads([call()], [(READ, args, {'error': 'denied'})], {READ}))
+        other = call()
+        other['function']['arguments'] = '{"lines":false}'
+        self.assertFalse(step_work.repeated_reads([other], [(READ, {'lines': 0}, receipt('ok'))], {READ}))
+
     def test_other_routes_keep_original_order_and_receipts(self):
         client, _ = work('fixture', step_plan=False, role_context='role-first')
         (start, tools), (follow, _) = client.wire

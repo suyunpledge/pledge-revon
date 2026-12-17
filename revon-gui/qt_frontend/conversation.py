@@ -640,11 +640,11 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                     callbacks['disable_thinking'] = True
                 if office_followup and not chat_mode and attempt == 0 and retries_left:
                     callbacks['retryable_office_round'] = True
-                if isinstance(client, RevonGatewayClient) and attempt < len(MODEL_RETRY_DELAYS) and retries_left:
+                if isinstance(client, RevonGatewayClient) and stable_work and wire_tools and effort == 'low':
+                    callbacks['stream_wait'] = STEP_WORK_WAIT
+                elif isinstance(client, RevonGatewayClient) and attempt < len(MODEL_RETRY_DELAYS) and retries_left:
                     wait_policy = 'idle'
-                    if attempt == 0 and stable_work and wire_tools and effort == 'low':
-                        wait_policy = STEP_WORK_WAIT
-                    elif attempt == 0:
+                    if attempt == 0:
                         wait_policy = 'continuation' if current and current[-1].role == 'tool' else 'initial'
                     callbacks['stream_wait'] = wait_policy
                 result = client.stream_chat(current, model=model, reasoning_effort=effort, temperature=temperature,
@@ -755,6 +755,9 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         # Only the immediately preceding batch can be replayed by this retry.
         # Keep verified gateway receipts local to this run and workspace.
         retry_writes = completed_writes if recovered_stream or (resuming and turn == 0) else {}
+        repeated_reads = ()
+        if recovered_stream and turn > 0 and read_names:
+            repeated_reads = step_work.repeated_reads(calls, completed_tool_checkpoint(messages), read_names)
         completed_writes = {}
         messages.append(ChatMessage('assistant', result.text, tool_calls=calls,
                                     reasoning_content=result.reasoning_content,
@@ -767,7 +770,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         stopped, switch_reason = None, ''
         image_review = ''
         office_followup = False
-        for call in calls:
+        for call_index, call in enumerate(calls):
             name = call['function']['name']
             arguments = json.loads(call['function']['arguments'])
             gateway_write = name == 'keystone_write_file' and name not in mcp_tools
@@ -890,7 +893,12 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                     else:
                         path = arguments.get('path') if gateway_write else None
                         prior_write = retry_writes.get(path) if isinstance(path, str) else None
-                        if prior_write is not None and prior_write[0] == arguments:
+                        if repeated_reads:
+                            # The replay was still subject to this turn's tool availability and authorization.
+                            previous = repeated_reads[call_index]
+                            stage('tool', '已沿用断流前的读取回执')
+                            response = {**previous, 'meta': {**previous['meta'], 'reused_read': True}}
+                        elif prior_write is not None and prior_write[0] == arguments:
                             previous = prior_write[1]
                             stage('tool', '已复用上次写入回执')
                             response = {**previous, 'content': '已复用上次写入回执。' + str(previous.get('content') or ''),

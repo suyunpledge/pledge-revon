@@ -24,10 +24,10 @@ SEED_OFFICE_PROGRESS_TIMEOUT = 30.0
 SEED_CONTINUATION_FIRST_PROGRESS_TIMEOUT = 30.0
 SEED_INITIAL_FIRST_PROGRESS_TIMEOUT = 60.0
 SEED_STREAM_IDLE_TIMEOUT = 45.0
-# Internal desktop-to-gateway opt-in. Only a first, replayable Work attempt may
-# use it. An eventual retry gets the normal provider timeouts.
+# Internal desktop-to-gateway opt-in for low-effort, local-function Step Work.
+# A retry must not fall back to the ordinary 600s inactivity timeout.
 STEP_WORK_WAIT = 'step-work'
-STEP_WORK_PROGRESS_TIMEOUT = 60.0
+STEP_WORK_PROGRESS_TIMEOUT = 40.0
 
 
 def step_work_stream_limits(payload, policy, timeout):

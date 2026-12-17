@@ -2,6 +2,7 @@
 from __future__ import annotations
 import copy
 import json
+import re
 import time
 import urllib.request
 from .secrets import StreamingRedactor, redact
@@ -12,9 +13,27 @@ class NoCredentialRedirect(urllib.request.HTTPRedirectHandler):
         raise PermissionError('Authenticated HTTP redirects are disabled')
 
 
+def loopback_opener(request, http_handler):
+    """Plain loopback HTTP only. Don't load a TLS trust store or discover a proxy for each local hop."""
+    if (not isinstance(request, urllib.request.Request) or request.type != 'http'
+            or request.has_proxy()
+            or not re.fullmatch(r'(?:127\.0\.0\.1|\[::1\]|localhost)(?::[0-9]{1,5})?', request.host or '', re.I)):
+        return None
+    opener = urllib.request.OpenerDirector()
+    for handler in (http_handler, NoCredentialRedirect(), urllib.request.UnknownHandler(),
+                    urllib.request.HTTPDefaultErrorHandler(), urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    return opener
+
+
 def open_authenticated(request, *, timeout, proxy=None):
     # Never inherit a global urllib opener with HTTP wire debugging enabled.
-    handlers = [NoCredentialRedirect(), urllib.request.HTTPHandler(debuglevel=0),
+    http = urllib.request.HTTPHandler(debuglevel=0)
+    if proxy is None:
+        local = loopback_opener(request, http)
+        if local is not None:
+            return local.open(request, timeout=timeout)
+    handlers = [NoCredentialRedirect(), http,
                 urllib.request.HTTPSHandler(debuglevel=0)]
     if proxy is not None:
         handlers.append(urllib.request.ProxyHandler({'http': proxy, 'https': proxy} if proxy else {}))
@@ -26,7 +45,7 @@ def response_socket(response):
 
 
 def iter_model_sse(response, *, expected_choices=1, progress_timeout=None, first_progress_deadline=None,
-                   require_productive_delta=False):
+                   require_productive_delta=False, watch=None):
     """Drain trailing usage, but do not turn a completed answer into a timeout.
 
 An unfinished text/reasoning/tool stream still raises. The same POST is never
@@ -55,7 +74,8 @@ replayed and partial tool arguments are never promoted to a complete response.
             if sock is not None:
                 sock.settimeout(min(read_timeout, remaining) if read_timeout is not None else remaining)
         try:
-            line = response.readline(1024 * 1024 + 1)
+            line = (watch.read(response, line_size=1024 * 1024 + 1, deadline=deadline)
+                    if watch is not None else response.readline(1024 * 1024 + 1))
         except (OSError, urllib.error.URLError) as exc:
             if completed and is_timeout(exc):
                 return
@@ -80,8 +100,10 @@ replayed and partial tool arguments are never promoted to a complete response.
                 if isinstance(event, dict):
                     terminal = event.get('type') == 'message_stop'
                     choices = event.get('choices')
-                    productive = (first_progress_deadline is not None or progress_timeout is not None) and (
-                        isinstance(choices, list) and any(_choice_progress(c) for c in choices))
+                    productive = (watch is not None or first_progress_deadline is not None or progress_timeout is not None) and (
+                        isinstance(choices, list) and any(has_model_delta(c) for c in choices))
+                    if productive and watch is not None:
+                        watch.note_delta()
                     if first_progress_deadline is not None and productive:
                         first_progress_deadline = None
                         if sock is not None:
@@ -104,19 +126,22 @@ replayed and partial tool arguments are never promoted to a complete response.
             return
 
 
-def _choice_progress(choice):
+def has_model_delta(choice):
+    """Count reasoning, text or actual tool fragments, ignoring role-only and accounting events."""
     if not isinstance(choice, dict):
         return False
     delta = choice.get('delta')
     if not isinstance(delta, dict):
         return False
-    if (delta.get('content') or delta.get('reasoning_content') or choice.get('finish_reason')
-            or isinstance(delta.get('reasoning'), str) and delta['reasoning']):
+    if any(isinstance(delta.get(k), str) and delta[k]
+           for k in ('content', 'reasoning_content', 'reasoning', 'refusal')):
         return True
-    for call in delta.get('tool_calls') or ():
+    calls = delta.get('tool_calls')
+    for call in calls if isinstance(calls, list) else ():
         if isinstance(call, dict):
             fn = call.get('function') or {}
-            if call.get('id') or isinstance(fn, dict) and (fn.get('name') or fn.get('arguments')):
+            if (isinstance(call.get('id'), str) and call['id']
+                    or isinstance(fn, dict) and any(isinstance(fn.get(k), str) and fn[k] for k in ('name', 'arguments'))):
                 return True
     return False
 

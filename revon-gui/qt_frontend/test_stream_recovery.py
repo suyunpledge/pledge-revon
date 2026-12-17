@@ -73,7 +73,7 @@ class StreamRecoveryTests(unittest.TestCase):
         self.assertEqual(len(self.checkpoints), 1)
         self.assertEqual(sent.call_count, 3)
         self.assertEqual([r.args[0].get_header('X-revon-stream-wait') for r in sent.call_args_list],
-                         ['step-work', 'step-work', 'idle'])
+                         ['step-work', 'step-work', 'step-work'])
         self.assertEqual(sent.call_args_list[1].args[0].data, sent.call_args_list[2].args[0].data)
         last = json.loads(sent.call_args_list[-1].args[0].data)['messages'][-1]
         self.assertEqual((last['role'], last['tool_call_id']), ('tool', call['id']))
@@ -92,6 +92,31 @@ class StreamRecoveryTests(unittest.TestCase):
             self.assertEqual(_connection_detail(value), '')
         self.assertEqual(_connection_detail('seed_reuse;dur=0'), '已复用连接')
         self.assertEqual(_connection_detail('seed_connect;dur=1300'), '建连 1.3 秒')
+
+    def test_step_packet_excludes_role_keepalives_empty_deltas_and_usage(self):
+        phases = []
+        timing = 'step_reuse;dur=0, step_send;dur=2, step_headers;dur=630'
+        body = (b': heartbeat\n\n' + frame({'role': 'assistant'}).read()
+                + b'data: {"choices":[],"usage":{"prompt_tokens":123}}\n\n'
+                + frame({'content': ''}).read())
+
+        class Frames(io.BytesIO):
+            headers = {'Server-Timing': timing}
+
+            def readline(self, *args, **kw):
+                if self.tell() == len(body):
+                    phases.append(('boundary', ''))
+                return super().readline(*args, **kw)
+
+        response = Frames(body + frame({'reasoning_content': 'thinking'}).read() +
+                          frame({'content': 'answer'}, 'stop').read())
+        with patch('revon_client.open_response', return_value=response):
+            result = self.client.stream_chat(self.messages, model='step-3.7-flash',
+                                             on_progress=lambda k, v: phases.append((k, v)))
+        self.assertEqual(result.text, 'answer')
+        self.assertEqual([k for k, _ in phases], ['boundary', 'packet', 'reasoning'])
+        self.assertIn('等待响应头 630 毫秒', phases[1][1])
+        self.assertIn('响应头后首个有效事件', phases[1][1])
 
     def test_empty_first_answer_is_repaired_and_both_requests_are_counted(self):
         usage = {'prompt_tokens': 4512, 'completion_tokens': 82}

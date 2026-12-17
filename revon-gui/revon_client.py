@@ -197,23 +197,26 @@ class GenerationCancelled(GatewayError):
     pass
 
 
-def _connection_detail(timing):
+def _connection_detail(timing, first_event_ms=None):
     """Keep only the local gateway's bounded numeric diagnostics in the saved timeline."""
     if timing == 'seed_reuse;dur=0':
         return '已复用连接'
     match = re.fullmatch(r'seed_connect;dur=([0-9]{1,8})', timing)
     if match:
         return f'建连 {int(match[1]) / 1000:.1f} 秒'
-    match = re.fullmatch(r'step_(connect|reuse);dur=([0-9]{1,8}), step_send;dur=[0-9]{1,8}, '
+    match = re.fullmatch(r'step_(connect|reuse);dur=([0-9]{1,8}), step_send;dur=([0-9]{1,8}), '
                          r'step_headers;dur=([0-9]{1,8})(, step_redial)?', timing)
     if not match:
         return ''
     if match[1] == 'reuse':
         connection = '已复用连接'
     else:
-        label = '建连（重连一次）' if match[4] else '建连'
+        label = '建连（重连一次）' if match[5] else '建连'
         connection = f'{label} {int(match[2])} 毫秒'
-    return f'{connection} · 等待响应头 {int(match[3])} 毫秒'
+    detail = f'{connection} · 发送 {int(match[3])} 毫秒 · 等待响应头 {int(match[4])} 毫秒'
+    if first_event_ms is not None:
+        detail += f' · 响应头后首个有效事件 {first_event_ms} 毫秒'
+    return detail
 
 
 def _admission_delay(req, error):
@@ -584,10 +587,13 @@ class RevonGatewayClient:
         tool_acc: dict[int, dict] = {}   # 按 index 累积 delta.tool_calls
         responses_replay = []
         from revon.openai_responses import replay_items
-        from revon.secret_http import SecretSSEFilter, iter_model_sse
+        from revon.secret_http import SecretSSEFilter, has_model_delta, iter_model_sse
         fence = SecretSSEFilter()
         try:
             with open_model_response(req, self.timeout, cancel_event, on_progress) as resp:
+                received_headers = time.perf_counter()
+                timing = getattr(resp, 'headers', {}).get('Server-Timing', '')
+                step_timing = timing.startswith('step_') and bool(_connection_detail(timing))
                 def safe_lines():
                     for upstream_line in iter_model_sse(resp):
                         yield from fence.feed(upstream_line).splitlines(keepends=True)
@@ -616,10 +622,6 @@ class RevonGatewayClient:
                                 break  # Only trailing usage was lost.
                             raise ModelStreamInterrupted("上游模型流式连接中断。")
                         raise GatewayError(f"上游流式请求失败：{str(ev['error'])[:500]}")
-                    if first_packet and on_progress:
-                        first_packet = False
-                        timing = getattr(resp, 'headers', {}).get('Server-Timing', '')
-                        on_progress('packet', _connection_detail(timing))
                     if isinstance(ev.get("usage"), dict):
                         usage = ev["usage"]
                     if not model_name and ev.get("model"):
@@ -627,6 +629,10 @@ class RevonGatewayClient:
                     choices = ev.get("choices") or []
                     if not isinstance(choices, list):
                         continue
+                    if first_packet and on_progress and (not step_timing or any(has_model_delta(c) for c in choices)):
+                        first_packet = False
+                        gap_ms = round((time.perf_counter() - received_headers) * 1000)
+                        on_progress('packet', _connection_detail(timing, gap_ms))
                     for choice in choices:
                         if not isinstance(choice, dict):
                             continue

@@ -75,6 +75,23 @@ def _read_result(message):
     return replace(message, content=json.dumps(result, ensure_ascii=False, separators=(',', ':')))
 
 
+def repeated_reads(calls, checkpoint, readers):
+    """Only coalesce an exact replay of the preceding audited, read-only batch."""
+    if not checkpoint or len(checkpoint) != len(calls):
+        return ()
+    results = []
+    for call, (name, args, result) in zip(calls, checkpoint):
+        fn = call['function']
+        if name not in readers or fn['name'] != name or result.get('error') or result['meta'].get('error_code'):
+            return ()
+        # All calls have gone through prepare_calls. Preserve types (False != 0)
+        # and order-sensitive lists, even when the model regenerates IDs.
+        if json.dumps(json.loads(fn['arguments']), sort_keys=True) != json.dumps(args, sort_keys=True):
+            return ()
+        results.append(result)
+    return results
+
+
 def model_messages(current, readers):
     """Leave saved messages, approvals, undo and resume checkpoints byte-for-byte intact."""
     if not readers:
