@@ -11,7 +11,7 @@ PAGES = {'/tools': 'tools', '/plugins': 'tools', '/config': 'config', '/models':
          '/agents': 'agents', '/connectors': 'connectors'}
 HELP = [
     ('/new', '新建对话'), ('/task 内容', '交给 revon 一个任务'), ('/model 名称', '切换模型'),
-    ('/effort 档位', '思考强度：默认/轻量/标准/深入/沉思'), ('/role 角色', '切换角色模板'),
+    ('/effort 档位', '思考强度：默认/轻量/标准/深入/超高/极限/沉思'), ('/role 角色', '切换角色模板'),
     ('/search', '联网搜索'), ('/tools', '工具与插件'), ('/config', '模型与配置'), ('/files', '文件与项目'),
     ('/changes', '代码变更'), ('/help', '打开命令面板'),
 ]
@@ -64,7 +64,7 @@ def parse(text, *, models=(), model_titles=None, roles=()):
         return ('model', chosen) if chosen else ('error', f'没有找到唯一匹配「{argument}」的模型。')
     if command == '/effort':
         level = _EFFORT_ALIASES.get(argument.lower()) if argument else None
-        return ('effort', level) if level else ('error', '思考强度可选：默认、轻量、标准、深入、沉思。')
+        return ('effort', level) if level else ('error', '思考强度可选：默认、轻量、标准、深入、超高、极限、沉思。')
     if command == '/role':
         if not argument:
             return ('roles', '')

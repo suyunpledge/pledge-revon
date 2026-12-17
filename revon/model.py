@@ -240,12 +240,9 @@ class Provider:
         return self.profile_for_model(self.default_model or (self.models[0] if self.models else ""))
 
     def capabilities_for_model(self, model: str) -> dict[str, Any]:
-        from .route_capabilities import effective_capabilities, native_token_limits
-        caps = effective_capabilities(self.route_capabilities, self.model_capabilities.get(model, {}))
-        native = native_token_limits(self.base_url, model)
-        if native and self.adapt:
-            caps = effective_capabilities({**native, "outputTokenBudget": native["maxOutputTokens"]}, caps)
-        return caps
+        from .route_capabilities import deployment_capabilities
+        return deployment_capabilities(self.base_url, model, self.route_capabilities,
+                                       self.model_capabilities.get(model, {}), wire=self.wire, adapt=self.adapt)
 
     def profile_for_model(self, model: str) -> VendorProfile:
         """按**本次实际调用的模型**识别厂商。
@@ -422,9 +419,12 @@ def _plan_and_shape(payload: dict[str, Any], messages: list[dict[str, Any]],
         for key in ("max_tokens", "max_completion_tokens"):
             if type(payload.get(key)) is int:
                 payload[key] = min(payload[key], capabilities["outputTokenBudget"])
-    if provider.wire == "openai" and "max_tokens" in payload:
-        from .route_capabilities import native_token_limits
-        if native_token_limits(provider.base_url, model):
+    if provider.wire == "openai":
+        from .route_capabilities import mimo_token_limits
+        from .stepfun import plan_model, prepare_chat
+        if provider.adapt and plan_model(provider.base_url, model):
+            prepare_chat(payload)
+        elif "max_tokens" in payload and mimo_token_limits(provider.base_url, model):
             legacy_limit = payload.pop("max_tokens")
             payload.setdefault("max_completion_tokens", legacy_limit)
     if options.get("flex", provider.flex) and provider.wire != "openai":
@@ -796,6 +796,10 @@ class HttpTransport:
                     raw = openai_responses.to_chat(raw, response_scope)
                 elif provider.wire == 'google':
                     raw = google_native.to_chat(raw, model)
+                else:
+                    from .stepfun import response_filter
+                    if normalize := response_filter(provider, model):
+                        normalize(raw)
                 wire_status = 'ok'
         except urllib.error.HTTPError as exc:
             headers_ms = round((time.monotonic() - wire_start) * 1000)

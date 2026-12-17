@@ -8,7 +8,7 @@ import sys
 import time
 import uuid
 
-from revon.route_capabilities import effective_capabilities
+from revon.route_capabilities import deployment_capabilities
 from revon.secrets import read_public_bytes, redact
 from revon.visual_input import image_data, MAX_BYTES, supports_vision
 from .local_tool_runtime import ToolFailure, _new_output, workspace_path
@@ -23,8 +23,9 @@ PATH = {'type': 'string', 'description': 'Workspace-relative path, or the attach
 def tools(provider, *, chat=False):
     model = provider.get('model', '')
     try:
-        caps = effective_capabilities(provider.get('routeCapabilities', {}),
-                                      provider.get('modelCapabilities', {}).get(model, {}))
+        caps = deployment_capabilities(provider.get('baseURL', ''), model, provider.get('routeCapabilities', {}),
+                                       provider.get('modelCapabilities', {}).get(model, {}),
+                                       wire=provider.get('wire', 'openai'), adapt=provider.get('adapt', True))
         vision = supports_vision(caps, model, provider.get('modelKinds', {}).get(model) or provider.get('modelKindId', ''))
     except (AttributeError, ValueError):
         vision = False

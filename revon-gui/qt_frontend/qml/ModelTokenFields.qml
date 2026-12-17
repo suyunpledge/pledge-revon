@@ -16,6 +16,8 @@ ColumnLayout {
         output.text = values?.outputTokenBudget || ""
         context.automatic = values?.automaticContext || ""
         output.automatic = values?.automaticOutput || ""
+        context.ceiling = Number(values?.contextCeiling || 0)
+        output.ceiling = Number(values?.outputCeiling || 0)
         legacyInput = values?.legacyInput || ""
     }
     function values() {
@@ -27,6 +29,8 @@ ColumnLayout {
         required property string label
         required property var presets
         property string automatic: ""
+        property int ceiling: 0
+        readonly property var available: !ceiling ? presets : presets.filter(n => n < ceiling).concat([ceiling])
         property alias text: entry.text
         Layout.fillWidth: true; spacing: 4
         Text { text: row.label; color: Theme.textSecondary; font.pixelSize: 12 }
@@ -47,12 +51,13 @@ ColumnLayout {
                 Layout.fillWidth: true; Layout.minimumWidth: 56; Layout.preferredWidth: 1
                 Layout.preferredHeight: implicitHeight; spacing: 4
                 Repeater {
-                    model: row.presets
+                    model: row.available
                     GlassButton {
                         required property int modelData
                         objectName: row.fieldName + "Preset" + modelData
                         material: limits.material; height: 32; width: Math.max(38, implicitWidth - 8)
-                        text: modelData === 1048576 ? "1M" : modelData === 384000 ? "384K" : (modelData / 1024) + "K"
+                        text: !row.presets.includes(modelData) ? String(modelData)
+                              : modelData === 1048576 ? "1M" : modelData === 384000 ? "384K" : (modelData / 1024) + "K"
                         tip: modelData + " tokens"; Accessible.name: row.label + " " + text
                         selected: entry.text.trim() === String(modelData) || entry.text.trim().toUpperCase() === text
                         Accessible.checkable: true; Accessible.checked: selected

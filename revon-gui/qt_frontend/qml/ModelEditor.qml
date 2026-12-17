@@ -19,12 +19,13 @@ Popup {
         for (let i = 0; i < rows.length; ++i) if (rows[i].id === currentId) return rows[i]
         return null
     }
-    readonly property var effortLevels: ["low", "medium", "high", "max"]
+    readonly property var effortLevels: ["low", "medium", "high", "xhigh", "max"]
     property var chosenEfforts: []
     property var tokenEdits: ({})
     readonly property var tokenModelIds: {
         const primary = modelField.text.trim()
-        return [primary, ...Object.keys(row?.tokenModels || {}).filter(name => name !== row?.model && name !== primary)].filter(Boolean)
+        return [primary, ...Object.keys(row?.tokenModels || {}).filter(name =>
+                (name !== row?.model || row?.modelPresets?.includes(name)) && name !== primary)].filter(Boolean)
     }
     function loadTokenFields() {
         const id = tokenModelChoice.currentText || modelField.text.trim()
@@ -36,10 +37,11 @@ Popup {
         for (const item of service.rows || []) {
             const key = item.providerKey || item.id
             const name = item.providerName || item.title
-            const terms = [name, item.title, item.label, item.modelBrand, item.providerLabel, item.displayBaseURL]
+            const terms = [name, item.title, item.label, item.modelBrand, item.providerLabel, item.displayBaseURL,
+                           ...Object.keys(item.tokenModels || {})]
             if (query && !terms.some(value => String(value || "").toLowerCase().includes(query))) continue
             if (!groups.has(key)) groups.set(key, { key: key, name: name, icon: item.providerIcon || "", first: item.id, count: 0 })
-            groups.get(key).count++
+            groups.get(key).count += Math.max(1, Object.keys(item.tokenModels || {}).length)
         }
         return Array.from(groups.values())
     }
@@ -143,7 +145,8 @@ Popup {
                 if (editor.providers.length && !editor.service.busy) {
                     editor.currentId = editor.providers[0].first
                     editor.load()
-                    routeChoice.forceActiveFocus(Qt.TabFocusReason)
+                    if (routeChoice.visible) routeChoice.forceActiveFocus(Qt.TabFocusReason)
+                    else modelField.forceActiveFocus(Qt.TabFocusReason)
                 }
             }
             leftPadding: 12; rightPadding: 8; selectByMouse: true
@@ -197,6 +200,7 @@ Popup {
                 }
                 AppComboBox {
                     id: routeChoice; objectName: "providerModelChoice"; Layout.preferredWidth: Math.min(220, routeHeader.width * 0.48)
+                    visible: !editor.row?.modelPresets?.length || editor.providerModels.length > 1
                     Layout.preferredHeight: 36; Accessible.name: "供应商下的模型配置"
                     enabled: !editor.service.busy
                     model: editor.providerModels; textRole: "choiceTitle"; valueRole: "id"
@@ -256,6 +260,7 @@ Popup {
                         FieldLabel { text: "协议" }
                         AppComboBox {
                             id: wireBox; objectName: "editWire"
+                            enabled: !editor.row?.fixedEndpoint
                             Accessible.name: "协议"
                             Layout.fillWidth: true; Layout.preferredHeight: 38
                             model: editor.service.wires; textRole: "label"; valueRole: "value"; leftPadding: 12
@@ -265,8 +270,19 @@ Popup {
                         }
                     }
                 }
+                ModelPresets {
+                    material: editor.material
+                    choices: editor.row?.modelPresets || []
+                    current: modelField.text.trim()
+                    onPicked: modelId => {
+                        modelField.text = modelId
+                        tokenModelChoice.currentIndex = 0
+                        editor.loadTokenFields()
+                        editor.service.clearStatus()
+                    }
+                }
                 FieldLabel { text: "接口地址 · Base URL" }
-                EditField { id: urlField; objectName: "editEndpoint"; Accessible.name: "接口地址"; placeholderText: "https://api.example.com/v1"; inputMethodHints: Qt.ImhUrlCharactersOnly | Qt.ImhNoPredictiveText }
+                EditField { id: urlField; objectName: "editEndpoint"; readOnly: !!editor.row?.fixedEndpoint; Accessible.name: "接口地址"; placeholderText: "https://api.example.com/v1"; inputMethodHints: Qt.ImhUrlCharactersOnly | Qt.ImhNoPredictiveText }
                 RowLayout {
                     Layout.fillWidth: true; spacing: 12
                     ColumnLayout {
@@ -283,7 +299,13 @@ Popup {
                 FieldLabel { visible: tokenModelChoice.visible; text: "设置输入输出的模型" }
                 AppComboBox {
                     id: tokenModelChoice; objectName: "tokenModelChoice"; visible: count > 1
-                    Layout.fillWidth: true; Accessible.name: "设置输入输出的模型"
+                    Layout.fillWidth: true; Layout.preferredHeight: 38; Accessible.name: "设置输入输出的模型"
+                    textInset: 12
+                    background: GlassSurface { material: editor.material; radius: 10; emphasis: tokenModelChoice.activeFocus ? 0.6 : 0 }
+                    contentItem: Text {
+                        text: tokenModelChoice.displayText; textFormat: Text.PlainText; color: Theme.textPrimary
+                        verticalAlignment: Text.AlignVCenter; elide: Text.ElideRight
+                    }
                     model: editor.tokenModelIds
                     iconSources: indexIcons(editor.tokenModelIds, id => id, id => controller.modelIcon(id, urlField.text))
                     onCurrentTextChanged: if (tokenLimits) editor.loadTokenFields()
@@ -311,14 +333,18 @@ Popup {
                         background: GlassSurface { material: editor.material; radius: 10; tint: "#56212d38" }
                         onActivated: editor.service.clearStatus()
                     }
-                    Repeater {
-                        model: editor.effortLevels
-                        GlassButton {
-                            required property string modelData
-                            visible: effortMode.currentValue === "custom"
-                            material: editor.material; text: modelData; height: 34
-                            selected: editor.chosenEfforts.indexOf(modelData) >= 0
-                            onClicked: editor.toggleEffort(modelData)
+                    Flow {
+                        visible: effortMode.currentValue === "custom"
+                        Layout.fillWidth: true; Layout.preferredWidth: 1; Layout.preferredHeight: implicitHeight
+                        spacing: 5
+                        Repeater {
+                            model: editor.effortLevels
+                            GlassButton {
+                                required property string modelData
+                                material: editor.material; text: modelData; height: 34
+                                selected: editor.chosenEfforts.indexOf(modelData) >= 0
+                                onClicked: editor.toggleEffort(modelData)
+                            }
                         }
                     }
                 }

@@ -11,6 +11,8 @@ import re
 from types import MappingProxyType
 from typing import Any
 
+from .stepfun import STEP5_EFFORTS
+
 
 @dataclass(frozen=True)
 class ModelKind:
@@ -106,6 +108,14 @@ _KINDS = (
           aliases=("gemini-3.8-flash-tiered",), evidence="local_client"),
     _kind("stepfun.step5", "stepfun", "stepfun.step5", "step-5-preview",
           traits=("always_reasoning",), evidence="registry_trace"),
+    _kind("stepfun.step5.release", "stepfun", "stepfun.step5", "step-5",
+          overrides=(("reasoning_efforts", STEP5_EFFORTS),),
+          traits=("always_reasoning", "vision", "native_tool_replay", "prompt_cache_details"), evidence="live"),
+    _kind("stepfun.step3.7.flash", "stepfun", "stepfun.step3.7", "step-3.7-flash",
+          traits=("always_reasoning", "vision", "native_tool_replay", "prompt_cache_details"), evidence="live"),
+    _kind("stepfun.step3.5.flash.2603", "stepfun", "stepfun.step3.5", "step-3.5-flash-2603",
+          overrides=(("reasoning_efforts", ("low", "high")),),
+          traits=("always_reasoning", "native_tool_replay", "prompt_cache_details"), evidence="live"),
 )
 
 MODEL_KINDS = MappingProxyType({kind.id: kind for kind in _KINDS})

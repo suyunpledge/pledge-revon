@@ -639,7 +639,7 @@ class ChatController(QObject):
     @Slot(str)
     def setReasoning(self, value):
         from . import effort
-        if self._busy or value not in effort.LEVELS:
+        if self._busy or value not in effort.ALL_LEVELS:
             return
         self._reasoning = value
         self._save_preferences()

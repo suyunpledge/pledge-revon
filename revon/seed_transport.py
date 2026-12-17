@@ -11,6 +11,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, ProxyHandler, build_opener, getproxies, proxy_bypass
 
+from .stepfun import PLAN_URL
+
 
 HOST = 'ark.cn-beijing.volces.com'
 CHAT_PATH = '/api/coding/v3/chat/completions'
@@ -38,7 +40,7 @@ class SeedHeaderInterrupted(ConnectionError):
 def _time_left(deadline):
     left = deadline - monotonic()
     if left <= 0:
-        raise TimeoutError('Seed connection deadline expired')
+        raise TimeoutError('Model connection deadline expired')
     return left
 
 
@@ -60,7 +62,7 @@ class _AgentPlanConnection(HTTPSConnection):
                 error = exc
                 sock.close()
                 _time_left(self.dial_deadline)
-        raise error or OSError('Could not resolve Seed endpoint')
+        raise error or OSError('Could not resolve model endpoint')
 
     def connect(self):
         self._create_connection = self._dial
@@ -81,21 +83,17 @@ class _ConnectedHTTPSHandler(HTTPSHandler):
         return self.do_open(lambda host, **kwargs: self.connection, request)
 
 
-def open_agent_plan(request, *, timeout, first_progress_deadline=None, timings=None):
-    """On a direct Ark route, retry only a failed handshake before transmitting a POST."""
-    if (request.full_url != AGENT_PLAN_CHAT_URL or request.get_method() != 'POST' or
-            request.host != HOST or request.has_proxy()):
-        raise ValueError('Unexpected direct Seed Agent Plan request')
+def _connect_plan(host, timeout, timings, *, label, first_limit, first_progress_deadline=None):
+    """Only TCP/TLS may retry here. No headers, credentials or request body have been sent."""
     from .request_timing import transient_disconnect
-    from .secret_http import NoCredentialRedirect
     start = monotonic()
-    deadline = start + min(timeout, 2 * CONNECT_TIMEOUT)
+    deadline = start + min(timeout, first_limit + CONNECT_TIMEOUT)
     if first_progress_deadline is not None:
         deadline = min(deadline, first_progress_deadline)
     for attempt in range(2):
         remaining = _time_left(deadline)
-        budget = min(remaining, CONNECT_TIMEOUT)
-        conn = _AgentPlanConnection(HOST, timeout=budget)
+        budget = min(remaining, CONNECT_TIMEOUT if attempt else first_limit)
+        conn = _AgentPlanConnection(host, timeout=budget)
         conn.set_debuglevel(0)
         conn.dial_deadline = min(deadline, monotonic() + budget)
         conn.first_progress_deadline = first_progress_deadline
@@ -103,23 +101,34 @@ def open_agent_plan(request, *, timeout, first_progress_deadline=None, timings=N
             conn.connect()
             _time_left(conn.dial_deadline)
             if timings is not None:
-                timings['seed_connection'] = f'seed_connect;dur={round((monotonic() - start) * 1000)}'
-                timings['seed_connect_attempts'] = attempt + 1
+                timings[label + '_connection'] = f'{label}_connect;dur={round((monotonic() - start) * 1000)}'
+                timings[label + '_connect_attempts'] = attempt + 1
             break
         except OSError as exc:
             conn.close()
             if timings is not None:
-                timings['seed_connection'] = f'seed_connect_failed;dur={round((monotonic() - start) * 1000)}'
-                timings['seed_connect_attempts'] = attempt + 1
+                timings[label + '_connection'] = f'{label}_connect_failed;dur={round((monotonic() - start) * 1000)}'
+                timings[label + '_connect_attempts'] = attempt + 1
             if (attempt or isinstance(exc, ssl.SSLCertVerificationError) or
                     not transient_disconnect(exc) or monotonic() >= deadline):
                 raise URLError(exc) from exc
         except BaseException:
             conn.close()
             raise
-    # urllib now owns this single connection and its response. Never reconnect on send.
+    # A dropped socket after this point must not trigger an implicit second POST.
     conn.auto_open = False
     conn.timeout = timeout
+    return conn
+
+
+def open_agent_plan(request, *, timeout, first_progress_deadline=None, timings=None):
+    """On a direct Ark route, retry only a failed handshake before transmitting a POST."""
+    if (request.full_url != AGENT_PLAN_CHAT_URL or request.get_method() != 'POST' or
+            request.host != HOST or request.has_proxy()):
+        raise ValueError('Unexpected direct Seed Agent Plan request')
+    from .secret_http import NoCredentialRedirect
+    conn = _connect_plan(HOST, timeout, timings, label='seed', first_limit=CONNECT_TIMEOUT,
+                         first_progress_deadline=first_progress_deadline)
     try:
         conn.sock.settimeout(timeout if first_progress_deadline is None else
                              min(timeout, _time_left(first_progress_deadline)))
@@ -154,7 +163,10 @@ class _ChatTransport:
                 self.idle.close()
                 self.idle = None
 
-    def _take(self, timeout, scope, route):
+    def _new_connection(self, target, timeout, timings):
+        return HTTPSConnection(target, timeout=timeout)
+
+    def _take(self, timeout, scope, route, timings=None):
         with self.lock:
             connection, self.idle = self.idle, None
             expired = monotonic() - self.saved_at >= MAX_IDLE or route != self.idle_route
@@ -166,6 +178,9 @@ class _ChatTransport:
                 pending = getattr(sock, 'pending', None)
                 if (not expired and sock and not (pending and pending())
                         and not select.select([sock], [], [], 0)[0]):
+                    if timings is not None:
+                        timings[self.label + '_connection'] = f'{self.label}_reuse;dur=0'
+                        timings['connect_ms'] = 0
                     return connection
             except (OSError, ValueError):
                 pass
@@ -178,7 +193,7 @@ class _ChatTransport:
             from .http_transport import scoped_https_connection
             conn = scoped_https_connection(scope, target, deadline)
         else:
-            conn = HTTPSConnection(target, timeout=deadline)
+            conn = self._new_connection(target, deadline, timings)
         if proxy:
             conn.set_tunnel(host, 443)
         return conn
@@ -191,7 +206,8 @@ class _ChatTransport:
         connection.close()
 
     @contextmanager
-    def open(self, request, *, timeout, timings=None, cancel_event=None, probe_reuse=False, route=('', '')):
+    def open(self, request, *, timeout, timings=None, cancel_event=None, probe_reuse=False, route=('', ''),
+             can_reuse=None):
         if request.full_url != self.url or request.get_method() != 'POST':
             raise ValueError('Unexpected model request destination')
         from .http_transport import cancellable_https
@@ -201,12 +217,13 @@ class _ChatTransport:
         try:
             with lease as scope:
                 connect_timeout = min(timeout, FIRST_CONNECT_TIMEOUT) if probe_reuse else timeout
-                conn = self._take(connect_timeout, scope, route)
+                conn = self._take(connect_timeout, scope, route, timings)
                 if scope is not None and conn.sock is not None:
                     scope.register(conn.sock)
                 with self._exchange(conn, request, timeout, timings, probe_reuse) as response:
                     yield response
-                reusable = not response.will_close and conn.sock is not None
+                reusable = (not response.will_close and conn.sock is not None
+                            and (can_reuse is None or can_reuse()))
         except BaseException:
             reusable = False
             raise
@@ -237,10 +254,10 @@ class _ChatTransport:
                 if self.label == 'seed':
                     raise SeedConnectFailed(str(exc)) from exc
                 raise
-        if timings is not None:
+        if timings is not None and fresh:
             duration = round((monotonic() - start) * 1000)
-            timings['connect_ms'] = duration if fresh else 0
-            timings[timing_key] = f'{self.label}_connect;dur={duration}' if fresh else f'{self.label}_reuse;dur=0'
+            timings['connect_ms'] = duration
+            timings[timing_key] = f'{self.label}_connect;dur={duration}'
         sock = conn.sock
         sock.settimeout(timeout)
         sent_at = monotonic()
@@ -315,6 +332,27 @@ class SeedTransport(_ChatTransport):
             else:
                 self.connect_failures = 0
             yield response
+
+
+class StepPlanTransport(_ChatTransport):
+    """One short-lived, direct connection for the gateway's Step Plan tool loop."""
+    url = PLAN_URL + '/chat/completions'
+    label = 'step'
+    error_body_limit = 2 * 1024 * 1024
+
+    @staticmethod
+    def server_timing(timings):
+        # Only locally measured durations. Never forward upstream diagnostic headers.
+        fields = [timings['step_connection'], f"step_send;dur={timings['send_ms']}",
+                  f"step_headers;dur={timings['header_wait_ms']}"]
+        if timings.get('step_connect_attempts', 0) > 1:
+            fields.append('step_redial')
+        return ', '.join(fields)
+
+    def _new_connection(self, target, timeout, timings):
+        if target != urlsplit(self.url).hostname:
+            raise ValueError('Unexpected Step Plan host')
+        return _connect_plan(target, timeout, timings, label=self.label, first_limit=FIRST_CONNECT_TIMEOUT)
 
 
 class MimoTransport(_ChatTransport):

@@ -120,11 +120,14 @@ def _choice_progress(choice):
     return False
 
 
-def redact_response(data):
+def redact_response(data, *, normalize_event=None):
     """Keep JSON/JSONL framing intact while masking scalar credential values."""
     text = data.decode('utf-8', 'replace') if isinstance(data, bytes) else str(data)
     try:
-        return json.dumps(redact(json.loads(text)), ensure_ascii=False).encode('utf-8')
+        event = json.loads(text)
+        if normalize_event:
+            normalize_event(event)
+        return json.dumps(redact(event), ensure_ascii=False).encode('utf-8')
     except ValueError:
         lines = text.splitlines()
         try:
@@ -136,7 +139,8 @@ def redact_response(data):
 
 class SecretSSEFilter:
     """Redact logical content across SSE frames, not just consecutive bytes."""
-    def __init__(self):
+    def __init__(self, *, normalize_event=None):
+        self._normalize_event = normalize_event
         self._channels = {}
 
     def _text(self, event, path, channel):
@@ -204,6 +208,8 @@ class SecretSSEFilter:
             # Malformed frames do not get an unchecked output bypass.
             return b''
         if not isinstance(event, dict): return b''
+        if self._normalize_event:
+            self._normalize_event(event)
         if not isinstance(event.get('choices', []), list): return b''
         if any(not isinstance(c, dict) for c in event.get('choices', [])): return b''
         terminal = event.get('type') in {'message_stop', 'content_block_stop', 'error'}

@@ -1,6 +1,6 @@
 """思考强度（reasoning effort）档位：当前模型支持哪些档、实际发送哪一档。
 
-桌面端五档（与 Tk 版一致）：``off``（不发送思考参数，按模型默认）/ ``low`` /
+桌面端基础五档（有明确支持时另提供 xhigh 和 max）：``off``（不发送思考参数，按模型默认）/ ``low`` /
 ``medium`` / ``high`` / ``contemplate``（沉思：按 high 发送，并打开 revon 任务沉思，
 即用户层 ``thinking.mode = on``）。前四档能否生效看两处，按优先级：
 
@@ -15,7 +15,10 @@ from __future__ import annotations
 
 LEVELS = ('off', 'low', 'medium', 'high', 'contemplate')
 EFFORTS = LEVELS[1:4]
-LABELS = {'off': '默认', 'low': '轻量', 'medium': '标准', 'high': '深入', 'contemplate': '沉思'}
+ALL_EFFORTS = (*EFFORTS, 'xhigh', 'max')
+ALL_LEVELS = ('off', *ALL_EFFORTS, 'contemplate')
+LABELS = {'off': '默认', 'low': '轻量', 'medium': '标准', 'high': '深入',
+          'xhigh': '超高', 'max': '极限', 'contemplate': '沉思'}
 # Tk 版同一映射：关闭→任务沉思 off，沉思→on，其余→smart（按任务复杂度自动）。
 TASK_THINKING = {'off': 'off', 'contemplate': 'on'}
 
@@ -49,8 +52,12 @@ def _support(provider):
     if not isinstance(provider, dict) or not provider:
         return {'levels': list(LEVELS[:4]), 'hint': '', 'supported': True}
     declared = _declared(provider)
+    from revon.stepfun import plan_model
+    spec = plan_model(provider.get('baseURL'), provider.get('model'), provider.get('wire', 'openai'))
+    if spec and provider.get('adapt', True) and declared is not None:
+        declared = [value for value in declared if value in spec.efforts]
     if declared is not None:
-        levels = ['off', *(level for level in EFFORTS if level in declared)]
+        levels = ['off', *(level for level in ALL_EFFORTS if level in declared)]
         if len(levels) == 1:
             return {'levels': levels, 'supported': False,
                     'hint': '此模型配置未声明可用的思考强度，按模型默认运行。'}
@@ -71,7 +78,8 @@ def _support(provider):
         return {'levels': ['off'], 'supported': False,
                 'hint': f'{profile.label} 的思考档位尚未核实，按模型默认运行。'}
     if style and efforts:
-        levels = ['off', *(level for level in EFFORTS if level in efforts)]
+        available = ALL_EFFORTS if 'xhigh' in efforts else EFFORTS
+        levels = ['off', *(level for level in available if level in efforts)]
         if len(levels) == 1:
             levels = ['off', 'high'] if 'max' in efforts else levels
         return {'levels': levels, 'supported': len(levels) > 1,
@@ -85,10 +93,10 @@ def effective(level, levels):
     """The level actually sent: the highest supported level not above the choice."""
     if level in levels:
         return level
-    if level not in LEVELS:
+    if level not in ALL_LEVELS:
         return 'off'
-    rank = LEVELS.index(level)
-    below = [item for item in levels if LEVELS.index(item) <= rank]
+    rank = ALL_LEVELS.index(level)
+    below = [item for item in levels if ALL_LEVELS.index(item) <= rank]
     return below[-1] if below else levels[0]
 
 

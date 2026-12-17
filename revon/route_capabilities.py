@@ -11,6 +11,8 @@ import json
 import math
 from urllib.parse import urlsplit
 
+from .stepfun import plan_model
+
 
 _LIMITS = {"contextWindow", "maxInputTokens", "maxOutputTokens", "outputTokenBudget"}
 _FLAGS = {"tools", "vision", "stream"}
@@ -50,7 +52,29 @@ def effective_capabilities(route, model):
     return out
 
 
-def native_token_limits(base_url, model):
+def native_token_limits(base_url, model, wire="openai"):
+    """Ceilings on a known deployment, independent of the output field dialect."""
+    if spec := plan_model(base_url, model, wire):
+        return {"contextWindow": spec.context, "maxOutputTokens": spec.output}
+    return mimo_token_limits(base_url, model)
+
+
+def deployment_capabilities(base_url, model, route, constraints, *, wire="openai", adapt=True):
+    """The model menu, vision tool catalog and transport share one deployment contract."""
+    caps = effective_capabilities(route, constraints)
+    if not adapt:
+        return caps
+    if spec := plan_model(base_url, model, wire):
+        native = {"contextWindow": spec.context, "maxOutputTokens": spec.output,
+                  "vision": spec.vision, "reasoningEfforts": list(spec.efforts)}
+    elif native := mimo_token_limits(base_url, model):
+        native["outputTokenBudget"] = native["maxOutputTokens"]
+    else:
+        return caps
+    return effective_capabilities(native, caps)
+
+
+def mimo_token_limits(base_url, model):
     """Published context and output ceilings on Xiaomi's own MiMo V2.6 endpoints."""
     if model in ("mimo-v2.6-pro", "mimo-v2.6-flash", "mimo-v2.6-pro-ultraspeed"):
         try:

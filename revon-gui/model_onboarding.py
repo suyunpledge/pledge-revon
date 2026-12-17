@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from revon import stepfun
 from revon.secret_http import open_authenticated
 from revon.route_capabilities import effective_capabilities, native_token_limits
 from revon.opencode import USER_AGENT as OPENCODE_USER_AGENT, model_list_url
@@ -67,6 +68,10 @@ VENDORS: tuple[Vendor, ...] = (
            color="#3859FF", letter="智"),
     _catalog_vendor("qwen", "通义千问 · 多地域", ("qwen3-coder-plus", "qwen-plus"),
                     "https://bailian.console.aliyun.com/?apiKey=1", color="#615CED", letter="通"),
+    _catalog_vendor(stepfun.PLAN_ID, "Step Plan 套餐 · 三款模型", tuple(stepfun.PLAN_MODELS),
+                    "https://platform.stepfun.com", color="#1F7AEC", letter="阶"),
+    _catalog_vendor("stepfun", "标准 API · 按量付费", ("step-3.7-flash",),
+                    "https://platform.stepfun.com", color="#1F7AEC", letter="阶"),
     _catalog_vendor("openrouter", "多厂商模型路由", ("openrouter/auto",),
                     "https://openrouter.ai/keys", color="#695BE8", letter="O"),
     _catalog_vendor("opencode-go", "Go 订阅套餐", ("kimi-k3", "glm-5.3"),
@@ -125,6 +130,9 @@ def _connection(vendor_id, api_key, base_url, *, testing=False):
     if v is None:
         raise ValueError("请选择模型厂商。")
     address = check_address(v.base_url if base_url is None else base_url)
+    check_step_route(v.id, address, v.wire)
+    if v.id == "stepfun" and stepfun.is_plan(address):
+        raise ValueError("请选择「阶跃星辰 Step Plan」，套餐密钥与标准 API 分开保存。")
     if testing and model_list_url(address):
         return v, "", address
     key = api_key.strip()
@@ -132,6 +140,11 @@ def _connection(vendor_id, api_key, base_url, *, testing=False):
         raise ValueError("请先粘贴 API 密钥。")
     check_key(key)
     return v, "" if v.keyless else key, address
+
+
+def check_step_route(vendor_id, address, wire):
+    if vendor_id == stepfun.PLAN_ID and (not stepfun.is_plan(address) or wire != "openai"):
+        raise ValueError("Step Plan 仅使用套餐专用地址和 OpenAI 兼容协议。请为其他地址单独添加供应商。")
 
 
 def check_key(key: str) -> None:
@@ -172,16 +185,22 @@ def token_fields(config, model):
     fields = {key: str(declared.get(key, "")) for key in ("contextWindow", "outputTokenBudget")}
     if declared.get("maxInputTokens") and "contextWindow" not in declared:
         fields["legacyInput"] = str(declared["maxInputTokens"])
-    native = native_token_limits(config.get("baseURL", ""), model) if config.get("adapt", True) else {}
+    address, wire = config.get("baseURL", ""), config.get("wire", "openai")
+    native = native_token_limits(address, model, wire) if config.get("adapt", True) else {}
     route = config.get("routeCapabilities")
     route = route if isinstance(route, dict) else {}
     windows = [n for n in (native.get("contextWindow"), route.get("contextWindow")) if type(n) is int and n > 0]
     if windows:
         fields["automaticContext"] = str(min(windows))
     if native:
+        spec = stepfun.plan_model(address, model, wire)
         ceilings = (native["maxOutputTokens"], declared.get("maxOutputTokens"),
                     route.get("maxOutputTokens"), route.get("outputTokenBudget"))
-        fields["automaticOutput"] = str(min(n for n in ceilings if type(n) is int and n > 0))
+        ceiling = min(n for n in ceilings if type(n) is int and n > 0)
+        fields["automaticOutput"] = str(min(ceiling, spec.default_output) if spec else ceiling)
+        if spec:
+            fields["contextCeiling"] = fields["automaticContext"]
+            fields["outputCeiling"] = str(ceiling)
     return fields
 
 
@@ -208,7 +227,7 @@ def set_token_fields(config, model, values):
     if "contextWindow" in caps and "contextWindow" not in by_model.get(model, {}):
         caps.pop("maxInputTokens", None)
     route = config.get("routeCapabilities") or {}
-    effective = effective_capabilities(native_token_limits(config.get("baseURL", ""), model),
+    effective = effective_capabilities(native_token_limits(config.get("baseURL", ""), model, config.get("wire", "openai")),
                                        effective_capabilities(route, caps))
     for field, label in labels:
         if field in caps and caps[field] > effective[field]:
@@ -268,6 +287,13 @@ def apply_key(home: Path, vendor_id: str, api_key: str, *, model: str | None = N
         row = {"id": v.id, "name": f"provider:{v.id}"}
         rows.append(row)
     config = dict(row.get("config") or {})
+    if v.id == stepfun.PLAN_ID:
+        extras = config.get("models") or []
+        if not isinstance(extras, list) or not all(isinstance(item, str) for item in extras):
+            return {"ok": False, "error": "Step Plan 模型列表格式错误，原配置已保留。"}
+        config["models"] = list(dict.fromkeys([*v.models, *extras]))
+        if config.get("smallModel") == config.get("model"):
+            config["smallModel"] = chosen
     config.update(wire=wire, baseURL=address, model=chosen)
     if token_limits:
         try:
@@ -316,12 +342,23 @@ def verify_model(row_id, config, *, home, opener=open_authenticated):
     route.apply_patch([{'id': row_id, 'name': 'provider:verify', 'config': config}])
     transport = HttpTransport(timeout=30, response_opener=opener, history_home=home)
     provider = ModelRouter.from_config(route, transport=transport).providers[row_id]
+    spec = stepfun.plan_model(provider.base_url, model, provider.wire)
+    options = {"max_tokens": 32}
+    if spec:
+        # A short probe can otherwise finish inside reasoning and never emit an answer.
+        limits = provider.capabilities_for_model(model)
+        options["max_tokens"] = min(512, limits.get("maxOutputTokens", 512))
+        efforts = limits.get("reasoningEfforts", ())
+        if efforts:
+            options["reasoning_effort"] = efforts[0]
     try:
-        text, _, meta = transport.complete(provider, model, [{'role': 'user', 'content': 'Reply OK.'}], max_tokens=32)
+        text, _, meta = transport.complete(provider, model, [{'role': 'user', 'content': 'Reply OK.'}], **options)
     except TransportError as exc:
         status = f'HTTP {exc.http_status} · ' if exc.http_status else ''
         hint = HINTS.get(exc.error_kind) or '模型调用失败，请检查模型 ID、接口和请求记录。'
         return {'ok': False, 'error': f'{model} · {status}{hint}'}
+    if spec and (not text.strip() or meta.get("finish_reason") in ("length", "max_tokens", "content_filter")):
+        return {"ok": False, "error": f"{model} 已响应，未返回完整正文。请检查输出长度和套餐状态。"}
     if not (text or meta.get('finish_reason') or meta['assistant_message'].get('reasoning_content')):
         return {'ok': False, 'error': f'{model} 的接口已响应，但未返回有效的推理结果。'}
     return {'ok': True, 'message': f'{model} 已通过推理验证。'}
@@ -381,12 +418,19 @@ def probe(address: str, key: str, *, wire: str = "openai", keyless: bool = False
         data = None
     models = data.get("data", data.get("models")) if isinstance(data, dict) and not data.get("error") else None
     if isinstance(models, list):
+        found = set()
         for item in models:
             if isinstance(item, dict):
                 item = item.get("id") or item.get("name") or item.get("model")
             if not isinstance(item, str) or not item.strip():
                 break
+            found.add(item.strip())
         else:
+            if wire == "openai" and stepfun.is_plan(address):
+                missing = [name for name in stepfun.PLAN_MODELS if name not in found]
+                if missing:
+                    return {"ok": False, "error": "Step Plan 目录未列出 " + "、".join(missing) + "。请核对套餐或单独验证模型。"}
+                return {"ok": True, "message": "Step Plan 已列出全部三款模型。可点击「验证模型」测试实际调用。"}
             if public_list:
                 return {"ok": True, "message": f"已连接公开目录，共 {len(models)} 个模型。密钥和套餐权限将在调用模型时验证。"}
             return {"ok": True, "message": f"模型目录已连接，共 {len(models)} 个模型。推理权限需要单独验证。"}

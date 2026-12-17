@@ -157,9 +157,10 @@ class GatewayConfig:
         self.upstream_wire = upstream_wire    # wire the *upstream* speaks
         self.model_map = model_map or {}
         self.proxy = proxy
-        from .seed_transport import MimoTransport, SeedTransport
+        from .seed_transport import MimoTransport, SeedTransport, StepPlanTransport
         self.seed_transport = SeedTransport()
         self.mimo_transport = MimoTransport()
+        self.step_transport = StepPlanTransport()
         self.gateway_token = gateway_token    # trusted gateway authentication only
         if gateway_token:
             from .secrets import _remember
@@ -330,6 +331,7 @@ class GatewayConfig:
     def close_runtime(self):
         self.seed_transport.close()
         self.mimo_transport.close()
+        self.step_transport.close()
         with self._context_lock:
             for ctx in self._contexts.values():
                 ctx.session.close()
@@ -1007,11 +1009,20 @@ def build_handler(cfg: GatewayConfig):
                 if startup_limit is not None:
                     first_deadline = time.monotonic() + startup_limit
                 from .provider_requests import open_recorded
+                from .stepfun import response_filter
+                normalize = response_filter(provider, payload.get("model"))
+                step_stream = (normalize is not None and cfg.proxy == '' and self.command == 'POST'
+                               and url == cfg.step_transport.url and payload.get('stream') is True)
+                stream_complete = False
                 mimo_route = None
                 if url == MIMO_CHAT_URL and self.command == 'POST' and provider and provider.wire == 'openai':
                     mimo_route = cfg.mimo_transport.route(provider._credential._account_fingerprint, cfg.proxy)
                 if mimo_route is not None:
                     opener, options = cfg.mimo_transport.open, {'timings': timings, 'route': mimo_route}
+                elif step_stream:
+                    opener, options = cfg.step_transport.open, {
+                        'timings': timings, 'route': ('', provider._credential._account_fingerprint),
+                        'can_reuse': lambda: stream_complete}
                 elif seed and not cfg.proxy:
                     opener, options = cfg.seed_transport.open, {'timings': timings}
                 else:
@@ -1036,7 +1047,9 @@ def build_handler(cfg: GatewayConfig):
                     if "text/event-stream" in ctype:
                         self.send_response(response.status)
                         self.send_header("Content-Type", ctype)
-                        if timings:
+                        if step_stream:
+                            self.send_header("Server-Timing", cfg.step_transport.server_timing(timings))
+                        elif timings:
                             self.send_header("Server-Timing", timings.get('mimo_connection') or timings['seed_connection'])
                         # close on completion, otherwise the client waits for the stream to end forever
                         self.send_header("Cache-Control", "no-cache")
@@ -1045,7 +1058,7 @@ def build_handler(cfg: GatewayConfig):
                         self.end_headers()
                         self._upstream_started = True
                         from .secret_http import SecretSSEFilter, iter_model_sse
-                        fence = SecretSSEFilter()
+                        fence = SecretSSEFilter(normalize_event=normalize)
                         progress_timeout = (SEED_OFFICE_PROGRESS_TIMEOUT if seed and
                             self.headers.get('X-Keystone-Retryable-Office') == '1' else None)
                         if google:
@@ -1058,6 +1071,8 @@ def build_handler(cfg: GatewayConfig):
                                                     first_progress_deadline=first_deadline,
                                                     require_productive_delta=idle_limit is not None)
                         for chunk in chunks:
+                            if step_stream and chunk.startswith(b'data:') and chunk[5:].strip() == b'[DONE]':
+                                stream_complete = True
                             observer.feed(chunk)
                             self.wfile.write(fence.feed(chunk))
                             self.wfile.flush()
@@ -1066,7 +1081,7 @@ def build_handler(cfg: GatewayConfig):
                     else:
                         from .secrets import redact
                         from .secret_http import redact_response
-                        data = redact_response(response.read())
+                        data = redact_response(response.read(), normalize_event=normalize)
                         if responses:
                             data = json.dumps(openai_responses.to_chat(json.loads(data), response_scope),
                                               ensure_ascii=False).encode("utf-8")
@@ -1101,6 +1116,10 @@ def build_handler(cfg: GatewayConfig):
                 connect = timings.get('seed_connection')
                 if connect and 'seed_connect_attempts' in timings:
                     cfg.log.write(f"Seed connection: {connect}, handshake attempts={timings['seed_connect_attempts']}")
+                if 'step_connection' in timings:
+                    cfg.log.write(f"Step connection: {timings['step_connection']}, "
+                                  f"handshakes={timings.get('step_connect_attempts', 0)}, "
+                                  f"header_wait_ms={timings.get('header_wait_ms')}")
                 cfg.log.write(f"upstream error: {exc!r}")
                 self._upstream_failure(exc)
 
@@ -1213,7 +1232,8 @@ def build_handler(cfg: GatewayConfig):
                     from .request_execution import UsageObserver
                     observer = UsageObserver()
                     from .secret_http import SecretSSEFilter, iter_model_sse
-                    fence = SecretSSEFilter()
+                    from .stepfun import response_filter
+                    fence = SecretSSEFilter(normalize_event=response_filter(provider, model))
                     chunks = (openai_responses.stream_chat(response, model, scope) if responses else
                               iter_model_sse(response, expected_choices=upstream_payload.get('n', 1)))
                     for raw_line in chunks:

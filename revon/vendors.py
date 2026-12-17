@@ -48,6 +48,7 @@ import urllib.parse
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable
 from .model_kinds import manufacturer_for_model, resolve_model_kind
+from .stepfun import plan_model
 
 # --------------------------------------------------------------------------- #
 # data model
@@ -591,6 +592,10 @@ def profile_for(
         profile = PROFILES[vid]
         if kind and vid != "local":
             profile = replace(profile, **dict(kind.overrides))
+        if vid == "stepfun" and (spec := plan_model(base_url, model, wire or "openai")):
+            profile = replace(profile, label="阶跃星辰 Step Plan", cache_mode="implicit",
+                              reasoning_efforts=spec.efforts, min_output_tokens=spec.default_output,
+                              notes="套餐通道自动缓存，以实际 usage 为准，不按标准 API 推算套餐费用。")
         profile = replace(profile,
             model_kind_id=kind.id if kind else "",
             model_family_id=kind.family_id if kind else "",

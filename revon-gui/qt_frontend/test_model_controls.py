@@ -48,6 +48,37 @@ class ManagedGateway(Gateway):
 
 
 class EffortSupportTests(unittest.TestCase):
+    def test_step_plan_efforts_and_vision_follow_selected_route(self):
+        from revon.stepfun import PLAN_URL, PLAN_MODELS
+        from . import visual_tools
+        from .gateway_service import chat_model_routes
+        from .conversation import direct_svg_provider
+        from .onboarding import Onboarding
+        with tempfile.TemporaryDirectory() as home:
+            defaults = Onboarding(home).defaults('step-plan')
+        self.assertEqual(defaults['modelPresets'], list(PLAN_MODELS))
+        self.assertEqual(defaults['url'], PLAN_URL)
+        rows = [provider('step-plan', 'step-3.7-flash', PLAN_URL, '', models=list(PLAN_MODELS))]
+        routes = chat_model_routes(rows)
+        self.assertEqual(list(routes), list(PLAN_MODELS))
+        for name, spec in PLAN_MODELS.items():
+            config = routes[name][1]
+            self.assertFalse(direct_svg_provider(config))
+            self.assertEqual('keystone_view_image' in visual_tools.tools(config, chat=True), spec.vision)
+            levels = effort.for_label(rows, name)['levels']
+            self.assertEqual(levels, ['off', *spec.efforts, 'contemplate'])
+            self.assertEqual(effort.wire_effort('max', levels), 'max' if name == 'step-5' else 'high')
+            self.assertEqual(effort.wire_effort('contemplate', levels), 'high')
+            limited = {**config, 'routeCapabilities': {'reasoningEfforts': ['low', 'xhigh']}}
+            self.assertEqual(effort.support(limited)['levels'],
+                             ['off', 'low', *(['xhigh'] if name == 'step-5' else []), 'contemplate'])
+        with self.assertRaises(ValueError):
+            edited_rows(rows, 'step-plan', {'baseURL': 'https://api.stepfun.com/v1', 'model': 'step-5'})
+        old = [provider('stepfun', 'step-5-preview', PLAN_URL, '')]
+        edited_rows(old, 'stepfun', {'baseURL': PLAN_URL, 'model': 'step-5'})
+        with self.assertRaises(ValueError):
+            edited_rows(old, 'stepfun', {'baseURL': 'https://api.stepfun.com/v1', 'model': 'step-5'})
+
     def test_levels_follow_declarations_then_vendor_profile(self):
         # 沉思 is always offered: it also turns on revon task contemplation.
         self.assertEqual(effort.support(ROWS[2]['config'])['levels'], ['off', 'high', 'contemplate'])
@@ -522,6 +553,67 @@ class MainScreenControlTests(unittest.TestCase):
         self.controller.setReasoning('contemplate')
         self.assertEqual(slider.property('value'), 4)
         self.assertIn('沉思', button.property('text'))
+
+    def test_step5_slider_switches_back_to_flash_without_leaking_max(self):
+        from revon.stepfun import PLAN_MODELS, PLAN_URL
+        from .store import SessionStore
+        home = Path(self.temp.name)
+        save_user_layer(home, [provider('step-plan', 'step-3.7-flash', PLAN_URL, '', models=list(PLAN_MODELS))])
+        SessionStore(home).save_preferences({'model': 'step-5'})
+        live = ChatController(home)
+        context = self.engine.rootContext()
+        try:
+            live.setManagedModels(list(PLAN_MODELS))
+            context.setContextProperty('controller', live)
+            button = self.window.findChild(QObject, 'effortButton')
+            button.clicked.emit()
+            picker = self.window.findChild(QObject, 'effortPicker')
+            until(lambda: picker.property('opened'))
+            slider = self.window.findChild(QObject, 'effortSlider')
+            self.assertEqual(slider.property('to'), 6)
+            slider.forceActiveFocus(Qt.TabFocusReason)
+            live.setReasoning('high')
+            for target, index in (('xhigh', 4), ('max', 5)):
+                QTest.keyClick(self.window, Qt.Key_Right)
+                self.assertEqual(live.effectiveReasoning, target)
+                self.assertEqual(slider.property('value'), index)
+            with patch.object(live, 'refreshConnection', side_effect=live.changed.emit):
+                live.setManagedGateway('http://localhost:1', {'model': 'step-3.5-flash-2603'})
+            self.assertEqual(slider.property('to'), 4)
+            self.assertEqual(live.effectiveReasoning, 'high')
+            self.assertEqual(slider.property('value'), 3)
+        finally:
+            context.setContextProperty('controller', self.controller)
+            live.shutdown()
+
+    def test_step_plan_editor_preset_changes_limits_and_preserves_siblings(self):
+        from revon.stepfun import PLAN_MODELS, PLAN_URL
+        home = Path(self.temp.name)
+        save_user_layer(home, [provider('step-plan', 'step-3.7-flash', PLAN_URL, '', models=list(PLAN_MODELS))])
+        self.workbench._model_rows.demo = False
+        self.workbench.editModel('step-plan')
+        editor = self.window.findChild(QObject, 'modelEditor')
+        until(lambda: editor.property('opened'))
+        field = editor.findChild(QObject, 'editModel')
+        def buttons(item):
+            if item.objectName().startswith('modelPreset_'):
+                yield item
+            for child in item.childItems():
+                yield from buttons(child)
+        choices = list(buttons(editor.property('contentItem')))
+        self.assertEqual([item.property('text') for item in choices], list(PLAN_MODELS))
+        editor.findChild(QObject, 'modelProviderSearch').setProperty('text', '3.5-flash-2603')
+        self.assertEqual(editor.findChild(QObject, 'modelEditorList').property('count'), 1)
+        choices[-1].clicked.emit()
+        self.assertEqual(field.property('text'), 'step-5')
+        for name, ceiling in (('contextWindowField', 1024000), ('outputTokenBudgetField', 128000)):
+            control = editor.findChild(QObject, name)
+            self.assertEqual(self.preset_buttons(control)[-1].objectName(), name + 'Preset' + str(ceiling))
+        editor.findChild(QObject, 'saveModel').clicked.emit()
+        self.assertTrue(self.workbench._model_rows.success, self.workbench._model_rows.status)
+        row = load_user_layer(home)[0]['config']
+        self.assertEqual(row['model'], 'step-5')
+        self.assertEqual(row['models'], list(PLAN_MODELS))
 
     def test_effort_popup_tracks_button_when_centered_and_resized(self):
         window = self.window

@@ -117,6 +117,7 @@ ColumnLayout {
     FieldLabel { text: form.english ? "API base URL" : "自定义接口地址" }
     SetupField {
         id: urlField; objectName: "setupEndpoint"
+        readOnly: !!defaults.fixedEndpoint
         onTextEdited: form.syncPlan()
         Accessible.name: form.english ? "API base URL" : "自定义接口地址"
         placeholderText: "https://api.example.com/v1"
@@ -130,6 +131,12 @@ ColumnLayout {
         onTextChanged: form.loadTokenFields()
         Accessible.name: form.english ? "Model ID" : "模型 ID"
         inputMethodHints: Qt.ImhNoPredictiveText
+    }
+    ModelPresets {
+        material: form.material
+        choices: form.defaults.modelPresets || []
+        current: modelField.text.trim()
+        onPicked: modelId => { modelField.text = modelId; form.service.clearStatus() }
     }
     FieldLabel { visible: form.advanced; text: form.english ? "Temperature (0–2)" : "温度（0–2）" }
     SetupField {

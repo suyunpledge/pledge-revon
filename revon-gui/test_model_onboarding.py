@@ -21,6 +21,43 @@ class ApplyKeyTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_step_plan_installs_three_exact_choices_separately_from_standard(self):
+        from revon import stepfun
+        from provider_catalog import route_identity
+        self.assertTrue(mo.apply_key(self.home, "stepfun", "standard-test")["ok"])
+        self.assertTrue(mo.apply_key(self.home, "step-plan", "subscription-test")["ok"])
+        self.assertTrue(mo.apply_key(self.home, "step-plan", "new-test", model="step-5")["ok"])
+        standard, plan = load_user_layer(self.home)
+        self.assertEqual(standard["config"]["baseURL"], "https://api.stepfun.com/v1")
+        config = plan["config"]
+        self.assertEqual(config["baseURL"], "https://api.stepfun.com/step_plan/v1")
+        self.assertEqual(config["wire"], "openai")
+        self.assertEqual(config["models"], ["step-3.7-flash", "step-3.5-flash-2603", "step-5"])
+        self.assertEqual((config["model"], config["smallModel"]), ("step-5", "step-5"))
+        self.assertEqual(config["apiKey"], {"$expr": "get('env.REVON_STEP_PLAN_KEY', '')"})
+        self.assertNotIn("new-test", json.dumps(plan))
+        self.assertEqual(secret_store.load(), {"stepfun": "standard-test", "step-plan": "new-test"})
+        for r in (standard, plan):
+            self.assertEqual(route_identity(r["config"]["baseURL"] + "/")["providerKey"], r["id"])
+        for name, spec in stepfun.PLAN_MODELS.items():
+            fields = mo.token_fields(config, name)
+            self.assertEqual(fields["automaticContext"], str(spec.context))
+            self.assertEqual(fields["automaticOutput"], "65536")
+        mo.set_token_fields(config, "step-5", {"contextWindow": "1024000", "outputTokenBudget": "128000"})
+        with self.assertRaises(ValueError):
+            mo.set_token_fields(config, "step-5", {"contextWindow": "1M"})
+        with self.assertRaises(ValueError):
+            mo.set_token_fields(config, "step-3.7-flash", {"outputTokenBudget": "128K"})
+
+    def test_step_plan_key_is_not_reused_on_standard_or_custom_routes(self):
+        for url in ("https://api.stepfun.com/v1", "https://other.test/step_plan/v1"):
+            opened = []
+            self.assertFalse(mo.test_connection("step-plan", "sample", base_url=url, opener=opened.append)["ok"])
+            self.assertFalse(opened)
+            self.assertFalse(mo.apply_key(self.home, "step-plan", "sample", base_url=url)["ok"])
+        self.assertFalse(load_user_layer(self.home))
+        self.assertFalse(secret_store.load())
+
     def test_writes_reference_row_and_keeps_plaintext_only_in_secret_store(self):
         result = mo.apply_key(self.home, "deepseek", "  sk-test-123  ")
         self.assertTrue(result["ok"], result)
@@ -110,6 +147,28 @@ class _Response(io.BytesIO):
 
 
 class ConnectionTests(unittest.TestCase):
+    def test_step_plan_probe_and_inference_have_distinct_success_conditions(self):
+        from revon.stepfun import PLAN_ID, PLAN_MODELS, PLAN_URL
+        def probe(ids):
+            def opener(request, **kw):
+                self.assertEqual(request.full_url, PLAN_URL + "/models")
+                return _Response(json.dumps({"data": [{"id": name} for name in ids]}).encode())
+            return mo.test_connection(PLAN_ID, "sample", opener=opener)
+        self.assertTrue(probe(PLAN_MODELS)['ok'])
+        self.assertIn("step-5", probe(["step-5-preview"])["error"])
+        for finish, content, expected in (("length", "", False), ("stop", "  ", False), ("stop", "OK", True)):
+            def opener(request, **kw):
+                self.assertEqual(request.full_url, PLAN_URL + "/chat/completions")
+                payload = json.loads(request.data)
+                self.assertEqual(payload["model"], "step-5")
+                self.assertEqual(payload["max_tokens"], 512)
+                self.assertEqual(payload["reasoning_effort"], "low")
+                return _Response(json.dumps({"choices": [{"finish_reason": finish,
+                    "message": {"content": content, "reasoning": "example"}}]}).encode())
+            result = mo.verify_model(PLAN_ID, dict(model="step-5", wire="openai", baseURL=PLAN_URL),
+                                     home=None, opener=opener)
+            self.assertEqual(result["ok"], expected)
+
     def test_verify_inference_checks_selected_id_once_and_classifies_refusals(self):
         config = dict(model='example/selected', wire='openai', baseURL='https://example.org/v1')
         for status, error, hint in [

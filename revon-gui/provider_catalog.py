@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from types import SimpleNamespace
 from urllib.parse import urlsplit
-from revon import opencode
+from revon import opencode, stepfun
 
 SOURCE_CONFIRMED = "confirmed"     # 用户直接给定的地址（最权威）
 SOURCE_USER = "user-config"        # 取自本机正在用的配置
@@ -182,14 +182,16 @@ PRESETS: tuple[ProviderPreset, ...] = (
         ),
     ),
     ProviderPreset(
+        stepfun.PLAN_ID, "阶跃星辰 Step Plan", "stepfun",
+        aliases=("stepfun", "step", "阶跃", "step plan", "stepplan"),
+        source=SOURCE_DOCS, docs="https://platform.stepfun.com/docs/zh/step-plan/integrations/reasoning-api",
+        plans=(Plan("Step Plan 套餐", stepfun.PLAN_URL, note="使用 Step Plan 专用密钥，保存后可切换三款模型。"),),
+    ),
+    ProviderPreset(
         "stepfun", "阶跃星辰 StepFun", "stepfun",
         aliases=("stepfun", "step", "阶跃"),
-        source=SOURCE_USER, docs="https://platform.stepfun.com",
-        plans=(
-            Plan("标准 API", "https://api.stepfun.com/v1"),
-            Plan("Step Plan 套餐", "https://api.stepfun.com/step_plan/v1",
-                 note="本机配置里为此形态"),
-        ),
+        source=SOURCE_DOCS, docs="https://platform.stepfun.com",
+        plans=(Plan("标准 API", "https://api.stepfun.com/v1"),),
     ),
     ProviderPreset(
         "antling", "蚂蚁百灵 Ling", "ling",
@@ -319,7 +321,7 @@ def _origin(address: str):
 
 
 _ORIGINS = {_origin(plan.base_url): preset for preset in PRESETS for plan in preset.plans
-            if _origin(plan.base_url) != opencode.ORIGIN}
+            if _origin(plan.base_url) != opencode.ORIGIN and preset.key != stepfun.PLAN_ID}
 
 # Additional public origins from Cherry Studio 2.1.8's bundled provider registry.
 # These labels identify a configured route. They do not select a protocol or create a preset.
@@ -377,6 +379,8 @@ def route_identity(address: str, wire: str = "") -> dict:
     """Identify the access platform from the configured origin, independently of the model ID."""
     origin = _origin(address)
     preset = _ORIGINS.get(origin)
+    if stepfun.is_plan(address):
+        preset = BY_KEY[stepfun.PLAN_ID]
     if origin == opencode.ORIGIN:
         plan = opencode.plan_root(address)
         if plan:

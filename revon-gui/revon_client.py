@@ -16,6 +16,7 @@ import json
 import http.client
 import inspect
 import random
+import re
 import socket
 import threading
 import time
@@ -194,6 +195,25 @@ def http_error_detail(error, limit=500):
 
 class GenerationCancelled(GatewayError):
     pass
+
+
+def _connection_detail(timing):
+    """Keep only the local gateway's bounded numeric diagnostics in the saved timeline."""
+    if timing == 'seed_reuse;dur=0':
+        return '已复用连接'
+    match = re.fullmatch(r'seed_connect;dur=([0-9]{1,8})', timing)
+    if match:
+        return f'建连 {int(match[1]) / 1000:.1f} 秒'
+    match = re.fullmatch(r'step_(connect|reuse);dur=([0-9]{1,8}), step_send;dur=[0-9]{1,8}, '
+                         r'step_headers;dur=([0-9]{1,8})(, step_redial)?', timing)
+    if not match:
+        return ''
+    if match[1] == 'reuse':
+        connection = '已复用连接'
+    else:
+        label = '建连（重连一次）' if match[4] else '建连'
+        connection = f'{label} {int(match[2])} 毫秒'
+    return f'{connection} · 等待响应头 {int(match[3])} 毫秒'
 
 
 def _admission_delay(req, error):
@@ -599,14 +619,7 @@ class RevonGatewayClient:
                     if first_packet and on_progress:
                         first_packet = False
                         timing = getattr(resp, 'headers', {}).get('Server-Timing', '')
-                        detail = ''
-                        if timing == 'seed_reuse;dur=0':
-                            detail = '已复用连接'
-                        elif timing.startswith('seed_connect;dur='):
-                            millis = timing.removeprefix('seed_connect;dur=')
-                            if millis.isascii() and millis.isdigit() and len(millis) <= 8:
-                                detail = f'建连 {int(millis) / 1000:.1f} 秒'
-                        on_progress('packet', detail)
+                        on_progress('packet', _connection_detail(timing))
                     if isinstance(ev.get("usage"), dict):
                         usage = ev["usage"]
                     if not model_name and ev.get("model"):

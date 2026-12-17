@@ -31,9 +31,10 @@ from revon.compat import default_home
 from revon.config import ConfigError, resolve
 from revon.provider_requests import recent_requests
 from revon.secrets import redact
+from revon import stepfun
+from .effort import ALL_EFFORTS as EFFORTS
 
 WIRES = ('openai', 'anthropic', 'google')
-EFFORTS = ('low', 'medium', 'high', 'max')
 _ENV = re.compile(r"""^get\(\s*['"]env\.([A-Za-z_][A-Za-z0-9_]*)['"]\s*(?:,\s*['"]{2}\s*)?\)$""")
 
 
@@ -82,7 +83,7 @@ def parse_efforts(text):
         return []
     levels = [part.strip() for part in text.split(',') if part.strip()]
     if not levels or any(level not in EFFORTS for level in levels) or len(set(levels)) != len(levels):
-        raise ValueError('思考档位只能是 auto、none，或 low/medium/high/max 中的若干项（逗号分隔）。')
+        raise ValueError('思考档位只能是 auto、none，或 low/medium/high/xhigh/max 中的若干项（逗号分隔）。')
     return [level for level in EFFORTS if level in levels]
 
 
@@ -100,6 +101,8 @@ def project(row, env):
         'id': row['id'], 'label': str(config.get('modelLabel') or ''),
         'title': str(config.get('model') or '未设置模型 ID'),
         'model': str(config.get('model') or ''), 'baseURL': editable,
+        'modelPresets': list(stepfun.PLAN_MODELS) if row['id'] == stepfun.PLAN_ID else [],
+        'fixedEndpoint': row['id'] == stepfun.PLAN_ID,
         'wire': str(config.get('wire') or 'openai'),
         'temperature': '' if config.get('temperature') is None else str(config['temperature']),
         'tokenModels': {name: model_onboarding.token_fields(config, name)
@@ -133,6 +136,10 @@ def edited_rows(rows, row_id, values, *, new_key=False):
         else:
             config.pop('providerLabel', None)
     wire = str(values.get('wire', config.get('wire', 'openai')))
+    model_onboarding.check_step_route(row_id, address, wire)
+    if (not new_key and config.get('apiKey') and
+            stepfun.is_plan(config.get('baseURL', '')) != stepfun.is_plan(address)):
+        raise ValueError('切换 Step Plan 与其他地址时需重新填写密钥，或单独添加一条模型配置。')
     if wire not in WIRES:
         raise ValueError('请选择 OpenAI 兼容、Anthropic 或 Google 原生协议。')
     if wire == 'google':
@@ -335,6 +342,7 @@ class ModelRows(QObject):
                 model_onboarding.check_key(key)
             address = model_onboarding.check_address(values.get('baseURL', ''))
             wire = str(values.get('wire', 'openai'))
+            model_onboarding.check_step_route(row_id, address, wire)
             if wire not in WIRES:
                 raise ValueError('请选择 OpenAI 兼容、Anthropic 或 Google 原生协议。')
             model = str(values.get('model') or '').strip()

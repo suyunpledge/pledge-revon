@@ -826,7 +826,7 @@ ApplicationWindow {
                             ink: controller.reasoningSupported || contemplating ? "#dce3ec" : Theme.textMuted
                             glyphInk: contemplating ? Theme.ember : controller.reasoningSupported ? (controller.effectiveReasoning === "off" ? "#dce3ec" : Theme.accent) : Theme.textDim
                             enabled: !controller.busy
-                            tip: contemplating ? "沉思：最高强度推理并开启任务沉思（点击调整）" : controller.reasoningSupported ? "思考强度（点击调整）" : "当前模型不支持强度分档，可选「默认」或「沉思」"
+                            tip: contemplating ? "沉思：先进行多轮任务推敲（点击调整）" : controller.reasoningSupported ? "思考强度（点击调整）" : "当前模型不支持强度分档，可选「默认」或「沉思」"
                             onClicked: effortPicker.open()
                         }
                         GlassButton {
@@ -1919,10 +1919,8 @@ ApplicationWindow {
                 add("打开 " + page[1], "页面", page[2], () => window.go(page[0]), page[0])
         for (const model of controller.models)
             add(window.modelTitle(model), "模型", "box", () => controller.setModel(model), "model 模型 " + (controller.routeProviders[model] || ""), [controller.model === model ? "当前模型" : "", controller.routeProviders[model]].filter(Boolean).join(" · "), window.modelIcon(model))
-        const efforts = [["off", "默认"], ["low", "轻量"], ["medium", "标准"], ["high", "深入"], ["contemplate", "沉思"]]
-        for (const level of efforts)
-            if (controller.reasoningLevels.indexOf(level[0]) >= 0)
-                add("思考强度：" + level[1], "思考", "gauge", () => controller.setReasoning(level[0]), "effort " + level[0], controller.reasoning === level[0] ? "当前" : "思考")
+        for (const level of controller.reasoningLevels)
+            add("思考强度：" + effortPicker.labels[level], "思考", "gauge", () => controller.setReasoning(level), "effort " + level, controller.reasoning === level ? "当前" : "思考")
         add("角色：通用", "角色", "bot", () => controller.templates.select(""), "role general")
         for (const role of controller.templates.rows)
             add("角色：" + role.name, "角色", role.icon, () => controller.templates.select(role.id), "role " + role.id, role.active ? "当前" : "角色")

@@ -52,6 +52,45 @@ class StreamRecoveryTests(unittest.TestCase):
     def drive(self):
         return run(self.client, self.messages, **self.options)
 
+    def test_step_plan_interrupted_followup_keeps_receipt_and_only_retries_the_model(self):
+        name = 'keystone_read_file'
+        call = {'id': 'read-once', 'index': 0, 'type': 'function',
+                'function': {'name': name, 'arguments': '{"path":"ticket.txt"}'}}
+        first = frame({'tool_calls': [call]}, 'tool_calls')
+        first.headers = {'Server-Timing': 'step_connect;dur=505, step_send;dur=1, step_headers;dur=875, step_redial'}
+        final = frame({'content': 'ticket-123'}, 'stop')
+        final.headers = {'Server-Timing': 'step_reuse;dur=0, step_send;dur=0, step_headers;dur=554'}
+        receipt = {'ok': True, 'content': 'ticket-123', 'meta': {'execution_state': 'completed'}}
+        progress = []
+        self.messages = [ChatMessage('user', 'Read ticket.txt once and return its ID.')]
+        self.options.update(model='step-3.7-flash', effort='low', chat_mcp=None, mcp=None,
+                            progress=lambda key, detail: progress.append((key, detail)))
+        with (patch.object(self.client, 'list_tools', return_value=[{'function': {'name': name}}]),
+              patch.object(self.client, 'call_tool', return_value=receipt) as dispatch,
+              patch('revon_client.open_response', side_effect=[first, ConnectionResetError(), final]) as sent):
+            self.assertEqual(self.drive().text, 'ticket-123')
+        dispatch.assert_called_once()
+        self.assertEqual(len(self.checkpoints), 1)
+        self.assertEqual(sent.call_count, 3)
+        self.assertEqual(sent.call_args_list[1].args[0].data, sent.call_args_list[2].args[0].data)
+        last = json.loads(sent.call_args_list[-1].args[0].data)['messages'][-1]
+        self.assertEqual((last['role'], last['tool_call_id']), ('tool', call['id']))
+        self.assertIn('ticket-123', last['content'])
+        self.assertEqual([k for k, _ in progress].count('retry'), 1)
+        packets = [detail for k, detail in progress if k == 'packet']
+        self.assertIn('重连一次', packets[0])
+        self.assertIn('875 毫秒', packets[0])
+        self.assertIn('已复用连接', packets[1])
+
+    def test_step_timeline_rejects_untrusted_or_malformed_diagnostics(self):
+        from revon_client import _connection_detail
+        for value in ('step_connect;dur=999999999, step_send;dur=0, step_headers;dur=50',
+                      'step_connect;dur=1, step_send;dur=0, step_headers;dur=12, hidden',
+                      'step_reuse;dur=-1', 'step_reuse;dur=0, step_send;dur=0, step_headers;dur=1\nsecret'):
+            self.assertEqual(_connection_detail(value), '')
+        self.assertEqual(_connection_detail('seed_reuse;dur=0'), '已复用连接')
+        self.assertEqual(_connection_detail('seed_connect;dur=1300'), '建连 1.3 秒')
+
     def test_empty_first_answer_is_repaired_and_both_requests_are_counted(self):
         usage = {'prompt_tokens': 4512, 'completion_tokens': 82}
         packet = b'data: ' + json.dumps({'choices': [], 'usage': usage}).encode() + b'\n\n'

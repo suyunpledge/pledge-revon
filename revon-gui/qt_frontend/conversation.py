@@ -141,10 +141,10 @@ def standalone_svg_drawing(messages):
 
 
 def direct_svg_provider(provider):
-    from revon.route_capabilities import native_token_limits
+    from revon.route_capabilities import mimo_token_limits
     return (provider.get('wire', 'openai') == 'openai' and provider.get('adapt', True)
             and provider.get('reasoningMode', 'auto') in ('auto', 'off') and provider.get('thinkBudget') is None
-            and bool(native_token_limits(provider.get('baseURL', ''), provider.get('model'))))
+            and bool(mimo_token_limits(provider.get('baseURL', ''), provider.get('model'))))
 
 
 def tool_schemas(gateway, local):

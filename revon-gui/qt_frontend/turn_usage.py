@@ -8,6 +8,7 @@ def context_limit(config):
     model = config.get('model', '')
     try:
         provider = Provider(name='', base_url=config.get('baseURL', ''), api_key='',
+                            wire=config.get('wire', 'openai'),
                             route_capabilities=config.get('routeCapabilities', {}),
                             model_capabilities=config.get('modelCapabilities', {}),
                             adapt=config.get('adapt', True))

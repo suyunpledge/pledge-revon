@@ -2,7 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// 思考强度：五个吸附档位的滑杆（与 Tk 版一致，末档「沉思」）。只有当前模型可用的档位能选中；
+// 保留基础档位，按当前模型追加超高与极限，末档仍是任务沉思。
 // 模型不支持分档时只剩「默认」与「沉思」，并说明原因。
 Popup {
     id: picker
@@ -11,14 +11,17 @@ Popup {
     required property var service
     required property string modelTitle
     required property url modelIcon
-    readonly property var levels: ["off", "low", "medium", "high", "contemplate"]
-    readonly property var labels: ({off: "默认", low: "轻量", medium: "标准", high: "深入", contemplate: "沉思"})
+    readonly property var levels: ["off", "low", "medium", "high", "xhigh", "max", "contemplate"]
+        .filter(level => (level !== "xhigh" && level !== "max") || allowed.indexOf(level) >= 0)
+    readonly property var labels: ({off: "默认", low: "轻量", medium: "标准", high: "深入", xhigh: "超高", max: "极限", contemplate: "沉思"})
     readonly property var notes: ({
         off: "不发送思考参数，由模型自行决定。",
         low: "响应更快，适合简单问答与改写。",
         medium: "速度与深度均衡，适合日常任务。",
         high: "更充分地推理，适合复杂代码与规划。",
-        contemplate: "最高强度推理，并开启 revon 任务沉思：任务先多轮思考、收敛后再动手。"
+        xhigh: "使用 xhigh 推理，适合复杂工程与多步分析。",
+        max: "使用 max 推理，耗时和套餐消耗可能增加。",
+        contemplate: "使用深入档或可用的较低档位，先进行多轮任务推敲，再动手。"
     })
     readonly property var allowed: service.reasoningLevels
     readonly property string current: service.effectiveReasoning
@@ -68,7 +71,7 @@ Popup {
             objectName: "effortSlider"
             width: parent.width; height: 44
             prominent: true
-            from: 0; to: 4; stepSize: 1; snapMode: Slider.SnapAlways
+            from: 0; to: picker.levels.length - 1; stepSize: 1; snapMode: Slider.SnapAlways
             enabled: picker.usable
             material: picker.material
             stops: picker.levels.map(level => picker.allowed.indexOf(level) >= 0)

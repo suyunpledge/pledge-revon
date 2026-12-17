@@ -11,6 +11,7 @@ from provider_catalog import BY_KEY
 import secret_store
 from .store import SessionStore
 from revon.compat import default_home
+from revon import stepfun
 
 
 class Onboarding(QObject):
@@ -67,10 +68,14 @@ class Onboarding(QObject):
         preset = BY_KEY.get(vendor_id)
         plans = [{"label": plan.label, "url": plan.base_url, "note": plan.note}
                  for plan in preset.plans if plan.usable and plan.wire in (v.wire, "openai")] if preset else []
-        return {"url": config.get("baseURL") or v.base_url,
+        presets = list(v.models) if v.id == stepfun.PLAN_ID else []
+        token_config = {"baseURL": v.base_url, **config}
+        return {"url": config.get("baseURL") or v.base_url, "modelPresets": presets,
+                "fixedEndpoint": v.id == stepfun.PLAN_ID,
                 "model": config.get("model") or v.models[0],
                 "exampleModel": v.models[0], "plans": plans,
-                "tokenModels": {name: models.token_fields(config, name) for name in config.get("modelCapabilities", {})},
+                "tokenModels": {name: models.token_fields(token_config, name)
+                                for name in dict.fromkeys([*presets, *config.get("modelCapabilities", {})])},
                 "temperature": str(config["temperature"] if config.get("temperature") is not None
                                    else models.DEFAULT_TEMPERATURE),
                 "keyless": v.keyless, "console": v.console}

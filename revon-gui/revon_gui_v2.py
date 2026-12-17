@@ -650,6 +650,9 @@ def _find_run_py() -> Path | None:
 
 def _suggest_models(base_url: str) -> list[str]:
     """按 baseURL 域名给出该家常用的 API model id（都是官方真名）。"""
+    from revon import stepfun
+    if stepfun.is_plan(base_url):
+        return list(stepfun.PLAN_MODELS)
     hints = {
         "api.deepseek.com": ["deepseek-chat", "deepseek-reasoner", "deepseek-flash", "deepseek-pro"],
         "open.bigmodel.cn": ["GLM-5.3", "glm-4.7", "glm-4.6-air"],
