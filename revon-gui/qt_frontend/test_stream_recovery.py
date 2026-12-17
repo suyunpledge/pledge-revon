@@ -63,7 +63,7 @@ class StreamRecoveryTests(unittest.TestCase):
         receipt = {'ok': True, 'content': 'ticket-123', 'meta': {'execution_state': 'completed'}}
         progress = []
         self.messages = [ChatMessage('user', 'Read ticket.txt once and return its ID.')]
-        self.options.update(model='step-3.7-flash', effort='low', chat_mcp=None, mcp=None,
+        self.options.update(model='step-3.7-flash', effort='low', step_plan=True, chat_mcp=None, mcp=None,
                             progress=lambda key, detail: progress.append((key, detail)))
         with (patch.object(self.client, 'list_tools', return_value=[{'function': {'name': name}}]),
               patch.object(self.client, 'call_tool', return_value=receipt) as dispatch,
@@ -72,6 +72,8 @@ class StreamRecoveryTests(unittest.TestCase):
         dispatch.assert_called_once()
         self.assertEqual(len(self.checkpoints), 1)
         self.assertEqual(sent.call_count, 3)
+        self.assertEqual([r.args[0].get_header('X-revon-stream-wait') for r in sent.call_args_list],
+                         ['step-work', 'step-work', 'idle'])
         self.assertEqual(sent.call_args_list[1].args[0].data, sent.call_args_list[2].args[0].data)
         last = json.loads(sent.call_args_list[-1].args[0].data)['messages'][-1]
         self.assertEqual((last['role'], last['tool_call_id']), ('tool', call['id']))

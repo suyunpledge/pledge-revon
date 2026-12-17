@@ -24,6 +24,22 @@ SEED_OFFICE_PROGRESS_TIMEOUT = 30.0
 SEED_CONTINUATION_FIRST_PROGRESS_TIMEOUT = 30.0
 SEED_INITIAL_FIRST_PROGRESS_TIMEOUT = 60.0
 SEED_STREAM_IDLE_TIMEOUT = 45.0
+# Internal desktop-to-gateway opt-in. Only a first, replayable Work attempt may
+# use it. An eventual retry gets the normal provider timeouts.
+STEP_WORK_WAIT = 'step-work'
+STEP_WORK_PROGRESS_TIMEOUT = 60.0
+
+
+def step_work_stream_limits(payload, policy, timeout):
+    """Called only for the verified Step Plan transport. Never cap total generation time."""
+    tools = payload.get('tools')
+    if (policy != STEP_WORK_WAIT or payload.get('model') != 'step-3.7-flash'
+            or payload.get('reasoning_effort') != 'low' or payload.get('stream') is not True
+            or not isinstance(tools, list) or not tools
+            or any(not isinstance(t, dict) or t.get('type') != 'function' for t in tools)):
+        return None, None
+    limit = min(timeout, STEP_WORK_PROGRESS_TIMEOUT)
+    return limit, limit
 
 
 def seed_stream_limits(url, payload, policy, timeout):

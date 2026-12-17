@@ -9,6 +9,7 @@ from revon.artifacts import summary as artifact_summary
 
 from revon.execution_guard import ExecutionGuard
 from revon.planning import task_planning_level
+from revon.request_timing import STEP_WORK_WAIT
 from revon import decisions, todos
 from revon.secrets import redact
 from revon_client import (ChatMessage, CompletionResult, GatewayError, GenerationCancelled,
@@ -18,7 +19,7 @@ from revon.toolwire import visual_message
 from revon.tools import rank_tool_matches
 from .visual_tools import REFERENCE
 from .control_trace import describe_control_step
-from . import productivity_tools, question_turn, work_acceptance as acceptance
+from . import productivity_tools, question_turn, step_work, work_acceptance as acceptance
 
 
 TOOL_LABELS = {
@@ -101,17 +102,22 @@ def turn_limit(home, template=None):
 WORK_CONTEXT = ('当前已切换至 Work，继续处理同一条用户消息。Work 工具定义已随本轮请求提供，'
                 '直接调用列表中的匹配工具。读取项目文件时优先使用已提供的 keystone_read_range 或 '
                 'keystone_read_file。可用 keystone_tool_search 查找本轮提供的工具及其准确名称。')
+TOOL_GUARDS = ('只有要求冲突、缺少关键素材，或选择会明显改变交付物或费用且无法合理推断时，'
+               '才就关键取舍问一个具体问题，等用户回答再执行相关操作。用户明确要求先询问时也先等答复。'
+               '删除本机文件时使用 Work 的 keystone_delete_file。若删除被拒绝，保留原文件并向用户说明原因。'
+               '处理应用或连接器中的删除请求时优先移入回收站；只能永久删除时，先确认已保存可恢复的副本。')
 TOOL_CONTEXT = ('需要工具时，通过本轮提供的函数接口调用最匹配的工具。'
                 '用户给出目标即可。先从当前会话的工具回执找到文件、对象和版本；仍缺信息时，'
                 '先用可用的只读工具查看，再决定下一步。工具名、路径或可读回的参数无需用户重述。'
                 '沿用用户在对话里已给出的要求。对未指定或交给你决定的参数，按用途选择合理默认值。'
-                '只有要求冲突、缺少关键素材，或选择会明显改变交付物或费用且无法合理推断时，'
-                '才就关键取舍问一个具体问题，等用户回答再执行相关操作。用户明确要求先询问时也先等答复。'
-                '删除本机文件时使用 Work 的 keystone_delete_file。若删除被拒绝，保留原文件并向用户说明原因。'
-                '处理应用或连接器中的删除请求时优先移入回收站；只能永久删除时，先确认已保存可恢复的副本。'
+                + TOOL_GUARDS +
                 '收到工具结果后按用户要求回答，若还缺信息就继续调用所需工具。'
                 '已经有成功的文件回执时，沿用该附件并继续剩余步骤。'
                 '单行读取结果的行号在元数据中，引用原文时保留内容本身。')
+STEP_WORK_CONTEXT = ('沿用用户要求，按用途补足未指定参数。只调用本轮提供的工具。工作区内读文件优先用相对路径。'
+                     '先查本会话回执中的文件、对象和版本，复用成功结果和附件，勿重复执行。'
+                     '缺信息先只读核实，无需用户重述工具名、路径或可查参数。按结果回答，单行引用保留原文，不加行号。'
+                     + TOOL_GUARDS)
 MEDIA_CONTEXT = ('生成图片或视频前，把用户原话中的硬性要求和你自行补充的创作细节分开。'
                  '先核对各项要求是否兼容（例如宽高比要与像素宽高相符）。有冲突先用提问工具确认取舍，无法调用时在回复中询问，'
                  '本轮不调用生成工具。要求兼容则直接生成。VisFunc 只核验用户指定的约束。'
@@ -271,7 +277,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         receipt=None, system_context='', mcp=None, temperature=0.7, tool_filter=None, tools_enabled=True,
         chat_mcp=None, enter_work=None, max_turns=MAX_TURNS, attachment_folder=None, progress=None,
         on_todos=None, resuming=False, turn_context='', work_environment='', direct_svg=False,
-        on_usage=None, on_question=None, workspace=None, skill_context=''):
+        on_usage=None, on_question=None, workspace=None, skill_context='', role_context='', step_plan=False):
     def stage(kind, label):
         if progress is not None:
             progress(kind, label)
@@ -451,9 +457,15 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             offered.append(row)
         return offered or None
 
+    def wire_catalog():
+        if step_plan and not chat_mode:
+            return step_work.catalog(offered_tools, mcp_tools)
+        return offered_tools, ()
+
     # A receipt can change between calls. Freeze the offered schemas for the
     # turn; resolve current file paths at dispatch, just before authorization.
     offered_tools = model_tools()
+    wire_tools, read_names = wire_catalog()
 
     def resolve_question(pending):
         stage('question', '正在等待决策回答')
@@ -581,6 +593,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
 
     def stream(current, round_number, prefix=''):
         nonlocal retries_left, recovered_stream
+        if read_names:
+            current = step_work.model_messages(current, read_names)
         if not chat_mode and work_environment:
             # The host refreshes this observation for each generation. Give it a
             # fixed position so an unchanged workspace doesn't move past tool receipts.
@@ -628,11 +642,13 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                     callbacks['retryable_office_round'] = True
                 if isinstance(client, RevonGatewayClient) and attempt < len(MODEL_RETRY_DELAYS) and retries_left:
                     wait_policy = 'idle'
-                    if attempt == 0:
+                    if attempt == 0 and stable_work and wire_tools and effort == 'low':
+                        wait_policy = STEP_WORK_WAIT
+                    elif attempt == 0:
                         wait_policy = 'continuation' if current and current[-1].role == 'tool' else 'initial'
                     callbacks['stream_wait'] = wait_policy
                 result = client.stream_chat(current, model=model, reasoning_effort=effort, temperature=temperature,
-                                            on_chunk=emit, cancel_event=cancel, tools=offered_tools, **callbacks)
+                                            on_chunk=emit, cancel_event=cancel, tools=wire_tools, **callbacks)
                 if on_usage:
                     on_usage(getattr(result, 'usage', None))
             except ModelOutputRejected as exc:
@@ -677,10 +693,16 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         guidance = (CHAT_CONTEXT if tools_enabled else '当前处于 Chat 模式，请直接回复。') if chat_mode else ''
         media_available = any(row['function']['name'] in ('keystone_generate_image', 'keystone_generate_video')
                               for row in tools or ())
-        context = '\n'.join(part for part in (system_context, guidance, TOOL_CONTEXT if tools else '',
+        # Shared Work rules precede role-specific text on Step. Workspace observations,
+        # plans and user content stay in their original lower-trust message roles.
+        stable_work = step_plan and not chat_mode
+        tool_context = STEP_WORK_CONTEXT if stable_work else TOOL_CONTEXT
+        context = '\n'.join(part for part in (system_context, '' if stable_work else role_context,
+                            guidance, tool_context if tools else '',
                             MEDIA_CONTEXT if media_available else '',
                             decisions.GUIDANCE if on_question is not None and tools_enabled else '',
-                            TODO_GUIDANCE if on_todos and tools else '') if part)
+                            TODO_GUIDANCE if on_todos and tools and not stable_work else '',
+                            role_context if stable_work else '') if part)
         current = execution_messages()
         if context:
             current.insert(0, ChatMessage('system', context))
@@ -935,6 +957,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             tools = schemas(mcp_tools, chat_mode)
             checks = begin_checks()
             offered_tools = model_tools()
+            wire_tools, read_names = wire_catalog()
         status('工具已返回，正在生成回复…')
     limit_error = GatewayError(f'已达 {max_turns} 轮工具调用上限。已有执行记录已保存。')
     if cancel.is_set():

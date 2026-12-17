@@ -1,0 +1,100 @@
+"""Build stable Step 3.7 Work requests without sharing any state between sessions."""
+
+from dataclasses import replace
+import json
+
+from revon import decisions, stepfun
+
+
+def enabled(provider):
+    return bool(provider and provider.get('adapt', True) and provider.get('model') == 'step-3.7-flash'
+                and stepfun.plan_model(provider.get('baseURL', ''), provider['model'], provider.get('wire', 'openai')))
+
+
+_AUDIT_FIELDS = frozenset(('action_id', 'request_digest', 'event_id', 'run_id', 'parent_run_id', 'task_id',
+                           'protocol_version'))
+# Some other read-only tools return IDs that act as user-facing handles. Only
+# project gateway file observations, never writes, MCP responses or approvals.
+_READS = frozenset('keystone_' + n for n in ('read_file', 'read_range', 'list_dir', 'file_outline',
+                                               'grep', 'find_files', 'artifact_read', 'artifact_grep'))
+
+
+def _canonical(value):
+    """Canonical JSON object keys; preserve arrays, including ordered examples and defaults."""
+    if isinstance(value, dict):
+        return {key: _canonical(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        return [_canonical(v) for v in value]
+    return value
+
+
+def catalog(rows, local):
+    """Project the *current*, permission-filtered tools. Never reuse another session's rows."""
+    native, extensions, readers = [], [], set()
+    for row in rows or ():
+        wire = _canonical({k: v for k, v in row.items() if k != 'x-keystone-meta'})
+        fn = wire['function']
+        name = fn['name']
+        meta = row.get('x-keystone-meta') or {}
+        if name in _READS and name not in local and isinstance(meta, dict) and meta.get('read_only') is True:
+            readers.add(name)
+        # The full decision policy, including credentials and approvals, stays
+        # in the system message. Checklist guidance lives on its own tool only.
+        if name == decisions.NAME and name not in local and fn.get('description') == decisions.GUIDANCE:
+            fn['description'] = 'Ask one question and wait for a decision before proceeding.'
+        params = fn.get('parameters')
+        required = params.get('required') if isinstance(params, dict) else None
+        if isinstance(required, list) and all(isinstance(k, str) for k in required):
+            params['required'] = sorted(required)
+        # The desktop already sorts each set. Changes to local/MCP entries
+        # should not disturb the gateway declarations or the built-in controls.
+        (extensions if name in local else native).append(wire)
+    return (native + extensions or None), readers
+
+
+def _read_result(message):
+    """Compact only completed gateway reads. Keep evidence, warnings and the native call ID."""
+    if not isinstance(message.content, str) or '"request_digest"' not in message.content:
+        return message
+    try:
+        result = json.loads(message.content)
+    except (ValueError, RecursionError):
+        return message
+    if not isinstance(result, dict) or result.get('ok') is not True or result.get('error'):
+        return message
+    meta = result.get('meta')
+    if (not isinstance(meta, dict) or meta.get('execution_state') != 'completed'
+            or meta.get('authorization') != 'allow' or meta.get('error_code')
+            or not meta.get('action_id') or not meta.get('request_digest')):
+        return message
+    result['meta'] = {k: v for k, v in meta.items() if k not in _AUDIT_FIELDS}
+    if result['meta'].get('error_code') == '':
+        del result['meta']['error_code']
+    if result.get('error') == '':
+        del result['error']
+    return replace(message, content=json.dumps(result, ensure_ascii=False, separators=(',', ':')))
+
+
+def model_messages(current, readers):
+    """Leave saved messages, approvals, undo and resume checkpoints byte-for-byte intact."""
+    if not readers:
+        return current
+    pending = set()
+    projected = []
+    for message in current:
+        if message.role != 'tool':
+            pending.clear()
+        if message.role == 'assistant':
+            for call in message.tool_calls or ():
+                if not isinstance(call, dict) or not isinstance(call.get('function'), dict):
+                    continue
+                name, identifier = call['function'].get('name'), call.get('id')
+                if (isinstance(name, str) and name in readers
+                        and isinstance(identifier, str) and identifier):
+                    pending.add(identifier)
+        elif (message.role == 'tool' and isinstance(message.tool_call_id, str)
+              and message.tool_call_id in pending):
+            pending.remove(message.tool_call_id)
+            message = _read_result(message)
+        projected.append(message)
+    return projected

@@ -3,6 +3,7 @@ import json
 import socket
 import ssl
 import threading
+import time
 import unittest
 from http.client import RemoteDisconnected
 from http.server import ThreadingHTTPServer
@@ -11,6 +12,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 from .gateway import GatewayConfig, serve
+from .request_timing import STEP_WORK_WAIT, step_work_stream_limits
 from .seed_transport import StepPlanTransport
 from .stepfun import PLAN_URL
 from .test_seed_transport import Handler
@@ -119,6 +121,69 @@ class StepTransportTests(unittest.TestCase):
             self.fail('no redirect')
         self.assertIsNone(self.pool.idle)
         self.assertEqual(self.peer.bodies, [b'200', b'302'])
+
+    def test_work_budget_excludes_retries_other_models_and_remote_tool_execution(self):
+        body = {'model': 'step-3.7-flash', 'reasoning_effort': 'low', 'stream': True,
+                'tools': [{'type': 'function', 'function': {'name': 'read'}}]}
+        self.assertEqual(step_work_stream_limits(body, STEP_WORK_WAIT, 600), (60, 60))
+        self.assertEqual(step_work_stream_limits(body, STEP_WORK_WAIT, 9), (9, 9))
+        for policy in ('idle', 'continuation', 'initial', None):
+            self.assertEqual(step_work_stream_limits(body, policy, 600), (None, None))
+        for change in ({'model': 'step-5'}, {'model': 'step-3.5-flash-2603'}, {'stream': False},
+                       {'reasoning_effort': 'high'}, {'tools': []}, {'tools': [{'type': 'web_search'}]}):
+            self.assertEqual(step_work_stream_limits({**body, **change}, STEP_WORK_WAIT, 600), (None, None))
+
+    def test_work_stalled_stream_is_discarded_without_reposting_and_reasoning_resets_idle(self):
+        model = 'step-3.7-flash'
+        cfg = GatewayConfig(upstream=PLAN_URL, api_key='test-only', models=[model], port=0,
+                            wire='openai', upstream_wire='openai')
+        server = serve(cfg)
+        self.start_server(server)
+        opener = build_opener(ProxyHandler({}))
+        url = f'http://127.0.0.1:{server.server_port}/v1/chat/completions'
+        body = json.dumps({'model': model, 'stream': True, 'reasoning_effort': 'low',
+                           'tools': [{'type': 'function', 'function': {'name': 'read'}}],
+                           'messages': [{'role': 'user', 'content': 'test'}]}).encode()
+        req = Request(url, data=body, headers={'Content-Type': 'application/json',
+                                               'X-Revon-Stream-Wait': STEP_WORK_WAIT})
+        forwarded = []
+        def answer(handler):
+            self.peer.bodies.append(handler.rfile.read(int(handler.headers['Content-Length'])))
+            forwarded.append(handler.headers.get('X-Revon-Stream-Wait'))
+            index = len(self.peer.bodies)
+            handler.send_response(200)
+            handler.send_header('Content-Type', 'text/event-stream')
+            handler.send_header('Connection', 'close')
+            handler.end_headers()
+            try:
+                if index == 2:
+                    handler.wfile.write(b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"partial"}]}}]}\n\n')
+                # Only the last response makes progress for longer than the budget.
+                for _ in range(8):
+                    delta = b'{"reasoning":"a"}' if index == 3 else b'{"role":"assistant"}'
+                    handler.wfile.write(b'data: {"choices":[{"delta":' + delta + b'}]}\n\n')
+                    handler.wfile.flush()
+                    time.sleep(.05)
+                handler.wfile.write(b'data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}\n\n'
+                                    b'data: [DONE]\n\n')
+            except OSError:
+                pass  # The gateway closes the two stalled streams.
+
+        with (patch.object(Handler, 'do_POST', answer),
+              patch('revon.request_timing.STEP_WORK_PROGRESS_TIMEOUT', .25)):
+            for _ in range(2):
+                with opener.open(req, timeout=4) as response:
+                    failed = response.read()
+                self.assertIn(b'keystone_upstream_failure', failed)
+                self.assertNotIn(b'[DONE]', failed)
+                self.assertIsNone(cfg.step_transport.idle)
+            with opener.open(req, timeout=4) as response:
+                complete = response.read()
+            self.assertIn(b'[DONE]', complete)
+            self.assertIn(b'reasoning_content', complete)
+            self.assertNotIn(b'keystone_upstream_failure', complete)
+        self.assertEqual(forwarded, [None, None, None])
+        self.assertEqual(len(self.peer.bodies), 3)
 
     def test_gateway_only_reuses_a_terminated_stream_and_never_relays_peer_diagnostics(self):
         model = 'step-3.7-flash'

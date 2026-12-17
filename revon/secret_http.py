@@ -50,8 +50,8 @@ replayed and partial tool arguments are never promoted to a complete response.
                 if completed:
                     return
                 if first_progress_deadline is not None:
-                    raise TimeoutError('Seed did not start producing a response')
-                raise TimeoutError('Seed stream stopped making progress')
+                    raise TimeoutError('Upstream did not start producing a response')
+                raise TimeoutError('Model stream stopped making progress')
             if sock is not None:
                 sock.settimeout(min(read_timeout, remaining) if read_timeout is not None else remaining)
         try:
@@ -60,9 +60,9 @@ replayed and partial tool arguments are never promoted to a complete response.
             if completed and is_timeout(exc):
                 return
             if first_progress_deadline is not None and is_timeout(exc):
-                raise TimeoutError('Seed did not start producing a response') from exc
+                raise TimeoutError('Upstream did not start producing a response') from exc
             if require_productive_delta and progress_deadline is not None and is_timeout(exc):
-                raise TimeoutError('Seed stream stopped making progress') from exc
+                raise TimeoutError('Model stream stopped making progress') from exc
             raise
         if not line:
             return
@@ -110,7 +110,8 @@ def _choice_progress(choice):
     delta = choice.get('delta')
     if not isinstance(delta, dict):
         return False
-    if delta.get('content') or delta.get('reasoning_content') or choice.get('finish_reason'):
+    if (delta.get('content') or delta.get('reasoning_content') or choice.get('finish_reason')
+            or isinstance(delta.get('reasoning'), str) and delta['reasoning']):
         return True
     for call in delta.get('tool_calls') or ():
         if isinstance(call, dict):

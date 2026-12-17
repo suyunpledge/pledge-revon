@@ -996,23 +996,27 @@ def build_handler(cfg: GatewayConfig):
             first_deadline = None
             timings = {}
             try:
-                from .request_timing import request_timeout, seed_stream_limits, SEED_OFFICE_PROGRESS_TIMEOUT
+                from .request_timing import (request_timeout, seed_stream_limits, step_work_stream_limits,
+                                             SEED_OFFICE_PROGRESS_TIMEOUT)
                 from .seed_transport import AGENT_PLAN_CHAT_URL, CHAT_URL, MIMO_CHAT_URL
                 timeout = request_timeout(cfg.provider_options.get('requestTimeout', 0))
                 seed = (url == CHAT_URL and self.command == 'POST' and provider is not None
                         and provider.wire == 'openai' and payload.get('model') == 'doubao-seed-evolving')
                 wait_policy = self.headers.get('X-Revon-Stream-Wait')
-                startup_limit = idle_limit = None
-                if self.command == 'POST' and provider is not None and provider.wire == 'openai':
-                    startup_limit, idle_limit = seed_stream_limits(url, payload, wait_policy, timeout)
-                header_timeout = startup_limit or timeout
-                if startup_limit is not None:
-                    first_deadline = time.monotonic() + startup_limit
                 from .provider_requests import open_recorded
                 from .stepfun import response_filter
                 normalize = response_filter(provider, payload.get("model"))
                 step_stream = (normalize is not None and cfg.proxy == '' and self.command == 'POST'
                                and url == cfg.step_transport.url and payload.get('stream') is True)
+                startup_limit = idle_limit = None
+                wait_source = 'Step Work' if step_stream else f'Seed {wait_policy}'
+                if step_stream:
+                    startup_limit, idle_limit = step_work_stream_limits(payload, wait_policy, timeout)
+                elif self.command == 'POST' and provider is not None and provider.wire == 'openai':
+                    startup_limit, idle_limit = seed_stream_limits(url, payload, wait_policy, timeout)
+                header_timeout = startup_limit or timeout
+                if startup_limit is not None:
+                    first_deadline = time.monotonic() + startup_limit
                 stream_complete = False
                 mimo_route = None
                 if url == MIMO_CHAT_URL and self.command == 'POST' and provider and provider.wire == 'openai':
@@ -1038,7 +1042,7 @@ def build_handler(cfg: GatewayConfig):
                     if first_deadline is not None:
                         from .secret_http import response_socket
                         elapsed = time.monotonic() - (first_deadline - header_timeout)
-                        cfg.log.write(f"Seed {wait_policy} received headers after {elapsed:.3f}s")
+                        cfg.log.write(f"{wait_source} received headers after {elapsed:.3f}s")
                         sock = response_socket(response)
                         if sock is not None:
                             sock.settimeout(timeout)
@@ -1112,7 +1116,7 @@ def build_handler(cfg: GatewayConfig):
             except Exception as exc:
                 if first_deadline is not None and not self._upstream_started:
                     elapsed = time.monotonic() - (first_deadline - header_timeout)
-                    cfg.log.write(f"Seed {wait_policy} interrupted before streaming after {elapsed:.3f}s")
+                    cfg.log.write(f"{wait_source} interrupted before streaming after {elapsed:.3f}s")
                 connect = timings.get('seed_connection')
                 if connect and 'seed_connect_attempts' in timings:
                     cfg.log.write(f"Seed connection: {connect}, handshake attempts={timings['seed_connect_attempts']}")

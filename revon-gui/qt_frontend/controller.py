@@ -1076,7 +1076,9 @@ class ChatController(QObject):
         temperature = self._temperature
         # 沉思档：回答前先跑沉思轮（套件走插件席位），笔记只进本轮系统上下文，不写入历史。
         from .turn_usage import add_request, add_report, context_limit
+        from . import step_work
         provider = (self.active_provider() or {}) if self.active_provider else {}
+        step_plan = step_work.enabled(provider)
         window = context_limit(provider)
 
         def record_usage(raw, executor=True):
@@ -1119,8 +1121,7 @@ class ChatController(QObject):
             system_context += '\n本轮配置的模型 ID：' + json.dumps(model_id, ensure_ascii=False)
         else:
             system_context += '\n本轮网关未提供可确认的模型 ID。'
-        if role is not None:
-            system_context += '\n' + role.role_text()
+        role_context = role.role_text() if role is not None else ''
 
         def update_status(value):
             self._events.message.emit('status', (generation, value))
@@ -1226,6 +1227,7 @@ class ChatController(QObject):
                 result = run(client, messages, model=model, effort=effort,
                     cancel=cancel, authorize=authorize, tool_filter=tool_filter, tools_enabled=tools_enabled,
                     turn_context=context, work_environment=environment, system_context=system_context, skill_context=skill_context,
+                    role_context=role_context, step_plan=step_plan,
                     mcp=connection, temperature=temperature,
                     chat_mcp=chat_connection, enter_work=enter_work if chat_mode else None,
                     max_turns=max_turns, attachment_folder=self.store.folder, progress=progress,

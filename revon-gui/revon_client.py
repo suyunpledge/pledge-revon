@@ -30,7 +30,7 @@ from http_transport import open_response, RequestCancelled
 from model_admission import local_model_slot, MAX_QUEUE_SECONDS, ModelAdmissionError
 from revon.secrets import SecretScope, redact, VendorCredential, is_code_path, source_arguments, source_observation
 from revon.planning import TaskPlan
-from revon.request_timing import (gateway_client_timeout, request_timeout, transient_disconnect,
+from revon.request_timing import (gateway_client_timeout, request_timeout, transient_disconnect, STEP_WORK_WAIT,
                                  METADATA_RESPONSE_TIMEOUT, TOOL_RESPONSE_TIMEOUT)
 
 
@@ -573,7 +573,7 @@ class RevonGatewayClient:
         full_text_parts: list[str] = []
         if retryable_office_round:
             req.add_header('X-Keystone-Retryable-Office', '1')
-        if stream_wait in ('initial', 'continuation', 'idle'):
+        if stream_wait in ('initial', 'continuation', 'idle', STEP_WORK_WAIT):
             req.add_header('X-Revon-Stream-Wait', stream_wait)
         reasoning_parts: list[str] = []
         usage = None
