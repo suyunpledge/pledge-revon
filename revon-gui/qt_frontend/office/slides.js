@@ -7,7 +7,8 @@ const slideField = (page, role) => role === "title" ? page : page + "." + role;
 function slideBoard(file, page, mode) {
   const fields = file.fields, design = file.slideDesign;
   const table = fields[page + ".table"];
-  const variant = Number(!!fields[page + ".right"]) + 2 * Number(!!table);
+  const chart = file.embedded?.[page + ".chart"];
+  const variant = Number(!!fields[page + ".right"]) + 2 * Number(!!(table || chart));
   const scene = design.layouts[fields[page + ".layout"] || "content"][variant];
   const theme = design.themes[fields.slideTheme || "paper"];
   const board = el("div", undefined, "deck-board " + mode);
@@ -59,7 +60,15 @@ function slideBoard(file, page, mode) {
       grid.onclick = () => { selected = page + ".table"; status(); };
       grid.ondblclick = () => $("editSlideTable").click();
     }
-    place(grid, scene.table);
+    place(grid, chart ? [54, 225, 400, 265] : scene.table);
+  }
+  if (chart) {
+    const graphic = chartGraphic(chart);
+    place(graphic, table ? [470, 225, 436, 265] : scene.table);
+    if (mode === "edit") {
+      graphic.onclick = () => { selected = page + ".chart"; status(); };
+      graphic.ondblclick = () => job(() => openEmbed(page + ".chart"));
+    }
   }
   return board;
 }

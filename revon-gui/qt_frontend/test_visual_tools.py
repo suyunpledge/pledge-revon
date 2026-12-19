@@ -45,6 +45,20 @@ class VisualToolsTests(unittest.TestCase):
         self.assertNotEqual(pixels[1], pixels[2])
         self.assertFalse(self.call('office_render', id=doc['id'], page=99)['ok'])
 
+    def test_work_inspects_requested_sheet_and_rejects_absent_chart(self):
+        store = OfficeWorkspace(self.root)
+        doc = store.create('spreadsheet', 'Orders', {
+            'T2.A1': 'April', 'T2.B1': '5', 'T2.A2': 'May', 'T2.B2': '=B1+3',
+            'T2.chart': '{"style":"column","xRange":"A1:A2","yRange":"B1:B2","color":"#287F79"}'})
+        self.assertFalse(self.call('office_render', id=doc['id'], page=1)['ok'])
+        rendered = self.call('office_render', id=doc['id'], page=2)
+        self.assertTrue(rendered['ok'], rendered.get('error'))
+        self.assertEqual(rendered['meta']['pages'], 2)
+        image = QImage(str(attachment_path(self.folder, rendered['meta']['attachment'])))
+        self.assertEqual(image.size(), QSize(960, 540))
+        self.assertGreater(sum(image.pixelColor(x, y).name() == '#287f79'
+                               for x in range(0, 960, 10) for y in range(0, 540, 10)), 100)
+
     def test_chat_and_work_send_transient_image_only_to_capable_model(self):
         (self.root / 'red.png').write_bytes(png())
         encoded = self.call('view_image', path='red.png')['_visual_observation'][1]

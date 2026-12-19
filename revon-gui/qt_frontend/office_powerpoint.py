@@ -38,8 +38,14 @@ def build_presentation(fields):
     for key in slide_order(fields) or ["S1"]:
         layout = fields.get(key + ".layout", "content")
         rows = parse_table(fields[key + ".table"]) if key + ".table" in fields else []
-        scene = geometry(layout, bool(fields.get(key + ".right")), bool(rows))
+        chart = fields.get(key + ".chart")
         slide = deck.slides.add_slide(deck.slide_layouts[5])
+        scene = geometry(layout, bool(fields.get(key + ".right")), bool(rows or chart))
+        if chart:
+            from .office_chart_ooxml import add_slide_chart
+            if rows:
+                scene["table"] = [54, 225, 400, 265]
+            add_slide_chart(slide, chart, [470, 225, 436, 265] if rows else [54, 225, 852, 265])
         background = slide.background.fill
         background.solid()
         background.fore_color.rgb = rgb(colors["background"])
@@ -148,6 +154,10 @@ def read_presentation(path):
             fields[key + ".right"] = right.text
         fields[key + ".body"] = "\n".join(s.text for s in text if s is not right)
         for shape in slide.shapes:
+            if shape.has_chart and key + ".chart" not in fields:
+                from .office_chart_ooxml import read_chart
+                if embedded := read_chart(shape.chart.part.blob):
+                    fields[key + ".chart"] = embedded
             if not shape.has_table:
                 continue
             rows = [[cell.text for cell in row.cells] for row in shape.table.rows]

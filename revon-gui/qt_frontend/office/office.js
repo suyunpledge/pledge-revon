@@ -96,12 +96,13 @@ function show(d) {
 // Human-readable names for field addresses; raw keys stay internal.
 const SLIDE_PARTS = {
   "": "标题", body: "正文", right: "右栏", notes: "备注", layout: "版式",
-  hidden: "放映隐藏", transition: "切换效果", table: "表格",
+  hidden: "放映隐藏", transition: "切换效果", table: "表格", chart: "图表",
 };
 function fieldLabel(key) {
   let m;
   if (key === "title") return "文件名";
   if (key === "slideTheme") return "演示主题";
+  if ((m = /^P(\d+)\.chart$/.exec(key))) return "第 " + m[1] + " 段图表";
   if ((m = /^P(\d+)(\.style)?$/.exec(key)))
     return "第 " + m[1] + " 段" + (m[2] ? "样式" : "");
   if ((m = /^S(\d+)(?:\.(\w+))?$/.exec(key)) && (m[2] ?? "") in SLIDE_PARTS) {
@@ -110,7 +111,8 @@ function fieldLabel(key) {
     return "第 " + (at >= 0 ? at + 1 : m[1]) + " 页" + SLIDE_PARTS[m[2] ?? ""];
   }
   if ((m = /^T(\d+)\.name$/.exec(key))) return "工作表 " + m[1] + " 名称";
-  if ((m = /^T(\d+)\.chart$/.exec(key))) return "工作表 " + m[1] + " 图表";
+  if ((m = /^T(\d+)\.chart( \/ \w+)?$/.exec(key))) return "工作表 " + m[1] + " 图表" + (m[2] || "");
+  if (key.includes(":")) return "选区 " + key;
   if ((m = /^T(\d+)\.(.+)$/.exec(key))) return "工作表 " + m[1] + " · " + m[2];
   return "单元格 " + key;
 }
@@ -135,10 +137,12 @@ function status() {
     detail = "字数 " + chars.toLocaleString("zh-CN");
   }
   if (doc.kind === "spreadsheet") {
+    $("chartDesign").textContent = doc.fields[chartKey()] ? "图表设计" : activeRegion()?.recommendation ? "推荐图表" : "插入图表";
     const raw = selected && selected !== "title" ? fieldValue(selected) : "";
     detail = selected && selected !== "title"
       ? selected.split(".").pop() + (raw ? " · " + raw : "")
       : "支持 SUM · AVERAGE · MIN · MAX · COUNT";
+    if (selected?.startsWith(chartKey())) detail = fieldLabel(selected);
   }
   if (doc.kind === "presentation")
     detail =
@@ -147,7 +151,7 @@ function status() {
       " / " +
       doc.slideOrder.length +
       " 页";
-  $("detail").textContent = detail;
+  $("detail").textContent = doc.kind === "spreadsheet" ? rangeSummary() || detail : detail;
   $("selection").textContent =
     "上下文 · " + (selected ? fieldLabel(selected) : "整份文件");
 }
@@ -162,6 +166,7 @@ function scheduleFlush() {
   }, SAVE_DELAY);
 }
 function queueEdit(key, value) {
+  clearRange();
   if (!drafts.has(key))
     drafts.set(key, { field: key, before: doc.fields[key] ?? null, value });
   else drafts.get(key).value = value;
@@ -230,6 +235,7 @@ function editable(node, key) {
   node.dataset.field = key;
   node.value = fieldValue(key);
   node.onfocus = () => {
+    clearRange();
     if (doc.kind === "spreadsheet" && key !== "title") crosshair(node);
     selected = key;
     status();
@@ -393,7 +399,7 @@ function updateMeta() {
     node.classList.toggle("suggested", Boolean(p));
     const proposed = p?.changes.find((e) => e.field === node.dataset.field);
     node.title = p
-      ? "revon 建议：" + (proposed?.value ?? "删除") + "（在右侧审阅）"
+      ? "Revon 建议：" + (proposed?.value ?? "删除") + "（在右侧审阅）"
       : "";
     // Empty fields preview the proposed value as ghost text.
     if (node.dataset.hint === undefined) node.dataset.hint = node.placeholder;
@@ -428,6 +434,7 @@ function updateMeta() {
       no.setAttribute("aria-label", "拒绝" + readableLabel(p.label));
       head.append(jump, yes, no);
       item.append(head, changeRow(e, false));
+      addChartReviews(item, p);
       list.append(item);
       continue;
     }
@@ -435,6 +442,7 @@ function updateMeta() {
     for (const e of p.changes.slice(0, 5)) item.append(changeRow(e, true));
     if (p.changes.length > 5)
       item.append(el("small", "共 " + p.changes.length + " 处"));
+    addChartReviews(item, p);
     const acts = el("div", undefined, "actions");
     acts.append(
       btn("接受", () => action("accept", { id: p.id }), "accept"),
@@ -451,7 +459,7 @@ function updateMeta() {
     ...doc.history.map((h) => {
       const row = el("p", undefined, h.undone ? "undone" : "");
       row.append(
-        el("b", h.author === "ai" ? "revon" : "你", h.author),
+        el("b", h.author === "ai" ? "Revon" : "你", h.author),
         el("span", readableLabel(h.label) + (h.undone ? "（已撤销）" : "")),
       );
       if (h.author === "ai" && !h.undone) {
@@ -480,7 +488,8 @@ function updateCells() {
     const k = node.dataset.field,
       raw = drafts.get(k)?.value ?? doc.fields[k] ?? "",
       shown = drafts.has(k) ? raw : (doc.computed[k] ?? raw);
-    const numeric = /^-?\d+(?:\.\d+)?$/.test(shown);
+    const numeric = /^[+-]?(?:(?:0|[1-9]\d{0,14})(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?$/.test(shown.trim())
+      && Number.isFinite(Number(shown));
     node.classList.toggle("num", numeric);
     node.classList.toggle("formula", raw.startsWith("="));
     node.classList.toggle("error", shown === "#ERROR!");
@@ -501,6 +510,7 @@ function formatNumber(text) {
   return numberFormats[n !== 0 && Math.abs(n) < 1 ? 1 : 0].format(n);
 }
 function redraw() {
+  clearRange();
   const active = document.activeElement,
     key = active?.dataset.field,
     offset = key ? active.selectionStart : null;
@@ -515,6 +525,7 @@ function redraw() {
   $("style").hidden = kind !== "document";
   $("sheetAddress").hidden = kind !== "spreadsheet";
   $("chartDesign").hidden = kind !== "spreadsheet";
+  $("embedChart").hidden = kind === "spreadsheet";
   $("play").hidden = kind !== "presentation";
   $("playStart").hidden = $("slideTools").hidden = kind !== "presentation";
   $("add").textContent = {
@@ -541,6 +552,13 @@ function redraw() {
       input.placeholder = style === "heading" ? "标题" : "输入段落…";
       input.setAttribute("aria-label", "段落 " + n);
       paper.append(input);
+      const chart = doc.embedded?.[k + ".chart"];
+      if (chart) {
+        const figure = chartGraphic(chart);
+        figure.ondblclick = () => job(() => openEmbed(k + ".chart"));
+        figure.onclick = () => { selected = k + ".chart"; status(); };
+        paper.append(figure);
+      }
       fit(input);
       const item = btn("", () => input.focus());
       Object.assign(item.dataset, {
@@ -588,6 +606,7 @@ function redraw() {
     }
     const chartHost = el("section");
     chartHost.id = "sheetChart";
+    bindGrid(table);
     canvas.append(chartHost, table);
     refreshChart();
     updateCells();
@@ -689,10 +708,12 @@ document.querySelectorAll("[data-create]").forEach(
 );
 $("add").onclick = () => job(appendPart);
 bindChartDesign();
+bindFind();
+bindEmbed();
 bindSlideControls();
 $("style").onchange = () =>
   job(async () => {
-    const key = /^P\d+$/.test(selected) ? selected : "P1";
+    const key = /^P\d+/.exec(selected)?.[0] || "P1";
     queueEdit(key + ".style", $("style").value);
     await flush();
     redraw();
@@ -729,6 +750,7 @@ $("goCell").onclick = () =>
   job(async () => {
     const ref = $("cellAddress").value.trim().toUpperCase(),
       m = /^([A-Z]{1,2})([1-9]\d{0,3})$/.exec(ref);
+    if (ref.split(":").length === 2) return selectRegion(...ref.split(":"), true);
     if (!m) throw Error("请输入 A1 至 ZZ9999 的地址。");
     await flush();
     firstCol = [...m[1]].reduce((v, ch) => v * 26 + ch.charCodeAt(0) - 64, 0);

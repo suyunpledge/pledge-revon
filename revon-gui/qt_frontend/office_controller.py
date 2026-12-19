@@ -9,9 +9,11 @@ from zipfile import BadZipFile
 from PySide6.QtCore import QObject, QThread, QUrl, Signal, Slot
 
 from .local_tool_runtime import ToolFailure
-from .office_workspace import EXTENSIONS, OfficeWorkspace
+from .office_workspace import EXTENSIONS, OfficeWorkspace, apply_values
 from .office_formats import calculated, export_file, import_file
-from .office_charts import CHART_FIELD, chart_scene, parse_chart
+from .office_charts import CHART_FIELD, chart_scene, parse_chart, layout_audit
+from .office_embeds import EMBED, capture, embedded_scene, prepare, reference
+from .office_insights import analyze, find_text
 from .office_slides import DESIGN, slide_order
 from .productivity_tools import STRING, array, obj
 
@@ -28,12 +30,13 @@ CATALOG = {
     "office_create": (
         "Create an editable local Office document, spreadsheet or presentation. "
         "Supply optional initial fields. Document P1, P2 (P1.style heading/paragraph/bullet); sheet A1, B2, T2.A1; "
-        "optional editable XY chart per sheet: T1.chart is a JSON string, e.g. "
+        "Optional T1.chart JSON string: xRange/yRange and style column (text categories), line or scatter, or "
         '{"expression":"x^2","min":-5,"max":5,"title":"Parabola"}. '
         "Slides: S1 title, S1.body, S1.right (second column), S1.notes (private speaker notes), "
         "S1.layout content/cover/columns, S1.transition none/fade, S1.hidden true/false as strings. "
         "S1.table is a JSON string of rectangular text rows (1-8 rows, 1-6 columns, first row is the header). "
-        "slideTheme paper/midnight/sage; slideOrder is a comma-separated sequence of stable slide IDs.",
+        "slideTheme paper/midnight/sage; slideOrder is a comma-separated sequence of stable slide IDs. "
+        "Use the embed string from office_read(chart=...) as P1.chart or S1.chart for a chart snapshot.",
         obj(
             {
                 "kind": KIND,
@@ -47,8 +50,12 @@ CATALOG = {
     "office_read": (
         "Read an Office file and version. For spreadsheets, charts lists editable chart fields. "
         "Pass chart='T1.chart' to inspect the actual expression, cell formulas, texts and XY points, "
-        "chart-local positions and visible editor CSS bounds. No screenshot needed. Paginate with offset.",
-        obj({"id": STRING, "offset": {"type": "integer", "minimum": 0}, "chart": STRING}, "id"),
+        "chart-local positions, layout audit and visible CSS bounds. With chart, optional preview is a JSON "
+        "chart spec string to check before applying. Alternatively, range='A1:B8' or 'T2.C1:D8' reads "
+        "formulas, results, stats and a two-column chart recommendation. Or use query for exact editable "
+        "text across paragraphs, slides/notes or non-formula cells. Avoid editing truncated hits. Page with offset.",
+        obj({"id": STRING, "offset": {"type": "integer", "minimum": 0}, "chart": STRING,
+             "range": STRING, "preview": STRING, "query": STRING}, "id"),
     ),
     "office_apply": (
         "After office_read, submit independent edits in suggestion mode in ONE call: "
@@ -57,7 +64,8 @@ CATALOG = {
         "with exact prior values (null if missing). For presentations use the stable slide IDs from office_read, "
         "e.g. S2.notes, S2.layout or slideOrder. Spreadsheet chart field Tn.chart takes a JSON string: "
         "use expression/min/max or equal-length xRange/yRange, plus title, xTitle, yTitle, style "
-        "(line/scatter), color and labels. Finish after a successful submission.",
+        "(column for categories, line/scatter for numeric X), color and labels. P1.chart or S1.chart "
+        "accepts the embed string from office_read of a saved worksheet chart. Finish after a successful submission.",
         obj(
             {
                 "id": STRING,
@@ -96,6 +104,43 @@ def sheet_scene(d, field, computed):
     return chart_scene(field, parse_chart(d["fields"][field]), d["fields"], computed)
 
 
+def preview(d, field, raw):
+    if d["kind"] != "spreadsheet" or not isinstance(field, str) or not CHART_FIELD.fullmatch(field):
+        raise ValueError("请选择工作表图表，如 T1.chart。")
+    return chart_scene(field, parse_chart(raw), d["fields"], calculated(d["fields"]))
+
+
+def review_chart(d, proposal, field):
+    """Apply only this pending card to a temporary copy, including any accompanying cell edits."""
+    item = next((p for p in d["pending"] if p["id"] == proposal), None)
+    if not item or not (CHART_FIELD.fullmatch(field) or EMBED.fullmatch(field)):
+        raise ValueError("图表建议已失效。")
+    changes = item["changes"]
+    if not any(e["field"] == field for e in changes) or any(
+            d["fields"].get(e["field"]) != e["before"] for e in changes):
+        raise ValueError("建议涉及的字段已变化，请重新读取。")
+
+    def scene(fields):
+        if field not in fields:
+            return None
+        if d["kind"] == "spreadsheet":
+            return chart_scene(field, parse_chart(fields[field]), fields, calculated(fields))
+        return embedded_scene(fields[field])
+
+    projected = d["fields"].copy()
+    apply_values(projected, changes)
+    return {"before": scene(d["fields"]), "after": scene(projected)}
+
+
+def measured_audit(view):
+    if not isinstance(view, dict) or not isinstance(view.get("labels"), dict):
+        return None
+    x, y, w, h = view["chart"]
+    labels = {k: (a - x, b - y, a + width - x, b + height - y)
+              for k, (a, b, width, height) in view.pop("labels").items()}
+    return dict(layout_audit(labels, w, h), method="VisFunc measured CSS label boxes")
+
+
 def editor_state(d, chart_field="T1.chart"):
     computed = calculated(d["fields"]) if d["kind"] == "spreadsheet" else {}
     state = {
@@ -112,6 +157,8 @@ def editor_state(d, chart_field="T1.chart"):
         state["chartScene"] = {"version": d["version"], **sheet_scene(d, chart_field, computed)}
     if d["kind"] == "presentation":
         state.update(slideOrder=slide_order(d["fields"]), slideDesign=DESIGN)
+    if d["kind"] != "spreadsheet":
+        state["embedded"] = {k: embedded_scene(v) for k, v in d["fields"].items() if EMBED.fullmatch(k)}
     return state
 
 
@@ -167,6 +214,28 @@ class OfficeController(QObject):
             action = a["action"]
             if action == "list":
                 data = store.recent()
+            elif action == "chartSources":
+                data = store.recent(chart_sources=True)
+            elif action == "find":
+                d = store.load(a["id"])
+                if a["version"] != d["version"]:
+                    raise ValueError("文件已更改，请重新打开后查找。")
+                data = find_text(d, a["query"], editor=True)
+            elif action == "sourcePreview":
+                data = embedded_scene(capture(store, a["ref"]))
+            elif action == "reviewChart":
+                d = store.load(a["id"])
+                if a["version"] != d["version"]:
+                    raise ValueError("文件已更新，请重新打开预览。")
+                data = review_chart(d, a["proposal"], a["field"])
+            elif action in ("analyze", "previewChart"):
+                d = store.load(a["id"])
+                if d["kind"] != "spreadsheet" or a["version"] != d["version"]:
+                    raise ValueError("表格已更新，请重新选取区域。")
+                if action == "analyze":
+                    data = analyze(d["fields"], calculated(d["fields"]), a["range"])
+                else:
+                    data = preview(d, a["field"], a["spec"])
             elif action == "open":
                 data = editor_state(store.load(a["id"]), a.get("chartField", "T1.chart"))
             elif action == "chart":
@@ -177,7 +246,10 @@ class OfficeController(QObject):
             elif action == "export":
                 data = str(export_file(store.root, store.load(a["id"])))
             elif action in ("apply", "mode", "accept", "reject", "undo", "arrange"):
-                data = editor_state(store.change(a["id"], action, a.get("args", {})), a.get("chartField", "T1.chart"))
+                args = a.get("args", {})
+                if action == "apply":
+                    args = prepare(store, args)
+                data = editor_state(store.change(a["id"], action, args), a.get("chartField", "T1.chart"))
             else:
                 raise ValueError("未知的办公操作。")
             return json.dumps({"ok": True, "data": data}, ensure_ascii=False)
@@ -230,6 +302,7 @@ class OfficeController(QObject):
             if key == "office_list":
                 data = store.recent()
             elif key == "office_create":
+                args = prepare(store, args)
                 data = summary(
                     store.create(args["kind"], args["title"], args.get("fields"), "ai")
                 )
@@ -238,27 +311,49 @@ class OfficeController(QObject):
                 start = args.get("offset", 0)
                 if type(start) is not int or start < 0:
                     raise ValueError("页偏移无效。")
-                if "chart" in args:
+                if "preview" in args and "chart" not in args:
+                    raise ValueError("预览需要指定图表字段。")
+                if "query" in args:
+                    if "chart" in args or "range" in args:
+                        raise ValueError("查找文字时请单独使用 query。")
+                    data = {**summary(d), **find_text(d, args["query"], start)}
+                elif "range" in args:
+                    if "chart" in args or d["kind"] != "spreadsheet":
+                        raise ValueError("请单独指定表格区域或图表。")
+                    data = {**summary(d), **analyze(d["fields"], calculated(d["fields"]), args["range"], start)}
+                elif "chart" in args:
                     field = args["chart"]
-                    scene = sheet_scene(d, field, calculated(d["fields"]))
+                    live = d["kind"] == "spreadsheet" and "preview" not in args
+                    if "preview" in args:
+                        scene = preview(d, field, args["preview"])
+                        scene["preview"] = True
+                    elif live:
+                        scene = sheet_scene(d, field, calculated(d["fields"]))
+                        scene["embed"] = json.dumps(reference(d, field), separators=(",", ":"))
+                    elif isinstance(field, str) and EMBED.fullmatch(field) and field in d["fields"]:
+                        scene = dict(embedded_scene(d["fields"][field]), field=field)
+                    else:
+                        raise ValueError("未找到嵌入图表。")
                     points = scene.pop("points")
                     page = points[start:start + 12]
                     labels = {"v" + p["id"][1:] for p in page}
-                    scene["texts"] = [t for t in scene["texts"] if not t["id"].startswith("v") or t["id"] in labels]
+                    labels.update("cat" + p["id"][1:] for p in page)
+                    scene["texts"] = [t for t in scene["texts"] if not t["id"].startswith(("v", "cat")) or t["id"] in labels]
+                    view = self._viewport(d, field, min(start, len(points))) if live else None
                     data = {**summary(d), **scene, "points": page, "point_count": len(points),
                             "next_offset": start + 12 if start + 12 < len(points) else None,
                             "coordinates": "cx/cy: chart viewBox, top-left origin; viewport: measured CSS pixels "
                                            "relative to Office editor, null when current layout unavailable.",
-                            "viewport": self._viewport(d, field, min(start, len(points)))}
+                            "viewport": view, "measured_audit": measured_audit(view)}
                 else:
                     pairs = list(d["fields"].items())
                     data = {**summary(d), "fields": dict(pairs[start:start + 80]),
                             "next_offset": start + 80 if start + 80 < len(pairs) else None}
-                    if d["kind"] == "spreadsheet":
-                        data["charts"] = [k for k in d["fields"] if CHART_FIELD.fullmatch(k)]
+                    data["charts"] = [k for k in d["fields"] if k.endswith(".chart")]
                     if d["kind"] == "presentation":
                         data["slideOrder"] = slide_order(d["fields"])
             elif key == "office_apply":
+                args = prepare(store, args)
                 data = summary(store.change(args["id"], "apply", args, "ai", cancel))
             elif key == "office_export":
                 data = {"path": str(export_file(workspace, store.load(args["id"])))}

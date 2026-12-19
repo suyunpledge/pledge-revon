@@ -2,7 +2,7 @@
 import json
 import re
 
-SLIDE = re.compile(r"(S[1-9][0-9]{0,2})(?:\.(?:body|right|notes|layout|hidden|transition|table))?\Z")
+SLIDE = re.compile(r"(S[1-9][0-9]{0,2})(?:\.(?:body|right|notes|layout|hidden|transition|table|chart))?\Z")
 THEMES = {
     "paper": {"background": "#FAF8F3", "ink": "#252D32", "accent": "#A2442D"},
     "midnight": {"background": "#17283A", "ink": "#F1F6FA", "accent": "#93D7DF"},

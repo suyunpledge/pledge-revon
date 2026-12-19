@@ -13,11 +13,12 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 from revon.runtime_lock import named_resource_lock
 from .local_tool_runtime import workspace_path
 from .office_charts import CHART_FIELD, parse_chart
+from .office_embeds import EMBED, snapshot
 from .office_slides import SLIDE, arrange, slide_order, validate_design
 
 EXTENSIONS = {"document": ".kdoc", "spreadsheet": ".ksheet", "presentation": ".kslides"}
 FIELDS = {
-    "document": r"P[1-9][0-9]{0,3}(?:\.style)?",
+    "document": r"P[1-9][0-9]{0,3}(?:\.(?:style|chart))?",
     "spreadsheet": r"(?:T[1-9][0-9]?\.)?(?:[A-Z]{1,2}[1-9][0-9]{0,3})|T[1-9][0-9]?\.(?:name|chart)",
     "presentation": rf"(?:{SLIDE.pattern}|slideOrder|slideTheme)",
 }
@@ -32,6 +33,10 @@ def validate(kind, field, value):
     if kind == "spreadsheet" and CHART_FIELD.fullmatch(field):
         if value is not None:
             parse_chart(value)
+        return
+    if EMBED.fullmatch(field):
+        if value is not None:
+            snapshot(value)
         return
     if kind == "spreadsheet" and field.startswith("T1.") and field != "T1.name":
         raise ValueError("首张工作表请直接使用 A1 等单元格地址。")
@@ -61,6 +66,11 @@ def apply_values(fields, changes):
             fields.pop(item["field"], None)
         else:
             fields[item["field"]] = item["value"]
+
+
+def check_embeds(fields):
+    if sum(1 for field in fields if EMBED.fullmatch(field)) > 32:
+        raise ValueError("单个文件最多支持 32 张工作表图表。")
 
 
 class OfficeWorkspace:
@@ -104,6 +114,7 @@ class OfficeWorkspace:
             ):
                 raise ValueError("办公文件的数据结构无效。")
             validate(d["kind"], "title", d["fields"]["title"])
+            check_embeds(d["fields"])
             for key, value in d["fields"].items():
                 if value is None:
                     raise ValueError("办公字段缺少内容。")
@@ -129,6 +140,7 @@ class OfficeWorkspace:
         return self.load(doc_id)
 
     def save(self, doc):
+        check_embeds(doc["fields"])
         path = self.location(doc["id"])
         path.parent.mkdir(exist_ok=True)
         data = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf8")
@@ -177,16 +189,25 @@ class OfficeWorkspace:
         self.save(d)
         return d
 
-    def recent(self):
+    def recent(self, *, chart_sources=False):
         folder = self.folder()
         if not folder.exists():
             return []
         rows = []
         for p in folder.iterdir():
+            if chart_sources and p.suffix != ".ksheet":
+                continue
             if p.suffix not in EXTENSIONS.values():
                 continue
             try:
                 d = self.load(p.name)
+                if chart_sources:
+                    for key, value in d["fields"].items():
+                        if CHART_FIELD.fullmatch(key):
+                            rows.append(dict(source=d["id"], chart=key, version=d["version"],
+                                             modified=d["modified"], title=d["fields"]["title"],
+                                             name=parse_chart(value).get("title") or key))
+                    continue
                 rows.append(
                     dict(
                         id=d["id"],

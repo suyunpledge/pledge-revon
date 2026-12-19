@@ -425,7 +425,7 @@ nav .ai[aria-expanded="true"] {
   padding-left: 4px;
 }
 #cellAddress {
-  width: 68px;
+  width: 96px;
   padding: 4px 8px;
   border: 1px solid var(--line);
   border-radius: 6px;
@@ -794,33 +794,81 @@ input.suggested {
   background: #fff;
   box-shadow: 0 18px 50px rgba(0, 0, 0, 0.4);
 }
-#sheetChart svg {
+.chart-graphic {
   width: 100%;
   max-width: 800px;
   height: auto;
   display: block;
   margin: auto;
   color: #243448;
+  background: white;
+  break-inside: avoid;
 }
-#sheetChart svg text {
+.chart-graphic text {
   fill: currentColor;
   font:
     12px "Segoe UI",
     "Microsoft YaHei UI",
     sans-serif;
 }
-#sheetChart text[data-mark="title"] {
+.chart-graphic text[data-mark="title"] {
   font-size: 16px;
   font-weight: 600;
+}
+.chart-graphic text[data-mark^="v"] {
+  paint-order: stroke;
+  stroke: #fff;
+  stroke-linejoin: round;
+  stroke-width: 3px;
 }
 #sheetChart svg:focus-visible {
   outline-offset: -3px;
 }
+.chart-graphic [data-mark^="p"]:hover { filter: brightness(1.18); }
+.paper .chart-graphic { margin: 6px auto 16px; cursor: pointer; }
+.deck-board .chart-graphic { position: absolute; max-width: none; border-radius: 0.45cqw; }
+.deck-board.edit .chart-graphic { cursor: pointer; }
+.grid td.in-range { background: #def0eb; box-shadow: inset 0 -1px #a1cfc0; }
+.grid td.in-range input:not(:focus) { background: transparent; }
 
+#findDialog { width:min(548px,94vw); }
+#findDialog label { display:grid; grid-template-columns:58px 1fr; align-items:center; margin:10px 0; }
+#findDialog input { min-width:0; background:var(--glass-strong); border:1px solid var(--line-strong); border-radius:7px; padding:8px; }
+#findStatus { color:var(--text2); font-size:13px; }
+#findMatches { max-height:36vh; overflow:auto; margin:10px 0; }
+#findMatches > div { display:flex; align-items:center; gap:6px; border-top:1px solid var(--line); padding:6px 0; }
+#findMatches .match { min-width:0; flex:1; text-align:left; display:block; }
+#findMatches small, #findMatches span { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#findMatches small { color:var(--focus); margin-bottom:3px; }
+#findMatches mark { color:#f9d69b; background:#e89d5a26; border-radius:2px; }
 /* ---------- Chart & table dialogs ---------- */
-#chartDialog,
+.preview-change { color:var(--focus); font-size:12px; padding:4px 0; }
+#reviewDialog { width:min(940px,94vw); }
+#reviewCharts { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr)); gap:16px; }
+#reviewCharts p { font-size:13px; }
+#embedDialog,
 #slideTableDialog {
   width: min(560px, 94vw);
+}
+#chartDialog { width: min(870px, 95vw); max-height: 93vh; }
+.design-grid { display: grid; grid-template-columns: minmax(280px, 0.88fr) minmax(0, 1.12fr); gap: 20px; }
+.design-controls { display: grid; gap: 8px; min-width: 0; }
+.design-controls fieldset { min-width: 0; margin: 0; }
+#recommendChart { color: #96e3ce; border-color: #346559; background: #173932; }
+.chart-sample { min-width: 0; align-self: center; }
+.chart-sample .chart-graphic { border-radius: 9px; box-shadow: 0 6px 20px #0002; }
+#chartAudit, #embedStatus { font-size: 12px; line-height: 1.65; color: var(--text2); margin: 10px 0 0; }
+#embedSources { display: block; width: 100%; margin: 16px 0; }
+#embedRemove { color: var(--danger); }
+#chartForm .chart-actions, #embedDialog .chart-actions {
+  border-top: 1px solid var(--line); padding-top: 12px; flex-wrap: wrap;
+}
+@media (max-width: 690px) {
+  .design-grid { display: flex; flex-direction: column; gap: 12px; }
+  #chartDialog, #embedDialog { padding: 14px; }
+  .chart-sample { order: -1; width: 100%; }
+  #chartPreview .chart-graphic { max-height: 24vh; }
+  #chartForm .chart-actions { position: sticky; bottom: -14px; padding-bottom: 12px; background: #141b25; }
 }
 #slideTableDialog {
   width: min(680px, 94vw);

@@ -1,4 +1,4 @@
-"""Native Excel XY charts, including formula-backed samples for function charts."""
+"""Native Excel column and XY charts, including formula-backed samples for functions."""
 import ast
 import json
 import math
@@ -46,11 +46,13 @@ def sample_formula(tree, ref):
 
 
 def add_excel_chart(book, sheet, scene):
-    from openpyxl.chart import Reference, ScatterChart, Series
+    from openpyxl.chart import BarChart, Reference, ScatterChart, Series
+    from openpyxl.chart.data_source import AxDataSource, NumData, NumVal, StrData, StrRef, StrVal
     from openpyxl.chart.label import DataLabelList
 
     spec = scene["spec"]
-    chart = ScatterChart()
+    columns = spec.get("style") == "column"
+    chart = BarChart() if columns else ScatterChart()
     chart.width, chart.height = 17, 8
     if spec.get("title"):
         chart.title = spec["title"]
@@ -58,7 +60,8 @@ def add_excel_chart(book, sheet, scene):
         chart.x_axis.title = spec["xTitle"]
     if spec.get("yTitle"):
         chart.y_axis.title = spec["yTitle"]
-    chart.scatterStyle = "marker" if spec.get("style") == "scatter" else "lineMarker"
+    if not columns:
+        chart.scatterStyle = "marker" if spec.get("style") == "scatter" else "lineMarker"
     if "expression" in spec:
         data = book.create_sheet("_RevonXY")
         data.sheet_state = "hidden"
@@ -78,18 +81,40 @@ def add_excel_chart(book, sheet, scene):
     else:
         x = Reference(sheet, **_reference_args(spec["xRange"]))
         y = Reference(sheet, **_reference_args(spec["yRange"]))
-        series = Series(y, x)
+        if columns:
+            chart.type = "col"
+            series = Series(y)
+            series.cat = AxDataSource(strRef=StrRef(f=str(x)))
+        else:
+            series = Series(y, x)
         chart.legend = None
-    color = spec.get("color", COLOR)[1:]
-    series.marker.symbol = "circle"
-    series.marker.size = 5
-    series.marker.graphicalProperties.solidFill = color
-    series.marker.graphicalProperties.line.solidFill = color
-    if chart.scatterStyle == "marker":
-        series.graphicalProperties.line.noFill = True
+    # Keep live range references and a point cache for viewers that do not recalculate.
+    points = scene["points"]
+
+    def numbers(axis):
+        return NumData(ptCount=len(points), pt=[NumVal(idx=i, v=p[axis])
+                       for i, p in enumerate(points) if p[axis] is not None])
+
+    if columns:
+        series.cat.strRef.strCache = StrData(ptCount=len(points), pt=[
+            StrVal(idx=i, v=p["category"]) for i, p in enumerate(points) if p["x"] is not None])
+        series.val.numRef.numCache = numbers("y")
     else:
-        series.graphicalProperties.line.solidFill = color
-    series.smooth = False
+        series.xVal.numRef.numCache = numbers("x")
+        series.yVal.numRef.numCache = numbers("y")
+    color = spec.get("color", COLOR)[1:]
+    if columns:
+        series.graphicalProperties.solidFill = color
+    else:
+        series.marker.symbol = "circle"
+        series.marker.size = 5
+        series.marker.graphicalProperties.solidFill = color
+        series.marker.graphicalProperties.line.solidFill = color
+        if chart.scatterStyle == "marker":
+            series.graphicalProperties.line.noFill = True
+        else:
+            series.graphicalProperties.line.solidFill = color
+        series.smooth = False
     chart.series.append(series)
     if spec.get("labels"):
         chart.dLbls = DataLabelList(showVal=True, showSerName=False, showCatName=False, showLegendKey=False)
@@ -139,12 +164,20 @@ def read_excel_chart(book, sheet, rows):
 def _read_xy(root, sheet_name, rows, book):
     chart = root.find("c:chart", NS)
     xy = chart.find("c:plotArea/c:scatterChart", NS)
+    columns = xy is None
+    if columns:
+        xy = chart.find("c:plotArea/c:barChart", NS)
+        if xy is None or xy.find("c:barDir", NS).get("val") != "col":
+            return
     if xy is None or len(xy.findall("c:ser", NS)) != 1:
         return
     series = xy.find("c:ser", NS)
 
     def ref(axis):
-        formula = series.findtext("c:" + axis + "Val/c:numRef/c:f", "", NS)
+        tag = ("cat" if axis == "x" else "val") if columns else axis + "Val"
+        formula = series.findtext("c:" + tag + "/c:numRef/c:f", "", NS)
+        if columns and axis == "x" and not formula:
+            formula = series.findtext("c:cat/c:strRef/c:f", "", NS)
         name, _, region = formula.rpartition("!")
         if name.startswith("'") and name.endswith("'"):
             name = name[1:-1].replace("''", "'")
@@ -159,7 +192,7 @@ def _read_xy(root, sheet_name, rows, book):
     helper = None
     if xs == sheet_name:
         spec = dict(xRange=xr, yRange=yr)
-    elif (xs in rows and book[xs].sheet_state == "hidden" and rows[xs].get("C1") == "revon XY/1"
+    elif (not columns and xs in rows and book[xs].sheet_state == "hidden" and rows[xs].get("C1") == "revon XY/1"
           and xr == "A2:A50" and yr == "B2:B50"):
         data = rows[xs]
         spec = dict(expression=data["C2"], min=float(data["A2"]), max=float(data["A50"]))
@@ -196,7 +229,7 @@ def _read_xy(root, sheet_name, rows, book):
         return "".join(n.text or "" for n in element.findall("c:title//a:t", NS))
 
     spec["title"] = title(chart)
-    for axis in chart.findall("c:plotArea/c:valAx", NS):
+    for axis in chart.findall("c:plotArea/c:valAx", NS) + chart.findall("c:plotArea/c:catAx", NS):
         ax_id = axis.find("c:axId", NS).get("val")
         axis_ids = [n.get("val") for n in xy.findall("c:axId", NS)]
         if ax_id in axis_ids:
@@ -205,6 +238,9 @@ def _read_xy(root, sheet_name, rows, book):
     spec["style"] = "scatter" if (style is not None and style.get("val") == "marker"
         or series.find("c:spPr/a:ln/a:noFill", NS) is not None) else "line"
     color = series.find("c:marker/c:spPr/a:solidFill/a:srgbClr", NS)
+    if columns:
+        spec["style"] = "column"
+        color = series.find("c:spPr/a:solidFill/a:srgbClr", NS)
     if color is None:
         color = series.find("c:spPr/a:ln/a:solidFill/a:srgbClr", NS)
     spec["color"] = "#" + color.get("val") if color is not None else COLOR

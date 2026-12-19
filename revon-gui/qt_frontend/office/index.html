@@ -11,6 +11,8 @@
     <link rel="stylesheet" href="office.css" />
     <script defer src="qrc:///qtwebchannel/qwebchannel.js"></script>
     <script defer src="charts.js"></script>
+    <script defer src="ranges.js"></script>
+    <script defer src="find.js"></script>
     <script defer src="slides.js"></script>
     <script defer src="office.js"></script>
   </head>
@@ -30,14 +32,14 @@
 
     <main id="home">
       <section class="hero">
-        <p class="eyebrow">revon Office</p>
+        <p class="eyebrow">Revon Office</p>
         <h1>今天要完成哪份文件？</h1>
-        <p class="lead">在本地创建文档、表格和演示。你和 revon 编辑同一份文件，每处 AI 修改都可以审阅和撤销。</p>
+        <p class="lead">在本地创建文档、表格和演示。你和 Revon 编辑同一份文件，每处 AI 修改都可以审阅和撤销。</p>
         <form id="homeAsk" class="prompt">
           <svg class="i spark"><use href="#i-spark" /></svg>
           <input
             aria-label="让 AI 创建办公文件"
-            placeholder="让 revon 创建一份报告、表格或演示…"
+            placeholder="让 Revon 创建一份报告、表格或演示…"
           /><button class="primary round" aria-label="发送">
             <svg class="i"><use href="#i-send" /></svg>
           </button>
@@ -75,6 +77,9 @@
         ><input id="title" data-field="title" aria-label="文件名" maxlength="120" />
         <span id="saveState" class="save" role="status"></span>
         <span class="spacer"></span>
+        <button id="findText" class="ghost" aria-label="查找和替换" title="查找和替换 (Ctrl+F)">
+          <svg class="i" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/></svg>
+        </button>
         <button id="undo" class="ghost" aria-label="撤销我的编辑" title="撤销我的编辑">
           <svg class="i"><use href="#i-undo" /></svg><span class="label">撤销我的编辑</span>
         </button>
@@ -91,7 +96,7 @@
         </select>
         <label id="sheetAddress" hidden
           ><svg class="i"><use href="#i-cell" /></svg>
-          <input id="cellAddress" value="A1" aria-label="跳转到单元格" /><button
+          <input id="cellAddress" value="A1" title="输入 A1:B8 或按住 Shift 点击另一格选择区域" aria-label="跳转到单元格或选择区域" /><button
             id="goCell"
             class="ghost"
           >
@@ -100,6 +105,7 @@
         >
         <!-- charts.js / slides.js rewrite these labels, so they stay text-only. -->
         <button id="chartDesign" class="ghost" hidden>插入图表</button>
+        <button id="embedChart" class="ghost" hidden><svg class="i"><use href="#i-chart" /></svg>表格图表</button>
         <div id="slideTools" hidden>
           <label>版式 <select id="slideLayout"><option value="content">标题正文</option><option value="cover">封面</option><option value="columns">双栏对照</option></select></label>
           <label>主题 <select id="slideTheme"><option value="paper">暖白</option><option value="midnight">深海</option><option value="sage">青瓷</option></select></label>
@@ -112,15 +118,15 @@
         </button>
         <button id="playStart" class="ghost" hidden title="从头放映 · F5">从头放映</button>
         <button id="aiToggle" class="ghost ai" aria-expanded="true">
-          <svg class="i"><use href="#i-spark" /></svg>revon
+          <svg class="i"><use href="#i-spark" /></svg>Revon
         </button>
       </nav>
       <div class="desk">
         <aside id="outline"></aside>
         <div id="canvas"></div>
-        <aside id="collab" aria-label="revon 协作">
+        <aside id="collab" aria-label="Revon 协作">
           <div class="collab-head">
-            <h2><svg class="i spark"><use href="#i-spark" /></svg>revon</h2>
+            <h2><svg class="i spark"><use href="#i-spark" /></svg>Revon</h2>
             <div class="segmented" role="radiogroup" aria-label="AI 写入模式">
               <button type="button" role="radio" data-mode="suggest" title="AI 的修改需要你确认后才生效">建议</button
               ><button type="button" role="radio" data-mode="direct" title="AI 的修改立即生效，可按作者撤销">直接编辑</button>
@@ -138,7 +144,7 @@
             ></textarea>
             <div class="composer-row">
               <span>选中段落或单元格可缩小范围</span
-              ><button class="primary round" aria-label="发送给 revon">
+              ><button class="primary round" aria-label="发送给 Revon">
                 <svg class="i"><use href="#i-send" /></svg>
               </button>
             </div>
@@ -151,7 +157,7 @@
             <div id="history"></div>
           </details>
           <button id="undoAI" class="ghost wide">
-            <svg class="i"><use href="#i-undo" /></svg>撤销 revon 的上一次修改
+            <svg class="i"><use href="#i-undo" /></svg>撤销 Revon 的上一次修改
           </button>
         </aside>
       </div>
@@ -171,12 +177,26 @@
         ><button id="useDraft" class="primary">保存我的草稿</button>
       </div>
     </dialog>
+    <dialog id="findDialog" aria-labelledby="findHeading">
+      <h2 id="findHeading">查找和替换</h2>
+      <label>查找<input id="findQuery" maxlength="200" autocomplete="off" placeholder="输入要查找的文字，区分大小写"></label>
+      <label>替换为<input id="replaceWith" maxlength="200" autocomplete="off" placeholder="留空将删除匹配文字"></label>
+      <p id="findStatus" role="status"></p>
+      <div id="findMatches"></div>
+      <div class="dialog-actions">
+        <button id="findClose">关闭</button>
+        <button id="replaceAll" class="primary" disabled>全部替换</button>
+      </div>
+    </dialog>
     <dialog id="chartDialog" aria-labelledby="chartHeading">
       <form id="chartForm">
         <h2 id="chartHeading">图表设计</h2>
+        <div class="design-grid">
+        <div class="design-controls">
+        <button class="ghost" id="recommendChart" type="button" hidden></button>
         <label>数据来源<select name="source"><option value="cells">工作表区域</option><option value="function">函数</option></select></label>
-        <fieldset id="rangeSource"><legend>同一工作表内的数值列</legend>
-          <label>X 区域<input name="xRange" required placeholder="A2:A12"></label>
+        <fieldset id="rangeSource"><legend>同一工作表内的两列</legend>
+          <label>分类或 X 区域<input name="xRange" required placeholder="A2:A12"></label>
           <label>Y 区域<input name="yRange" required placeholder="B2:B12"></label>
         </fieldset>
         <fieldset id="functionSource"><legend>y = f(x)</legend>
@@ -187,12 +207,30 @@
         <label>图表标题<input name="title" maxlength="80"></label>
         <label>横轴标题<input name="xTitle" maxlength="80"></label>
         <label>纵轴标题<input name="yTitle" maxlength="80"></label>
-        <label>图表类型<select name="style"><option value="line">连线散点图</option><option value="scatter">散点图</option></select></label>
+        <label>图表类型<select name="style"><option value="column">分类柱形图</option><option value="line">连线散点图</option><option value="scatter">散点图</option></select></label>
         <label>系列颜色<input name="color" type="color"></label>
         <label>显示数值标签<input name="labels" type="checkbox"></label>
+        </div>
+        <div class="chart-sample"><div id="chartPreview"></div><p id="chartAudit" role="status"></p></div>
+        </div>
         <p id="chartError" role="alert" hidden></p>
         <div class="chart-actions"><button type="button" id="removeChart">移除图表</button><span class="spacer"></span><button type="button" id="closeChart">取消</button><button class="primary">应用</button></div>
       </form>
+    </dialog>
+    <dialog id="reviewDialog" aria-labelledby="reviewHeading">
+      <h2 id="reviewHeading">预览修改</h2>
+      <div id="reviewCharts"></div>
+      <div class="dialog-actions"><button id="reviewClose">返回审阅</button></div>
+    </dialog>
+    <dialog id="embedDialog" aria-labelledby="embedHeading">
+      <h2 id="embedHeading">插入表格图表</h2>
+      <select id="embedSources" aria-label="工作表图表来源"></select>
+      <div id="embedPreview" class="chart-sample"></div>
+      <p id="embedStatus" role="status"></p>
+      <div class="chart-actions">
+        <button id="embedRemove">移除图表</button><span class="spacer"></span>
+        <button id="embedClose">取消</button><button class="primary" id="embedSave">插入</button>
+      </div>
     </dialog>
     <dialog id="slideTableDialog" aria-labelledby="tableHeading">
       <h2 id="tableHeading">演示表格</h2>

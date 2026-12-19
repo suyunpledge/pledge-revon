@@ -34,8 +34,9 @@ def tools(provider, *, chat=False):
         desc = 'View a PNG or JPEG from this conversation.' if chat else 'Inspect a workspace PNG/JPEG or a PNG conversation attachment.'
         catalog['view_image'] = desc, obj({'path': PATH}, 'path')
         if not chat:
-            catalog['office_render'] = ('Render a saved native Office document page or slide to a PNG attachment and inspect it.',
-                obj({'id': {'type': 'string', 'description': 'Document or presentation ID from office_list.'}, 'page': PAGE}, 'id'))
+            catalog['office_render'] = ('Inspect a saved Office page, slide or worksheet chart as a PNG. '
+                'For spreadsheets page is the sheet number (2 for T2.chart).',
+                obj({'id': {'type': 'string', 'description': 'File ID from office_list.'}, 'page': PAGE}, 'id'))
     if not chat:
         from .image_removal import REGIONS
         from .object_layout import OBJECT_LAYOUT
@@ -184,10 +185,21 @@ def call(target, args, workspace, folder, cancel, *, chat=False, uploads=None):
             raise ValueError('未知的视觉工具。')
         from .office_controller import editor_state
         doc = OfficeWorkspace(workspace).read_for_tool(args.get('id'))
-        if doc['kind'] not in ('document', 'presentation'):
-            raise ValueError('支持文档或演示；表格图表请使用 office_read。')
-        state = {k: v for k, v in editor_state(doc).items() if k in ('fields', 'kind', 'slideOrder', 'slideDesign')}
-        state['fields'] = redact({k: v for k, v in state['fields'].items() if not k.endswith('.notes')})
+        if doc['kind'] == 'spreadsheet':
+            from .office_formats import indices
+            field = f'T{page}.chart'
+            if field not in doc['fields']:
+                raise ValueError('当前工作表没有图表。请先用 office_read 查看 charts。')
+            scene = editor_state(doc, field)['chartScene']
+            if not scene['audit']['plotted']:
+                raise ValueError('当前图表没有可绘制的数据。')
+            state = {'kind': doc['kind'], 'chartScene': redact(scene),
+                     'sheetCount': max(indices(doc['fields'], 'T'))}
+        else:
+            state = {k: v for k, v in editor_state(doc).items()
+                     if k in ('fields', 'kind', 'slideOrder', 'slideDesign', 'embedded')}
+            state['fields'] = redact({k: v for k, v in state['fields'].items() if not k.endswith('.notes')})
+            state['embedded'] = redact(state['embedded'])
         bitmap, total = render(state, page, cancel)
         if len(bitmap) > MAX_BYTES:
             raise ValueError('渲染结果超过图片大小限制。')

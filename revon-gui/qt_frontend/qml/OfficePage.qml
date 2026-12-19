@@ -77,7 +77,10 @@ Item {
             controller.setConversationMode("work")
             const context = doc ? "内置 Office 文件 " + JSON.stringify({id: doc}) +
                 (selection ? "，当前选区 " + selection : "") : "在内置 Office 中创建文件。"
-            controller.draft = context + "\n" + prompt
+            const rangeHint = /^(T\d+\.)?[A-Z]{1,2}\d+:[A-Z]{1,2}\d+$/.test(selection)
+                ? "。用 office_read 的 range 读取选区和公式结果。需要制图时可用 recommendation，先用 chart 和 preview 检查布局与缺失值。"
+                : ""
+            controller.draft = context + rangeHint + "\n" + prompt
             controller.send()
             return controller.busy ? "" : (controller.error || "请检查当前模型和网关。")
         }

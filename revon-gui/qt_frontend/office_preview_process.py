@@ -13,6 +13,7 @@ from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 def main():
     state, number = json.load(sys.stdin.buffer)
     slides = state['kind'] == 'presentation'
+    landscape = slides or state['kind'] == 'spreadsheet'
     if slides and number > len(state['slideOrder']):
         raise ValueError('幻灯片页码超出范围。')
     app = QGuiApplication(sys.argv[:1])
@@ -29,15 +30,15 @@ def main():
             pdf = QPdfDocument()
             pdf.load(buffer)
             count = pdf.pageCount()
-            if not count or (not slides and number > count):
+            if not count or (not landscape and number > count):
                 raise ValueError('无可渲染的页面或页码超出范围。')
-            size = QSize(960, 540) if slides else QSize(794, 1123)
-            bitmap = pdf.render(0 if slides else number - 1, size)
+            size = QSize(960, 540) if landscape else QSize(794, 1123)
+            bitmap = pdf.render(0 if landscape else number - 1, size)
             out = QBuffer()
             out.open(QIODevice.OpenModeFlag.WriteOnly)
             if bitmap.isNull() or not bitmap.save(out, 'PNG'):
                 raise ValueError('PNG 渲染失败。')
-            result.append({'pages': len(state['slideOrder']) if slides else count,
+            result.append({'pages': len(state['slideOrder']) if slides else state.get('sheetCount', count),
                            'image': base64.b64encode(out.data().data()).decode('ascii')})
         except Exception as exc:
             error[0] = str(exc)
@@ -48,8 +49,8 @@ def main():
             error[0] = '办公页面未能完成布局。'
             app.quit()
             return
-        paper = QPageSize(QSizeF(254, 142.875), QPageSize.Unit.Millimeter) if slides else QPageSize(QPageSize.PageSizeId.A4)
-        margin = 0 if slides else 18
+        paper = QPageSize(QSizeF(254, 142.875), QPageSize.Unit.Millimeter) if landscape else QPageSize(QPageSize.PageSizeId.A4)
+        margin = 0 if landscape else 18
         layout = QPageLayout(paper, QPageLayout.Orientation.Portrait, QMarginsF(margin, margin, margin, margin))
         page.printToPdf(printed, layout)
 

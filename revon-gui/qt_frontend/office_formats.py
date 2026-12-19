@@ -13,6 +13,7 @@ from zipfile import ZipFile
 from .local_tool_runtime import workspace_path
 from .office_charts import CHART_FIELD, chart_scene, parse_chart
 from .office_chart_excel import add_excel_chart, read_excel_chart
+from .office_values import numeric
 
 FORMATS = {"document": ".docx", "spreadsheet": ".xlsx", "presentation": ".pptx"}
 OPS = {
@@ -76,10 +77,9 @@ def calculated(fields):
                     cell_value = referenced(col_name(col) + str(row))
                     if cell_value == "#ERROR!":
                         raise ValueError
-                    try:
-                        values.append(float(cell_value))
-                    except ValueError:
-                        continue
+                    number = numeric(cell_value)
+                    if number is not None:
+                        values.append(number)
             fn = {
                 "SUM": sum,
                 "MIN": min,
@@ -165,9 +165,17 @@ def import_file(path):
     if ext in (".docx", ".md", ".txt"):
         if ext == ".docx":
             from docx import Document
+            from docx.oxml.ns import qn
+            from .office_chart_ooxml import read_chart
 
             for i, p in enumerate(Document(path).paragraphs, 1):
                 fields["P" + str(i)] = p.text
+                for node in p._p.xpath(".//c:chart"):
+                    part = p.part.related_parts.get(node.get(qn("r:id")))
+                    if part is not None and (embedded := read_chart(part.blob)):
+                        fields[f"P{i}.chart"] = embedded
+                        fields[f"P{i}"] = p.text.removesuffix("\n")
+                        break
                 style = p.style.name if p.style else ""
                 if style.startswith(("Heading", "Title", "List Bullet")):
                     fields[f"P{i}.style"] = "bullet" if "Bullet" in style else "heading"
@@ -242,7 +250,10 @@ def export_file(workspace, d):
             style = {"heading": "Heading 1", "bullet": "List Bullet"}.get(
                 f.get(key + ".style"), "Normal"
             )
-            book.add_paragraph(f.get(key, ""), style)
+            paragraph = book.add_paragraph(f.get(key, ""), style)
+            if key + ".chart" in f:
+                from .office_chart_ooxml import add_word_chart
+                add_word_chart(paragraph, f[key + ".chart"])
     elif kind == "presentation":
         from .office_powerpoint import build_presentation
         book = build_presentation(f)
@@ -257,16 +268,10 @@ def export_file(workspace, d):
             sheets[i] = sheet
         formulas = calculated(f)
         charts = {}
-        plotted_values = {}
         for key, raw in f.items():
             match = CHART_FIELD.fullmatch(key)
             if match:
-                scene = chart_scene(key, parse_chart(raw), f, formulas)
-                charts[int(match[1])] = scene
-                for p in scene["points"]:
-                    for axis in ("x", "y"):
-                        if axis + "Cell" in p and p[axis] is not None:
-                            plotted_values[p[axis + "Cell"]] = p[axis]
+                charts[int(match[1])] = chart_scene(key, parse_chart(raw), f, formulas)
         for key, raw in f.items():
             sheet_id, _, ref = key.rpartition(".")
             if not CELL.fullmatch(ref):
@@ -274,10 +279,8 @@ def export_file(workspace, d):
             cell = sheets[int(sheet_id[1:]) if sheet_id else 1][ref]
             if raw.startswith("=") and formulas.get(key) != "#ERROR!":
                 cell.value = raw
-            elif key in plotted_values:
-                cell.value = plotted_values[key]
-            elif re.fullmatch(r"-?(?:0|[1-9]\d{0,13})(?:\.\d{1,12})?", raw):
-                cell.value = float(raw) if "." in raw else int(raw)
+            elif (number := numeric(raw)) is not None:
+                cell.value = number
             else:
                 cell.value = raw
                 cell.data_type = "s"
