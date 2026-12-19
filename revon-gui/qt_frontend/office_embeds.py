@@ -93,12 +93,15 @@ def capture(store, raw):
     if set(ref) != REFERENCE:
         raise ValueError("插入图表只需提供 source、chart 和 version。")
     sheet = store.load(ref["source"])
+    return _capture(sheet, ref, calculated(sheet["fields"]))
+
+
+def _capture(sheet, ref, computed):
     field = ref["chart"]
     if sheet["version"] != ref["version"] or field not in sheet["fields"]:
         raise ValueError("来源工作表已变化，请重新选取图表。")
     fields = sheet["fields"]
     spec = parse_chart(fields[field])
-    computed = calculated(fields)
     data = {k: computed.get(k, fields.get(k, "")) for k in sorted(_keys(field, spec))}
     value = json.dumps(dict(**ref, spec=spec, data=data), ensure_ascii=False, separators=(",", ":"))
     if not embedded_scene(value)["audit"]["plotted"]:
@@ -113,16 +116,48 @@ def embedded_scene(raw):
     return scene
 
 
-def source_current(store, raw):
-    """Rebuild the saved snapshot from the referenced version, including formula results."""
-    saved = snapshot(raw)
+def source_report(store, doc, field):
+    """Compare the snapshot and the saved prose against the same fresh source read."""
+    from .office_conclusions import audit_body, chart_evidence
+    from .office_formats import calculated
+
+    saved = snapshot(doc["fields"][field])
     if "source" not in saved:
-        return False
+        return {"source_current": False}
     try:
-        ref = {key: saved[key] for key in REFERENCE}
-        return saved == json.loads(capture(store, json.dumps(ref)))
+        sheet = store.load(saved["source"])
+        ref = reference(sheet, saved["chart"])
+        computed = calculated(sheet["fields"])
+        live = json.loads(_capture(sheet, ref, computed))
+        facts = chart_evidence(ref["chart"], live["spec"], sheet["fields"], computed)
+        handle = json.dumps(ref, separators=(",", ":"))
+        report = dict(source_current=saved == live, latest_embed=handle, body_audit=audit_body(doc, field, facts))
+        if doc.get("mode") == "suggest" and not doc.get("pending"):
+            if saved != live:
+                report["refresh_suggestion"] = dict(id=doc["id"], version=doc["version"], suggestions={field: handle})
+            bad = report["body_audit"].get("invalid_fields", [])
+            if len(bad) == 1 and re.fullmatch(r"P[1-9]\d*|S[1-9]\d*\.body", bad[0]):
+                text = doc["fields"][bad[0]]
+                if (len(text) <= 240 and "\n" not in text and doc["fields"].get(bad[0] + ".style") != "heading"):
+                    report["summary_suggestion"] = dict(id=doc["id"], version=doc["version"],
+                        summary=dict(field=bad[0], chart=field, source_version=ref["version"]))
+        return report
     except (OSError, ValueError, KeyError, TypeError):
-        return False
+        return {"source_current": False}
+
+
+def expand_summary(store, args):
+    """Resolve a short suggestion against a fresh snapshot. Never bypass review or accept a stale handle."""
+    doc = store.load(args["id"])
+    request = args["summary"]
+    field = request.get("chart") if isinstance(request, dict) else None
+    if not isinstance(field, str) or not EMBED.fullmatch(field) or field not in doc["fields"]:
+        raise ValueError("请先读取已嵌入的图表。")
+    report = source_report(store, doc, field)
+    if args != report.get("summary_suggestion"):
+        raise ValueError("正文、版本或审核状态已变化，请重新读取图表及正文后再提交。")
+    return dict(id=doc["id"], version=doc["version"],
+                suggestions={request["field"]: report["body_audit"]["suggested_text"]})
 
 
 def prepare(store, args):

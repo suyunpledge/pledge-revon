@@ -140,6 +140,11 @@ OFFICE_LINK = re.compile(
 
 def conditions(text, editing):
     requirements = []
+    if (re.search(r"正文(?!不必|无需)|趋势分析|结论", text)
+            and (required_kinds(text) or re.search(r"\.k(?:doc|slides)\b", text, re.I))
+            and re.search(r"图表|源表|工作表|表格|源数据|\.ksheet\b", text, re.I)
+            and not re.search(r"(?:无需|不必|不需要|不用)(?:写|添加|生成)?(?:正文|结论)", text)):
+        requirements.append(dict(kind='office_body', targets=required_kinds(text), text='正文结论有当前源表依据'))
     for clause in SPLIT.split(text):
         clause = clause.strip()
         if not clause:
@@ -363,7 +368,7 @@ def bind_audit(state, result, arguments=None):
     return receipt
 
 
-def check_rows(state, audit, files, office_proof=('', '')):
+def check_rows(state, audit, files, office_proof=None):
     edit = state.get('edit') or {}
     # Layout and survivor positions belong to the original edit result. The
     # mask comparison is a new observation of the current file at that path.
@@ -385,8 +390,8 @@ def check_rows(state, audit, files, office_proof=('', '')):
     for row in state['requirements']:
         kind = row['kind']
         proof = values.get(kind)
-        if kind == 'office_link':
-            proof = office_proof[0]
+        if kind in ('office_link', 'office_body'):
+            proof, problem = (office_proof or {}).get(kind, ('', ''))
         if state.get('observe_only') and read_only_clause(row):
             proof = '本轮工具权限仅允许只读核验'
         if kind == 'pixel' and measured and not stale:
@@ -407,8 +412,8 @@ def check_rows(state, audit, files, office_proof=('', '')):
             if files.get(path) and files[path] == state.get('baseline', {}).get(path):
                 proof = f'{path} 编辑前后 SHA-256 一致'
         detail = proof or '缺少匹配的工具证据'
-        if kind == 'office_link' and not proof and office_proof[1]:
-            detail = office_proof[1]
+        if kind in ('office_link', 'office_body') and not proof and problem:
+            detail = problem
         if kind == 'outside' and measured and audit['different']:
             detail = f"实际掩膜外 {audit['outside']} 个像素中有 {audit['different']} 个不同"
             points = '、'.join(f'({x}, {y})' for x, y in audit.get('coordinates', []))

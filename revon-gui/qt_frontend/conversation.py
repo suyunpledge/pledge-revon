@@ -396,6 +396,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
     audit = None
     layout_attempt = None
     verify_hint = ''
+    refresh_prompted = False
+    body_prompted = False
     verify_at = 0
 
     def office_access():
@@ -506,12 +508,28 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         observed = host_read(acceptance.PIXELS, paths)
         return acceptance.bind_audit(checks, observed, paths)
 
-    def finish(result):
-        nonlocal audit, layout_attempt
-        link_rows = [r for r in (checks or {}).get('requirements', []) if r['kind'] == 'office_link']
+    def office_checks():
+        link_rows = [r for r in (checks or {}).get('requirements', []) if r['kind'] in ('office_link', 'office_body')]
+        if not link_rows and not (office_turn.targets and office_turn.wrote):
+            return {}
         kinds = {kind for r in link_rows for kind in r['targets']}
-        proof = office_turn.proof(host_read, kinds) if link_rows else ('', '')
+        return office_turn.proof(host_read, kinds, any(r['kind'] == 'office_body' for r in link_rows))
+
+    def finish(result, proof=None):
+        nonlocal audit, layout_attempt
+        if proof is None:
+            proof = office_checks()
+        requirements = list((checks or {}).get('requirements', []))
+        for key, title in [('office_link', '图表与当前源表一致'), ('office_body', '正文结论有当前源表依据')]:
+            if key in proof and not any(r['kind'] == key for r in requirements):
+                requirements.append(dict(kind=key, text=title))
         if not checks:
+            if proof:
+                state = {'requirements': requirements}
+                rows = acceptance.check_rows(state, None, {}, proof)
+                lead = result.text.strip() if all(r['verified'] for r in rows) else ''
+                result.text = (lead + '\n\n' + acceptance.final_text(state, rows)).strip()
+                result.responses_replay = []
             return result
         if cancel.is_set():
             raise GenerationCancelled('已停止核验')
@@ -524,7 +542,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             audit = None
         if edit and not audit:
             audit = read_edit_audit(edit)
-        rows = acceptance.check_rows(checks, audit, file_hashes(checks['baseline']), proof)
+        rows = acceptance.check_rows({**checks, 'requirements': requirements}, audit, file_hashes(checks['baseline']), proof)
         if audit and (audit.get('changed_target_sha256') or audit.get('different')):
             checks['last_pixel_failure'] = audit
         elif audit is not None:
@@ -535,7 +553,10 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         if not all(r['verified'] for r in rows):
             result.text = ((checks.get('pixel_error', '') + '\n') if checks.get('pixel_error') else '') + report
         else:
-            result.text = (result.text.strip() + '\n\n' + report).strip()
+            lead = result.text.strip()
+            if all(r['kind'] in ('office_body', 'office_link') for r in requirements):
+                lead = office_turn.checked_reply(lead)
+            result.text = (lead + '\n\n' + report).strip()
         result.responses_replay = []
         return result
 
@@ -773,7 +794,32 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                                '若无法核验，请说明原因。不得重复已提交的修改。\n'
                                + '\n'.join(dict.fromkeys(r['text'] for r in checks['requirements'])))
                 continue
-            return finish(result)
+            proof = office_checks()
+            if (office_turn.refresh and office_turn.wrote and not refresh_prompted and turn + 1 < max_turns
+                    and checks and any(r['kind'] in ('office_body', 'office_link') for r in checks['requirements'])):
+                refresh_prompted = True
+                verify_at = len(execution_messages())
+                verify_hint = ('已读回。以下图表仍引用旧数据，修改正文不会自动刷新图表。若原任务要求更新图表，'
+                               '请为每个对象各调用一次 keystone_office_apply，使用下列待审参数。'
+                               '已核实的字段不可重复提交。不得新建文件或更改源表。只读任务只报告差异。\n'
+                               + json.dumps(list(office_turn.refresh.values()), separators=(',', ':')))
+                continue
+            if (proof.get('office_body', ('', ''))[1] and not body_prompted and turn + 1 < max_turns
+                    and checks and any(r['kind'] == 'office_body' for r in checks['requirements'])):
+                body_prompted = True
+                verify_at = len(execution_messages())
+                if office_turn.body_repairs:
+                    verify_hint = ('以下正文仍有无依据的结论。只读任务仅报告。用户要求更正时，'
+                                   '请立即对每个对象调用一次 keystone_office_apply，原样传入下面的参数，'
+                                   'summary 会仅为该段提交最新数据摘要供审核。若有需保留的其他文字，请用 '
+                                   'suggestions 只更正错误句。不要再次刷新图表、重建文件或更改源表。\n'
+                                   + json.dumps(office_turn.body_repairs, separators=(',', ':')))
+                else:
+                    verify_hint = ('本轮正文与当前源表尚未核验通过。请对原文件用 office_read(chart=具体的嵌入字段) '
+                                   '检查 body_audit 和 latest_embed。仅在原请求要求修改时，按审核流程更正有问题的字段，'
+                                   '保留无关内容，不得重建文件、重复提交或修改源数据来迎合结论。只读任务请报告问题。')
+                continue
+            return finish(result, proof)
         if authorize is None and enter_work is None and on_todos is None and on_question is None:
             raise GatewayError('当前连接没有工具执行权限。')
         calls = prepare_calls(result.tool_calls, model=getattr(result, 'model', '') or model)

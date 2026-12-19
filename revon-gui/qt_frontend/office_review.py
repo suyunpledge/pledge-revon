@@ -74,6 +74,10 @@ class OfficeTurn:
         self.pending = {}
         self.targets = {}
         self.sources = set()
+        self.wrote = False
+        self.refresh = {}
+        self.body_repairs = []
+        self.findings = {}
 
     def reuse(self, name, args):
         if name == CREATE:
@@ -95,6 +99,14 @@ class OfficeTurn:
             return
         data = json.loads(result["content"])
         doc_id = data["id"]
+        if name in (CREATE, APPLY):
+            self.wrote = True
+        # General reads and prose-only suggestions also identify the linked targets.
+        for field, raw in (data.get("fields") or data.get("linked_fields") or {}).items():
+            if EMBED.fullmatch(field):
+                ref = json.loads(raw)
+                if "source" in ref:
+                    self.targets.setdefault((doc_id, field), ref)
         if name == CREATE:
             self.created[(data["kind"], data["title"])] = result
         if name == APPLY:
@@ -153,27 +165,72 @@ class OfficeTurn:
                 message.content = json.dumps(receipt, ensure_ascii=False)
         self.pending.clear()
 
-    def proof(self, read, kinds):
+    def checked_reply(self, text):
+        """Keep a model's sign interpretation or stale approval request out of a verified report."""
+        if len(self.findings) != 1:
+            return text
+        facts = next(iter(self.findings.values()))
+        if not (re.search(r"增[长幅]|平稳|下[降滑]|上升|趋势|预期|负值|正值|改善|恶化", text)
+                or (self.wrote and re.search(r"请.{0,10}(?:审核|确认|接受)", text))):
+            return text
+        action = "已按保存后的数据重新核对正文和图表。" if self.wrote else "已只读核对正文和图表。"
+        # Sheet labels are data. Do not turn them into Markdown links or inline HTML.
+        safe = re.sub(r"([\\\x60*_{}\[\]<>|])", r"\\\1", " ".join(facts.split()))
+        return action + "\n\n" + safe
+
+    def proof(self, read, kinds, require_body=False):
         """New authorized reads only. Never substitute a preview, list or prior result."""
-        verified, found, sources = [], set(), set()
+        verified, found, sources, checked, problems = [], set(), set(), [], []
+        self.refresh.clear()
+        self.body_repairs.clear()
+        self.findings.clear()
+        stale = []
+        link_error = ""
         for (doc_id, field), expected in self.targets.items():
             result = read(READ, {"id": doc_id, "chart": field})
             if not result.get("ok"):
-                return "", "无法读回已保存的嵌入图表"
+                link_error = "无法读回已保存的嵌入图表"
+                continue
             data = json.loads(result["content"])
             ref = data.get("source")
             if (not ref or ref != expected or data.get("id") != doc_id or data.get("field") != field
-                    or data.get("source_current") is not True or not data.get("audit", {}).get("plotted")):
-                return "", f"{field} 的来源、版本或绘图数据与当前源表不一致"
+                    or not data.get("audit", {}).get("plotted") or not data.get("latest_embed")):
+                link_error = f"{field} 的来源、版本或绘图数据与当前源表不一致"
+                continue
             key = ref["source"], ref["chart"]
             if self.sources and key not in self.sources:
-                return "", "引用的图表与本轮读取的源表不符"
+                link_error = "引用的图表与本轮读取的源表不符"
+                continue
             sources.add(key)
             found.add(data["kind"])
             label = "文档" if data["kind"] == "document" else "演示"
-            verified.append(f"{label} {field} → {ref['chart']} v{ref['version']}（{data['point_count']} 点）")
-        if not verified or not set(kinds) <= found:
-            return "", "尚未读回所有目标文件的已保存图表"
+            latest = json.loads(data["latest_embed"])
+            if data.get("source_current") is True:
+                verified.append(f"{label} {field} → {ref['chart']} v{ref['version']}（{data['point_count']} 点）")
+            else:
+                stale.append(f"{label} {field} 与当前源表 v{latest['version']} 不一致")
+                # Construct handles only from the native read, never from free-form Office text.
+                if data.get("mode") == "suggest" and not data.get("pending") and (latest["source"], latest["chart"]) == key:
+                    row = self.refresh.setdefault(doc_id, dict(id=doc_id, version=data["version"], suggestions={}))
+                    row["suggestions"][field] = data["latest_embed"]
+            audit = data.get("body_audit") or {}
+            if audit.get("verified"):
+                if require_body and audit.get("signed"):
+                    self.findings[key] = audit["suggested_text"] + audit["signed"]
+                checked.append(f"{label} {'、'.join(audit['checked'])} 对照源表 v{latest['version']}，{audit['evidence']}")
+            elif require_body or audit.get("invalid_fields"):
+                if data.get("summary_suggestion"):
+                    # Pass only native identifiers to the verifier prompt. Text and labels stay in tool data.
+                    self.body_repairs.append(data["summary_suggestion"])
+                detail = "、".join(audit.get("issues") or ["缺少可与源表匹配的正文事实"])
+                problems.append(label + " " + detail + " " + audit.get("evidence", ""))
+        if not link_error and (not found or not set(kinds) <= found):
+            link_error = "尚未读回所有目标文件的已保存图表"
         if len(kinds) > 1 and len(sources) != 1:
-            return "", "文档与演示未引用同一张图表"
-        return "、".join(verified) + "，已与源表核对，可手动刷新", ""
+            link_error = link_error or "文档与演示未引用同一张图表"
+        chart_error = link_error or "；".join(stale)
+        report = {"office_link": ("", chart_error) if chart_error else ("、".join(verified) + "，已与源表核对，可手动刷新", "")}
+        if require_body or problems or checked:
+            error = link_error or "；".join(problems)
+            report["office_body"] = ("", error) if error else ("；".join(checked), "")
+        return report

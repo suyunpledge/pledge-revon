@@ -12,8 +12,10 @@ from .local_tool_runtime import ToolFailure
 from .office_workspace import EXTENSIONS, OfficeWorkspace, apply_values
 from .office_formats import calculated, export_file, import_file
 from .office_charts import CHART_FIELD, chart_scene, parse_chart, layout_audit
-from .office_embeds import EMBED, capture, compact_field, embedded_scene, prepare, reference, source_current, tool_fields
-from .office_review import pending_for, wait_for_review
+from .office_embeds import (EMBED, capture, compact_field, embedded_scene, expand_summary, prepare,
+                            reference, source_report, tool_fields)
+from .office_conclusions import chart_evidence
+from .office_review import pending_for, wait_for_review, writes
 from .office_insights import analyze, find_text
 from .office_slides import DESIGN, slide_order
 from .productivity_tools import STRING, array, obj
@@ -55,7 +57,12 @@ CATALOG = {
         "chart-local positions, layout audit and visible CSS bounds. With chart, optional preview is a JSON "
         "chart spec string to check before applying. Alternatively, range='A1:B8' or 'T2.C1:D8' reads "
         "formulas, results, stats and a two-column chart recommendation. Or use query for exact editable "
-        "text across paragraphs, slides/notes or non-formula cells. Avoid editing truncated hits. Page with offset.",
+        "text across paragraphs, slides/notes or non-formula cells. Avoid editing truncated hits. Page with offset. "
+        "For chart-linked prose, read chart='P1.chart' or 'S1.chart' on each target. body_audit checks saved "
+        "conclusions against current data. Use suggested_text for corrections. source_current=false means "
+        "the saved chart is stale even when prose is correct. When asked to update, pass refresh_suggestion "
+        "to office_apply on that target. Each document/slide needs its own refresh. "
+        "One period cannot establish a trend. A negative level can still rise. Never infer targets.",
         obj({"id": STRING, "offset": {"type": "integer", "minimum": 0}, "chart": STRING,
              "range": STRING, "preview": STRING, "query": STRING}, "id"),
     ),
@@ -70,13 +77,18 @@ CATALOG = {
         "accepts the embed string from office_read of a saved worksheet chart. Work waits for user review. "
         "review=accepted means already saved. Never ask to accept again, poll or resubmit. "
         "To refresh, read the source chart after acceptance, then submit suggestions mapping P1.chart or "
-        "S1.chart to the new embed string. Do not copy snapshot data.",
+        "S1.chart to the new embed string. Do not copy snapshot data. For narrative updates include the "
+        "corrected paragraph or slide body, preserving unrelated text. When asked to correct a short conclusion, "
+        "pass summary_suggestion unchanged to propose replacing just that field with the checked summary. "
+        "Do not edit when asked only to inspect.",
         obj(
             {
                 "id": STRING,
                 "version": {"type": "integer"},
                 "suggestions": {"type": "object", "additionalProperties": MAYBE_TEXT,
                                 "description": "Independent suggestions at the exact version just read. Use with id and version only."},
+                "summary": obj({"field": STRING, "chart": STRING, "source_version": {"type": "integer"}},
+                               "field", "chart", "source_version"),
                 "changes": array(CHANGE),
                 "label": STRING,
             },
@@ -101,6 +113,33 @@ def summary(d):
         mode=d["mode"],
         pending=len(d["pending"]),
     )
+
+
+def check_commentary(store, args, *, create=False):
+    """Check only proposed prose, never duplicate or silently rewrite an existing paragraph."""
+    if create:
+        if args.get("kind") not in ("document", "presentation"):
+            return
+        edits = args.get("fields") or {}
+        fields = {}
+    else:
+        if not str(args.get("id")).endswith((".kdoc", ".kslides")):
+            return
+        edits = writes(args)
+        fields = store.load(args["id"])["fields"].copy()
+    if not isinstance(edits, dict):
+        return
+    fields.update(edits)
+    charts = [k for k, v in fields.items() if isinstance(k, str) and EMBED.fullmatch(k) and v]
+    proposed = {k: v for k, v in edits.items() if isinstance(v, str) and not EMBED.fullmatch(k)}
+    if not proposed or not charts or len(charts) > 32:
+        return
+    candidate = {"fields": {**proposed, **{k: fields[k] for k in charts}}}
+    for key in charts:
+        audit = source_report(store, candidate, key).get("body_audit", {})
+        if audit.get("invalid_fields"):
+            raise ValueError("尚未写入。正文结论与图表证据不符。" + "；".join(audit["issues"])
+                             + "。" + audit["evidence"] + "。可用表述：" + audit["suggested_text"])
 
 
 def sheet_scene(d, field, computed):
@@ -315,6 +354,7 @@ class OfficeController(QObject):
                     raise ValueError("尚未创建文件。只传 kind、title 和 fields。段落标题用 fields.P1，"
                                      "页标题用 fields.S1，正文用 P2 或 S1.body，图表用 P1.chart 或 S1.chart。")
                 args = prepare(store, tool_fields(store, args))
+                check_commentary(store, args, create=True)
                 data = summary(
                     store.create(args["kind"], args["title"], args.get("fields"), "ai")
                 )
@@ -340,11 +380,16 @@ class OfficeController(QObject):
                         scene = preview(d, field, args["preview"])
                         scene["preview"] = True
                     elif live:
-                        scene = sheet_scene(d, field, calculated(d["fields"]))
+                        computed = calculated(d["fields"])
+                        scene = sheet_scene(d, field, computed)
                         scene["embed"] = json.dumps(reference(d, field), separators=(",", ":"))
+                        facts = chart_evidence(field, parse_chart(d["fields"][field]), d["fields"], computed)
+                        if facts:
+                            scene["suggested_text"] = facts["summary"]
+                            scene["comparable_periods"] = facts["periods"]
                     elif isinstance(field, str) and EMBED.fullmatch(field) and field in d["fields"]:
                         scene = dict(embedded_scene(d["fields"][field]), field=field)
-                        scene["source_current"] = source_current(store, d["fields"][field])
+                        scene.update(source_report(store, d, field))
                     else:
                         raise ValueError("未找到嵌入图表。")
                     points = scene.pop("points")
@@ -366,9 +411,15 @@ class OfficeController(QObject):
                     if d["kind"] == "presentation":
                         data["slideOrder"] = slide_order(d["fields"])
             elif key == "office_apply":
+                if "summary" in args:
+                    args = expand_summary(store, args)
                 args = prepare(store, tool_fields(store, args))
+                check_commentary(store, args)
                 d = store.change(args["id"], "apply", args, "ai", cancel)
                 data = summary(d)
+                if d["kind"] != "spreadsheet":
+                    data["linked_fields"] = {k: compact_field(k, v) for k, v in d["fields"].items()
+                                             if EMBED.fullmatch(k) and "source" in json.loads(v)}
                 proposals = pending_for(d, args)
                 if proposals:
                     data["awaiting_review"] = proposals
