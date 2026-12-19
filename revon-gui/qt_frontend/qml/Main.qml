@@ -1707,7 +1707,15 @@ ApplicationWindow {
             active: browserPanel.visible && workbench.sideTool === "preview"
             sourceComponent: OutputPreview { material: window.material }
         }
-        Loader { anchors.fill: parent; visible: workbench.sideTool === "browser"; active: workbench.browserLoaded; asynchronous: true; sourceComponent: Component { BrowserPane { material: window.material } } }
+        Loader {
+            anchors.fill: parent
+            visible: workbench.sideTool === "browser"
+            active: workbench.browserLoaded
+            sourceComponent: workbench.sagix.enabled ? sagixBrowser : fallbackBrowser
+            asynchronous: !workbench.sagix.enabled
+        }
+        Component { id: sagixBrowser; SagixPane { material: window.material } }
+        Component { id: fallbackBrowser; BrowserPane { material: window.material } }
         Item {
             objectName: "officeSideHeader"
             anchors.fill: parent; visible: workbench.sideTool === "office"

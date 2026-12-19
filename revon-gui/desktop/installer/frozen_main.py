@@ -54,6 +54,13 @@ def main():
     if args[:1] == ['--revon-plugin-worker']:
         _run_script(GUI / 'plugin_worker.py', args[1:])
         return 0
+    if args == ['--revon-sagix']:
+        if not os.environ.get('REVON_SAGIX_PIPE'):
+            return 2
+        # Keep the browser's module names, QApplication and profile out of the desktop process.
+        sys.path.insert(0, str(APP / 'sagix'))
+        from revon_host import main as browser_main
+        return browser_main()
     if args and args[0].lower().endswith('.py') and Path(args[0]).is_file():
         _run_script(args[0], args[1:])
         return 0

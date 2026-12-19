@@ -215,6 +215,7 @@ class ChatController(QObject):
         self.turn_limit = None
         self.tool_filter = None
         self.mcp_tools = None
+        self.end_tool_turn = None  # Sagix grant lifetime
         self.chat_mcp_tools = None
         self._conversation_mode = 'work'
         self._tool_settings = WorkToolSettings(self)
@@ -1249,6 +1250,9 @@ class ChatController(QObject):
                 self._events.message.emit("cancelled", (generation, ""))
             except Exception as exc:
                 self._events.message.emit("failed", (generation, (str(redact(str(exc))), isinstance(exc, ModelStreamInterrupted))))
+            finally:
+                if self.end_tool_turn is not None:
+                    self.end_tool_turn()
         threading.Thread(target=worker, daemon=True, name="revon-Qt-stream").start()
 
     @Slot(str)

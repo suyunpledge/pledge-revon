@@ -71,5 +71,7 @@ Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\Revon\command";
 #include "openwith.iss"
 
 [Run]
+; WebView2 Fixed 120+ requires AppContainer read/execute access on Windows 10 only.
+Filename: "{sys}\icacls.exe"; Parameters: """{app}\app\sagix\webview2"" /grant *S-1-15-2-2:(OI)(CI)(RX) *S-1-15-2-1:(OI)(CI)(RX)"; OnlyBelowVersion: 10.0.22000; Flags: runhidden
 Filename: "{app}\revon-python.exe"; Parameters: "-m qt_frontend.chart_fonts"; StatusMsg: "Indexing installed chart fonts..."; Flags: runhidden runasoriginaluser
 Filename: "{app}\Revon.exe"; Description: "Launch Revon"; Flags: nowait postinstall skipifsilent

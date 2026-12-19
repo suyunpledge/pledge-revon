@@ -23,6 +23,16 @@ from . import productivity_tools, question_turn, step_work, work_acceptance as a
 
 
 TOOL_LABELS = {
+    'browser_connect': '连接 Sagix',
+    'browser_tabs': '查看共享标签',
+    'browser_observe': '阅读网页',
+    'browser_verify': '核对网页内容',
+    'browser_controls': '查看网页控件',
+    'browser_click': '点击网页控件',
+    'browser_type': '填写网页文本',
+    'browser_scroll': '滚动网页',
+    'browser_switch_tab': '切换共享标签',
+    'browser_disconnect': '断开 Sagix',
     'calculator': '计算器', 'datetime': '日期与时间', 'list_dir': '列出目录',
     'text_transform': '文本处理', 'unit_convert': '单位换算',
     'read_file': '读取文件', 'read_range': '读取文件片段', 'file_outline': '查看文件结构',
@@ -920,7 +930,9 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                             response = desktop_discovery(response, arguments, offered_tools)
             if name == 'keystone_fetch_url' and response.get('meta', {}).get('may_need_browser'):
                 from revon.web_backends import browser_reader
-                reader = browser_reader(row['function']['name'] for row in tools)
+                names = {row['function']['name'] for row in tools}
+                reader = ('keystone_browser_connect' if {'keystone_browser_connect', 'keystone_browser_observe'} <= names
+                          else browser_reader(row['function']['name'] for row in tools))
                 if reader:
                     response['meta']['browser_tool'] = reader
             body = json.dumps(model_tool_result(name, response, desktop_readers(tools)), ensure_ascii=False)

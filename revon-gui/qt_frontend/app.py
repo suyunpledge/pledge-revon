@@ -131,6 +131,7 @@ def main(argv=None):
             return {}
 
     controller.active_provider = active_provider
+    controller.end_tool_turn = workbench.sagix.end_turn
 
     def mcp_tools():
         workspace = workbench.workspace
@@ -138,6 +139,7 @@ def main(argv=None):
         tools = {} if workbench.permission == 'sandbox' else workbench.mcp.chat_tools(workspace)
         if workbench.permission != 'sandbox':
             tools.update(workbench.service_tools())
+            tools.update(workbench.sagix.tools())
         tools.update(workbench.localTools.tools())
         tools.update(workbench.office.tools(workspace))
         tools.update(visual_tools.tools(active_provider()))
@@ -149,6 +151,8 @@ def main(argv=None):
         skipped_media = {}
 
         def dispatch(target, arguments, cancel):
+            if isinstance(target, tuple) and target[0] == 'sagix':
+                return workbench.sagix.call(target[1], arguments, cancel)
             if isinstance(target, tuple) and target[0] == 'visual':
                 return visual_tools.call(target, arguments, workspace, controller.store.folder, cancel, uploads=uploads)
             if target == ('project_check',):

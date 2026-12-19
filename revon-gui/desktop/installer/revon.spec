@@ -48,6 +48,9 @@ for package in ('docx', 'pptx', 'openpyxl', 'matplotlib', 'rapidocr_onnxruntime'
         pass
 
 hidden = OWN + ['unittest', 'runpy', 'sqlite3', 'xml.etree.ElementTree', 'email', 'http.server', 'wsgiref']
+# Sagix runs in a separate process and shares the Qt/Chromium files.
+hidden += ['PySide6.QtWebEngineWidgets', 'PySide6.QtWebChannel', 'PySide6.QtNetwork',
+           'html.parser', 'email.utils', 'secrets', 'unicodedata']
 for package in ('comtypes', 'winpty'):
     try:
         hidden += collect_submodules(package)

@@ -40,7 +40,12 @@ Item {
         onAccepted: { workbench.openBrowserAddress(text); web.forceActiveFocus() }
     }
     ProgressBar { x: 14; y: 103; width: parent.width - 28; height: 2; from: 0; to: 100; value: web.loadProgress; visible: web.loading }
-    Text { id: errorLabel; x: 14; y: 112; width: parent.width - 28; visible: pane.loadError !== ""; text: pane.loadError; color: "#e1b586"; wrapMode: Text.Wrap; font.pixelSize: 12 }
+    Text {
+        id: errorLabel; x: 14; y: 112; width: parent.width - 28
+        text: pane.loadError || (workbench.sagix.unavailable ? "Sagix 暂不可用，已切换到基础浏览器。仅支持手动浏览。" : "")
+        visible: text.length > 0; textFormat: Text.PlainText
+        color: "#e1b586"; wrapMode: Text.Wrap; font.pixelSize: 12
+    }
     Item {
         x: 14; y: 112 + (errorLabel.visible ? errorLabel.height + 10 : 0)
         width: parent.width - 28; height: Math.max(100, parent.height - y - 32)

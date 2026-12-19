@@ -132,6 +132,16 @@ python run_offline_checks.py test_ui_ergonomics
 `python -m unittest test_sysmon -v` 验证首次与重复探测、失败后停止重试，
 并在 Windows 上启动真实控制台程序确认 `GetConsoleWindow()` 返回零。
 
+## Work 侧栏浏览器
+
+Windows x64 包内的 Sagix 在独立的 Revon 子进程中运行。界面复用 Qt WebEngine，普通网页默认使用安装目录下的 WebView2 固定版。首次打开先选择界面语言。浏览器数据按 Revon 主目录隔离在本机，升级不覆盖用户资料。
+
+沙箱模式可手动浏览。要让 Work 操作页面，切到手动批准或完全访问，在 Sagix 核对六位配对码、选择标签，再授予只读或操作权限。收起侧栏会暂停操作。重新打开后点「交还 Agent」才能继续。停止共享、停止任务或当前回合结束会断开连接。浏览器启动失败时，侧栏会切回仅手动浏览的 Qt 页面。
+
+构建时将 `REVON_SAGIX_SOURCE` 设为匹配 `installer/sagix.lock.json` 的 Sagix 源码目录，也可使用同版已安装的 `app\sagix`。构建脚本支持 `-SagixSource` 覆盖该路径，默认查找同级 Sulan 目录。构建机使用 Windows PowerShell 和 .NET Framework 4.8 编译桥接程序。离线构建时在 `-RuntimeCache` 中预置 `sagix-sdk.nupkg` 及锁定 URL 中的原名 CAB。只复制清单验证过的源码和界面资源，编译时将桥接程序定位到随包内核。
+
+更新 WebView2 时同步更新清单里的固定版 URL 和 SHA-256。按[微软的固定版本分发说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution)维护版本和 Windows 10 的读取执行权限。可先用 `-StageOnly` 验证冻结环境和内核，再启动 `dist\Revon\Revon.exe` 打开侧栏，确认网页进程的路径以 `app\sagix\webview2\msedgewebview2.exe` 结尾。
+
 ## Windows 基础安装包与能力包
 
 Windows x64 安装包自带桌面 CPython 3.12.16、插件 CPython 3.14.10、Node.js 24.22.3 LTS 和 TypeScript 5.9.3。桌面使用与 Qt、OCR 兼容的解释器。安装目录下的 `runtimes\tsc.cmd` 使用同包的 Node.js，可以离线编译项目或用 `--noEmit` 检查类型。3D 预览使用预编译的 C++17 x64 DLL（ABI v2），保留 Python 回退。运行这些组件无需修改系统 PATH 或安装编译工具。

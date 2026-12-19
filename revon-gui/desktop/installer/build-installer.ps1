@@ -19,7 +19,9 @@ param(
     [string]$PythonExe = '',
     [string]$Iscc = '',
     [string]$RuntimeCache = '',
+    [string]$SagixSource = $env:REVON_SAGIX_SOURCE,
     [switch]$SkipPyInstaller,
+    [switch]$StageOnly,
     [string]$ArtifactDirectory = '',
     [string]$SourceRoot = '',
     [string]$CompressionMonitorPython = ''
@@ -35,6 +37,10 @@ $out = Join-Path $artifactRoot 'output'
 $bundle = Join-Path $dist 'Revon'
 $runtimeScript = Join-Path $root 'scripts/prepare_pack_runtimes.py'
 $runtimeLock = Get-Content -LiteralPath (Join-Path $here 'runtimes.lock.json') -Raw | ConvertFrom-Json
+if (-not $SagixSource) { $SagixSource = Join-Path (Split-Path -Parent $root) 'Sulan' }
+if (-not (Test-Path -LiteralPath (Join-Path $SagixSource 'revon_host.py'))) {
+    throw 'Pass -SagixSource pointing to the pinned Sagix sources or an installed Revon app\sagix directory.'
+}
 if (-not $RuntimeCache) { $RuntimeCache = Join-Path $work 'downloads' }
 $explicitPython = [bool]$PythonExe
 
@@ -99,6 +105,8 @@ foreach ($file in @('run.py', 'pyproject.toml', 'LICENSE', 'README.md', 'README.
     Copy-Item -LiteralPath (Join-Path $root $file) -Destination $app
 }
 Set-Content -LiteralPath (Join-Path $app 'BUILD.txt') -Value "Revon $version`ncommit $commit`nbuilt $(Get-Date -Format s)" -Encoding UTF8
+& $PythonExe -B (Join-Path $here 'stage_sagix.py') $SagixSource (Join-Path $app 'sagix') $RuntimeCache
+if ($LASTEXITCODE -ne 0) { throw 'Sagix browser staging failed.' }
 
 # 3. Smoke: the frozen runtime must import the kernel and the GUI from app\
 # Native stderr must not abort the script; the output is checked instead.
@@ -107,6 +115,9 @@ $ErrorActionPreference = 'Continue'
 $probe = "import revon, revon.cli, qt_frontend.app, qt_frontend.service_host, PySide6.QtWebEngineQuick; print('imports-ok')"
 $result = & (Join-Path $bundle 'revon-python.exe') -c $probe 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0 -or $result -notmatch 'imports-ok') { throw "Frozen runtime smoke failed:`n$result" }
+$result = & (Join-Path $bundle 'revon-python.exe') (Join-Path $root 'verify/installer_sagix.py') 2>&1 | Out-String
+if ($LASTEXITCODE -ne 0 -or $result -notmatch 'sagix-bundle-ok') { throw "Bundled browser smoke failed:`n$result" }
+Write-Output $result.Trim()
 $result = & (Join-Path $bundle 'revon-python.exe') (Join-Path $root 'verify/installer_runtimes.py') 2>&1 | Out-String
 if ($LASTEXITCODE -ne 0 -or $result -notmatch 'runtime-bundle-ok') { throw "Bundled runtime smoke failed:`n$result" }
 Write-Output $result.Trim()
@@ -116,6 +127,7 @@ Write-Output "Frozen selftest: $selftest"
 if ($LASTEXITCODE -ne 0 -or $selftest -notmatch '^\s*(\d+)/\1 checks passed\s*$') { throw 'Frozen selftest did not pass.' }
 
 # 4. Installer
+if ($StageOnly) { return }
 $integration = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $here) 'install-shell-integration.ps1') -Raw
 $block = [regex]::Match($integration, '\$Extensions = @\(([\s\S]*?)\)').Groups[1].Value
 $extensions = [regex]::Matches($block, "'(\.[^']+)'") | ForEach-Object { $_.Groups[1].Value }

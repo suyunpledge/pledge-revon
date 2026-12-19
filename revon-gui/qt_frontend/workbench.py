@@ -98,6 +98,8 @@ class WorkbenchController(QObject):
         self._browser_expanded = False
         self._before_files = 'chat'
         self._browser_url, self._browser_width = 'about:blank', 420.0
+        from .sagix import SagixPanel
+        self._sagix = SagixPanel(self)
         self._window = None
         self._service_ready = False
         self._pending_open = None
@@ -204,6 +206,7 @@ class WorkbenchController(QObject):
     sideTool = Property(str, lambda s: s._side_tool, notify=browserChanged)
     previewFiles = Property('QVariantList', lambda s: s._preview_files, notify=previewChanged)
     browserUrl = Property(str, lambda s: s._browser_url, notify=browserChanged)
+    sagix = Property(QObject, lambda s: s._sagix, constant=True)
     browserWidth = Property(float, lambda s: s._browser_width, notify=browserChanged)
     terminalText = Property(str, lambda s: s._terminals[s._terminal_id]['log'] + s._terminals[s._terminal_id]['screen'], notify=terminalChanged)
     terminalOutput = Property(str, lambda s: s._terminal_output, notify=terminalChanged)
@@ -925,12 +928,14 @@ class WorkbenchController(QObject):
             self.changed.emit()
             return
         self._browser_url = value or 'about:blank'
+        self._sagix.open(self._browser_url)
         self._side_tool = 'browser'
         self._browser_visible = self._browser_loaded = True
         self.browserChanged.emit()
 
     def shutdown(self):
         self._closing = True
+        self._sagix.shutdown()
         self._desktop_prefs.shutdown()
         self._decisions.shutdown()
         self._mcp.shutdown()
