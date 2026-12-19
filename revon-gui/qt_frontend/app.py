@@ -178,6 +178,7 @@ def main(argv=None):
         return with_packs(with_productivity((tools, dispatch), controller.store.folder), args.home, workspace)
 
     controller.mcp_tools = mcp_tools
+    controller.office_review = workbench.office.wait_review
     def chat_mcp_tools():
         tools = {} if workbench.permission == 'sandbox' else workbench.mcp.chat_tools(workbench.workspace, remote_only=True)
         tools.update(visual_tools.tools(active_provider(), chat=True))

@@ -297,6 +297,7 @@ class OfficeWorkspace:
                     ):
                         raise ValueError("建议涉及的字段已变化，请拒绝后重新生成。")
                     self.record(d, item["changes"], "ai", item["label"])
+                    d["history"][-1]["proposal"] = item["id"]
                 d["pending"].remove(item)
             elif action == "undo" and author == "user":
                 who = args.get("author")
@@ -385,4 +386,5 @@ class OfficeWorkspace:
             membership = prior_pages.symmetric_difference(slide_order(d["fields"]))
             if membership:
                 d["history"][-1]["slideMembership"] = sorted(membership)
-        del d["history"][:-60]
+        # A single suggestion batch can have 64 independently accepted cards.
+        del d["history"][:-64]

@@ -12,7 +12,8 @@ from .local_tool_runtime import ToolFailure
 from .office_workspace import EXTENSIONS, OfficeWorkspace, apply_values
 from .office_formats import calculated, export_file, import_file
 from .office_charts import CHART_FIELD, chart_scene, parse_chart, layout_audit
-from .office_embeds import EMBED, capture, embedded_scene, prepare, reference
+from .office_embeds import EMBED, capture, compact_field, embedded_scene, prepare, reference, source_current, tool_fields
+from .office_review import pending_for, wait_for_review
 from .office_insights import analyze, find_text
 from .office_slides import DESIGN, slide_order
 from .productivity_tools import STRING, array, obj
@@ -36,7 +37,8 @@ CATALOG = {
         "S1.layout content/cover/columns, S1.transition none/fade, S1.hidden true/false as strings. "
         "S1.table is a JSON string of rectangular text rows (1-8 rows, 1-6 columns, first row is the header). "
         "slideTheme paper/midnight/sage; slideOrder is a comma-separated sequence of stable slide IDs. "
-        "Use the embed string from office_read(chart=...) as P1.chart or S1.chart for a chart snapshot.",
+        "Use fields only (never sections/slides), e.g. {\"P1\":\"Report\",\"P1.chart\":\"<embed>\"} or "
+        "{\"S1\":\"Report\",\"S1.chart\":\"<embed>\"}. Use embed from office_read(chart='T1.chart').",
         obj(
             {
                 "kind": KIND,
@@ -65,7 +67,10 @@ CATALOG = {
         "e.g. S2.notes, S2.layout or slideOrder. Spreadsheet chart field Tn.chart takes a JSON string: "
         "use expression/min/max or equal-length xRange/yRange, plus title, xTitle, yTitle, style "
         "(column for categories, line/scatter for numeric X), color and labels. P1.chart or S1.chart "
-        "accepts the embed string from office_read of a saved worksheet chart. Finish after a successful submission.",
+        "accepts the embed string from office_read of a saved worksheet chart. Work waits for user review. "
+        "review=accepted means already saved. Never ask to accept again, poll or resubmit. "
+        "To refresh, read the source chart after acceptance, then submit suggestions mapping P1.chart or "
+        "S1.chart to the new embed string. Do not copy snapshot data.",
         obj(
             {
                 "id": STRING,
@@ -172,6 +177,10 @@ class OfficeController(QObject):
         self._view_lock = Lock()
         self._chart_view_active = False
         self._view_requests = {}
+
+    def wait_review(self, root, doc_id, proposals, cancel):
+        return wait_for_review(OfficeWorkspace(root), doc_id, proposals, cancel,
+                               lambda: str(self.workspace()) == root)
 
     @Slot(bool)
     def setChartViewActive(self, active):
@@ -302,7 +311,10 @@ class OfficeController(QObject):
             if key == "office_list":
                 data = store.recent()
             elif key == "office_create":
-                args = prepare(store, args)
+                if set(args) - {"kind", "title", "fields"}:
+                    raise ValueError("尚未创建文件。只传 kind、title 和 fields。段落标题用 fields.P1，"
+                                     "页标题用 fields.S1，正文用 P2 或 S1.body，图表用 P1.chart 或 S1.chart。")
+                args = prepare(store, tool_fields(store, args))
                 data = summary(
                     store.create(args["kind"], args["title"], args.get("fields"), "ai")
                 )
@@ -332,6 +344,7 @@ class OfficeController(QObject):
                         scene["embed"] = json.dumps(reference(d, field), separators=(",", ":"))
                     elif isinstance(field, str) and EMBED.fullmatch(field) and field in d["fields"]:
                         scene = dict(embedded_scene(d["fields"][field]), field=field)
+                        scene["source_current"] = source_current(store, d["fields"][field])
                     else:
                         raise ValueError("未找到嵌入图表。")
                     points = scene.pop("points")
@@ -347,14 +360,18 @@ class OfficeController(QObject):
                             "viewport": view, "measured_audit": measured_audit(view)}
                 else:
                     pairs = list(d["fields"].items())
-                    data = {**summary(d), "fields": dict(pairs[start:start + 80]),
+                    data = {**summary(d), "fields": {k: compact_field(k, v) for k, v in pairs[start:start + 80]},
                             "next_offset": start + 80 if start + 80 < len(pairs) else None}
                     data["charts"] = [k for k in d["fields"] if k.endswith(".chart")]
                     if d["kind"] == "presentation":
                         data["slideOrder"] = slide_order(d["fields"])
             elif key == "office_apply":
-                args = prepare(store, args)
-                data = summary(store.change(args["id"], "apply", args, "ai", cancel))
+                args = prepare(store, tool_fields(store, args))
+                d = store.change(args["id"], "apply", args, "ai", cancel)
+                data = summary(d)
+                proposals = pending_for(d, args)
+                if proposals:
+                    data["awaiting_review"] = proposals
             elif key == "office_export":
                 data = {"path": str(export_file(workspace, store.load(args["id"])))}
             else:

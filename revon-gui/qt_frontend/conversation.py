@@ -19,7 +19,8 @@ from revon.toolwire import visual_message
 from revon.tools import rank_tool_matches
 from .visual_tools import REFERENCE
 from .control_trace import describe_control_step
-from . import productivity_tools, question_turn, step_work, work_acceptance as acceptance
+from . import office_review as office, productivity_tools, question_turn, step_work, work_acceptance as acceptance
+from .local_tool_runtime import ToolFailure
 
 
 TOOL_LABELS = {
@@ -287,7 +288,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         receipt=None, system_context='', mcp=None, temperature=0.7, tool_filter=None, tools_enabled=True,
         chat_mcp=None, enter_work=None, max_turns=MAX_TURNS, attachment_folder=None, progress=None,
         on_todos=None, resuming=False, turn_context='', work_environment='', direct_svg=False,
-        on_usage=None, on_question=None, workspace=None, skill_context='', role_context='', step_plan=False):
+        on_usage=None, on_question=None, workspace=None, skill_context='', role_context='', step_plan=False,
+        office_review=None):
     def stage(kind, label):
         if progress is not None:
             progress(kind, label)
@@ -368,6 +370,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
     exports = productivity_tools.completed_exports(messages)
     retries_left = MAX_GENERATION_RETRIES
     office_followup = False
+    office_turn = office.OfficeTurn()
     completed_creates = {}
     completed_writes = {}
     if resuming and workspace:
@@ -395,9 +398,18 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
     verify_hint = ''
     verify_at = 0
 
+    def office_access():
+        target = mcp_tools.get(office.READ, (None, ()))[1]
+        if (not chat_mode and target[:2] == ('office', 'office_read') and len(target) == 3
+                and authorize and tools_enabled and (not tool_filter or tool_filter(office.READ))
+                and any(r['function']['name'] == office.READ for r in offered_tools or ())):
+            return target[2]
+        return None
+
     def host_read(name, args):
         if (authorize is None or not tools_enabled or name not in mcp_tools or
-                mcp_tools[name][1] != ('visual', name.removeprefix('keystone_')) or
+                (office_access() is None if name == office.READ else
+                 mcp_tools[name][1] != ('visual', name.removeprefix('keystone_'))) or
                 not any(row['function']['name'] == name for row in tools or ())):
             return {}
         if cancel.is_set():
@@ -496,6 +508,9 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
 
     def finish(result):
         nonlocal audit, layout_attempt
+        link_rows = [r for r in (checks or {}).get('requirements', []) if r['kind'] == 'office_link']
+        kinds = {kind for r in link_rows for kind in r['targets']}
+        proof = office_turn.proof(host_read, kinds) if link_rows else ('', '')
         if not checks:
             return result
         if cancel.is_set():
@@ -509,7 +524,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             audit = None
         if edit and not audit:
             audit = read_edit_audit(edit)
-        rows = acceptance.check_rows(checks, audit, file_hashes(checks['baseline']))
+        rows = acceptance.check_rows(checks, audit, file_hashes(checks['baseline']), proof)
         if audit and (audit.get('changed_target_sha256') or audit.get('different')):
             checks['last_pixel_failure'] = audit
         elif audit is not None:
@@ -696,6 +711,30 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                 chunk(prefix)
             return result
 
+    def resolve_office():
+        if office_review is None or not office_turn.pending:
+            return
+
+        def review(doc_id, proposals):
+            root = office_access()
+            if not root:
+                raise PermissionError('当前权限无法读回审核结果。')
+            authorize(office.READ, {'id': doc_id}, cancel)
+            return office_review(root, doc_id, proposals, cancel)
+
+        try:
+            office_turn.resolve(review, status)
+        except (ValueError, OSError, ToolFailure) as exc:
+            return CompletionResult('办公审核未通过。' + str(exc))
+        checkpoint(copy.deepcopy(messages))
+        stage('result', '办公建议已接受并读回核验')
+
+    if resuming and office_review and not chat_mode and skill_turn is not None:
+        office_turn.restore(messages[skill_turn + 1:])
+        halt = resolve_office()
+        if halt:
+            return halt
+
     max_turns = max(1, int(max_turns))
     for turn in range(max_turns):
         if cancel.is_set():
@@ -852,9 +891,12 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                         create_key = None
                         checked_image = ((target == ('media', 'image') and arguments.get('object_layout') is not None)
                                          or target == ('visual', 'remove_extra_image_object'))
-                        if checked_image or (name == 'keystone_office_create' and target[0] == 'office'):
+                        if checked_image:
                             create_key = (target, json.dumps(arguments, sort_keys=True, ensure_ascii=False))
-                        if (checked_image or recovered_stream) and create_key in completed_creates:
+                        prior = office_turn.reuse(name, arguments) if target[0] == 'office' else None
+                        if prior:
+                            response = prior
+                        elif checked_image and create_key in completed_creates:
                             response = completed_creates[create_key]
                         else:
                             def dispatch_local():
@@ -937,6 +979,9 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                     response['meta']['browser_tool'] = reader
             body = json.dumps(model_tool_result(name, response, desktop_readers(tools)), ensure_ascii=False)
             messages.append(ChatMessage('tool', body, tool_call_id=call['id']))
+            if (response.get('ok') and name in (office.CREATE, office.APPLY, office.READ)
+                    and mcp_tools.get(name, (None, ()))[1][:2] == ('office', name.removeprefix('keystone_'))):
+                office_turn.record(name, arguments, response, messages[-1])
             if receipt is not None:
                 receipt(name, response)
             if progress is not None:
@@ -965,6 +1010,9 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         next_round()
         if stopped is not None:
             raise stopped
+        halt = resolve_office()
+        if halt:
+            return halt
         if image_review:
             return finish(CompletionResult(image_review))
         if switch_reason:

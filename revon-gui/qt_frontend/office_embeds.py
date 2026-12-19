@@ -12,6 +12,47 @@ def reference(sheet, field):
     return dict(source=sheet["id"], chart=field, version=sheet["version"])
 
 
+def compact_field(field, raw):
+    """Work edits use the same short handle as insertion. Keep offline charts intact."""
+    if EMBED.fullmatch(field):
+        saved = snapshot(raw)
+        if "source" in saved:
+            return json.dumps({k: saved[k] for k in ("source", "chart", "version")}, separators=(",", ":"))
+    return raw
+
+
+def tool_fields(store, args):
+    """Accept unambiguous editor aliases and expand version-pinned before handles."""
+    def address(key):
+        if isinstance(key, str):
+            match = re.fullmatch(r"(P[1-9]\d*)\.text|(S[1-9]\d*)\.title", key)
+            if match:
+                return match[1] or match[2]
+        return key
+
+    result = args.copy()
+    for name in ("fields", "suggestions"):
+        if isinstance(args.get(name), dict):
+            result[name] = {address(k): v for k, v in args[name].items()}
+            if len(result[name]) != len(args[name]):
+                raise ValueError("同一字段只能填写一次。")
+    if isinstance(args.get("changes"), list):
+        doc = None
+        result["changes"] = []
+        for edit in args["changes"]:
+            if isinstance(edit, dict) and isinstance(edit.get("field"), str):
+                key = address(edit["field"])
+                edit = dict(edit, field=key)
+                if EMBED.fullmatch(key) and isinstance(edit.get("before"), str):
+                    doc = doc or store.load(args["id"])
+                    raw = doc["fields"].get(key)
+                    if raw and doc["version"] == args.get("version") and compact_field(key, raw) == edit["before"]:
+                        # The transaction still compares the full original under its document lock.
+                        edit["before"] = raw
+            result["changes"].append(edit)
+    return result
+
+
 def _parse(raw, *, offline=False):
     if not isinstance(raw, str) or len(raw) > 32000:
         raise ValueError("嵌入图表过大或无效。")
@@ -70,6 +111,18 @@ def embedded_scene(raw):
     scene = chart_scene(saved["chart"], saved["spec"], saved["data"], {})
     scene["source"] = {k: saved[k] for k in REFERENCE} if "source" in saved else None
     return scene
+
+
+def source_current(store, raw):
+    """Rebuild the saved snapshot from the referenced version, including formula results."""
+    saved = snapshot(raw)
+    if "source" not in saved:
+        return False
+    try:
+        ref = {key: saved[key] for key in REFERENCE}
+        return saved == json.loads(capture(store, json.dumps(ref)))
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 def prepare(store, args):

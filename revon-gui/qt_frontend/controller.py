@@ -215,6 +215,7 @@ class ChatController(QObject):
         self.turn_limit = None
         self.tool_filter = None
         self.mcp_tools = None
+        self.office_review = None
         self.end_tool_turn = None  # Sagix grant lifetime
         self.chat_mcp_tools = None
         self._conversation_mode = 'work'
@@ -1229,6 +1230,7 @@ class ChatController(QObject):
                     cancel=cancel, authorize=authorize, tool_filter=tool_filter, tools_enabled=tools_enabled,
                     turn_context=context, work_environment=environment, system_context=system_context, skill_context=skill_context,
                     role_context=role_context, step_plan=step_plan,
+                    office_review=self.office_review,
                     mcp=connection, temperature=temperature,
                     chat_mcp=chat_connection, enter_work=enter_work if chat_mode else None,
                     max_turns=max_turns, attachment_folder=self.store.folder, progress=progress,

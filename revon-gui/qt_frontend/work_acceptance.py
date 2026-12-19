@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from revon.secrets import redact
+from .office_review import required_kinds
 
 EDIT = 'keystone_remove_extra_image_object'
 RESTORE = 'keystone_restore_selection_pixel'
@@ -132,6 +133,11 @@ def layout_checks(clause):
         yield {'kind': 'relation', 'colors': [COLORS[a], COLORS[b]], 'relation': DIRECTIONS[direction]}
 
 
+OFFICE_LINK = re.compile(
+    r'(?:源表|源工作表|来源表格|原表|源数据|source (?:sheet|data)).{0,12}(?:关联|链接|关系|联动|同步|更新|刷新|link)'
+    r'|(?:关联|链接|联动|更新|刷新|link).{0,12}(?:源表|源工作表|原表|source sheet)', re.I)
+
+
 def conditions(text, editing):
     requirements = []
     for clause in SPLIT.split(text):
@@ -153,7 +159,11 @@ def conditions(text, editing):
                 kinds.append('local')
         if PRESERVE.search(clause) and not kinds:
             paths = [a or b for a, b in FILE.findall(clause)]
-            kinds = ['file:' + p for p in paths] or ['other']
+            if (not paths and OFFICE_LINK.search(clause)
+                    and not re.search(r'实时|自动|real.time|automatic', clause, re.I)):
+                requirements.append(dict(kind='office_link', targets=required_kinds(text), text=str(redact(clause))))
+            else:
+                kinds = ['file:' + p for p in paths] or ['other']
         for kind in kinds:
             requirements.append({'kind': kind, 'text': str(redact(clause))})
     return requirements
@@ -353,7 +363,7 @@ def bind_audit(state, result, arguments=None):
     return receipt
 
 
-def check_rows(state, audit, files):
+def check_rows(state, audit, files, office_proof=('', '')):
     edit = state.get('edit') or {}
     # Layout and survivor positions belong to the original edit result. The
     # mask comparison is a new observation of the current file at that path.
@@ -375,6 +385,8 @@ def check_rows(state, audit, files):
     for row in state['requirements']:
         kind = row['kind']
         proof = values.get(kind)
+        if kind == 'office_link':
+            proof = office_proof[0]
         if state.get('observe_only') and read_only_clause(row):
             proof = '本轮工具权限仅允许只读核验'
         if kind == 'pixel' and measured and not stale:
@@ -395,6 +407,8 @@ def check_rows(state, audit, files):
             if files.get(path) and files[path] == state.get('baseline', {}).get(path):
                 proof = f'{path} 编辑前后 SHA-256 一致'
         detail = proof or '缺少匹配的工具证据'
+        if kind == 'office_link' and not proof and office_proof[1]:
+            detail = office_proof[1]
         if kind == 'outside' and measured and audit['different']:
             detail = f"实际掩膜外 {audit['outside']} 个像素中有 {audit['different']} 个不同"
             points = '、'.join(f'({x}, {y})' for x, y in audit.get('coordinates', []))
