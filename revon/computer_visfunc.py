@@ -91,7 +91,7 @@ def inspect_window(driver, frame, request):
             'found': True, 'x': x - origin_x, 'y': y - origin_y, 'label': _label(item)}}
     if tree and tree['truncated']:
         return {'source': 'visfunc_uia', 'status': 'partial', 'candidates': []}
-    if role or by_ref:
+    if role or by_ref or request.get('uia_only'):
         return {'source': 'visfunc_uia', 'status': 'not_found' if tree else 'unavailable'}
 
     # The OCR input is the client crop of the exact PNG that backs this observation.

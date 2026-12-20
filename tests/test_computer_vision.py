@@ -183,6 +183,134 @@ class VisionTests(unittest.TestCase):
             with self.assertRaises(PermissionError): client.analyze({'png':fixture_png()},'describe')
             client.router.complete.assert_not_called()
 
+    def test_vision_identical_frame_only_reuses_same_question_with_a_fresh_observation(self):
+        lane = self.lane()
+        grab = self.driver.screenshot
+        self.driver.screenshot = lambda **kw: {**grab(**kw), 'rect':[0,0,2,1], 'client_rect':[0,0,2,1],
+                                              'dpi':96, 'client_sha256':'stable'}
+        with patch('computer_runtime.VisionClient') as client:
+            client.return_value.analyze.return_value = {'text':'red', 'usage':{'prompt_tokens':600}}
+            def ask(**kw):
+                result = lane.call('computer_vision', {'question':'describe', **kw})
+                self.assertTrue(result['ok'],result)
+                return result['meta']['image_uploads'], json.loads(result['content'])
+            initial, first = ask()
+            second, reused = ask()
+            self.assertEqual((initial,second),(1,0))
+            self.assertEqual(reused['source'], 'identical_frame')
+            self.assertEqual(reused['usage']['prompt_tokens'],0)
+            self.assertNotEqual(first['image']['observation_id'],reused['image']['observation_id'])
+            self.assertEqual(ask(fresh=True)[0],1)
+            self.assertEqual(ask(question='check again')[0],1)
+            original = self.driver.screenshot
+            self.driver.screenshot = lambda **kw: {**original(**kw),'png':b'changed bytes'}
+            self.assertEqual(ask(question='check again')[0],1)
+            self.assertEqual(client.return_value.analyze.call_count,4)
+            self.assertEqual(self.driver.captures,5)
+
+    def test_interleaved_questions_hit_only_while_image_selection_and_age_match(self):
+        from revon.computer_answers import FrameAnswers
+        lane = self.lane()
+        clock = [0.]
+        lane._answers = FrameAnswers(clock=lambda:clock[0])
+        with patch('computer_runtime.VisionClient') as client:
+            client.return_value.analyze.side_effect = lambda frame,question,**kw: {'text':question, 'usage':{}}
+            def ask(question, **opts):
+                res = lane.call('computer_vision',dict(question=question,**opts))
+                self.assertTrue(res['ok'],res)
+                self.assertEqual(json.loads(res['content'])['text'],question)
+                return res['meta']['image_uploads']
+            self.assertEqual([ask(k) for k in 'ababab'],[1,1,0,0,0,0])
+            clock[0] = 9
+            self.assertEqual(ask('a'),0)
+            clock[0] = 11
+            self.assertEqual(ask('a'),1)  # cache hits do not extend freshness
+            lane.selection = ('other', 'model')
+            self.assertEqual(ask('a'),1)
+            for k in 'bcdefg':
+                self.assertEqual(ask(k),1)
+            self.assertEqual(ask('a'),1)
+            original = self.driver.screenshot
+            self.driver.screenshot = lambda **kw: {**original(**kw),'png':fixture_png()+b'other'}
+            self.assertTrue(lane.call('computer_screenshot',{})['ok'])
+            self.driver.screenshot = original
+            self.assertEqual(ask('a'),1)
+
+    def test_late_vision_answer_cannot_resurrect_a_replaced_observation(self):
+        from revon.computer_answers import FrameAnswers
+        answers = FrameAnswers()
+        first = self.driver.screenshot()
+        answers.observe(first)
+        self.assertIsNone(answers.lookup(first,'question'))
+        second = self.driver.screenshot()
+        answers.observe(second)
+        with self.assertRaises(ValueError):
+            answers.finish(first,'question',{'text':'late'})
+        self.assertIsNone(answers.lookup(second,'question'))
+        answers.clear()
+        with self.assertRaises(ValueError):
+            answers.finish(second,'question',{'text':'late'})
+
+    def test_concurrent_identical_vision_still_observes_twice_and_uploads_once(self):
+        lane = self.lane()
+        entered, resume = threading.Event(), threading.Event()
+        results = []
+        def analyze(*args, **kwargs):
+            entered.set()
+            resume.wait(3)
+            return {'text':'test', 'usage':{}}
+        with patch('computer_runtime.VisionClient') as client:
+            client.return_value.analyze.side_effect = analyze
+            def run():
+                results.append(lane.call('computer_vision',{'question':'same'}))
+            threads = [threading.Thread(target=run) for _ in range(2)]
+            threads[0].start()
+            self.assertTrue(entered.wait(2))
+            threads[1].start()
+            resume.set()
+            for worker in threads:
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+            self.assertEqual(len(results),2)
+            self.assertTrue(all(r['ok'] for r in results),results)
+            self.assertEqual(self.driver.captures,2)
+            self.assertEqual(sum(r['meta']['image_uploads'] for r in results),1)
+            client.return_value.analyze.assert_called_once()
+
+    def test_persistent_black_client_avoids_upload_and_cannot_arm_pointer(self):
+        grab = self.driver.screenshot
+        self.driver.screenshot = lambda **kw: {**grab(**kw), 'rect':[0,0,2,1], 'client_rect':[0,0,2,1],
+                                              'dpi':96, 'client_sha256':'stable', 'black_client':True}
+        lane = self.lane()
+        with patch('computer_runtime.VisionClient') as client:
+            result = lane.call('computer_vision',{'question':'locate','target':'Save'})
+            self.assertTrue(result['ok'],result)
+            data = json.loads(result['content'])
+            self.assertFalse(data['point']['found'])
+            self.assertFalse(data['image']['clickable'])
+            self.assertNotIn(self.scope,self.session.visual.observations)
+            self.assertEqual(result['meta']['image_uploads'],0)
+            client.assert_not_called()
+
+    def test_vision_exact_local_target_skips_cloud_but_partial_label_does_not(self):
+        def inspect(options, **kwargs):
+            self.assertTrue(options['uia_only'])
+            return {**self.driver.screenshot(), 'local':{'status':'found','source':'visfunc_uia'},
+                    'point':{'x':1,'y':0,'label':'Save','found':True}}
+        self.driver.inspect_screenshot = inspect
+        lane = self.lane()
+        with patch('computer_runtime.VisionClient') as client:
+            args = {'question':'where','target':'Save'}
+            response = lane.call('computer_vision',args)
+            self.assertTrue(response['ok'],response)
+            self.assertEqual(response['meta']['image_uploads'],0)
+            self.assertEqual(json.loads(response['content'])['point']['x'],1)
+            client.assert_not_called()
+            client.return_value.locate.return_value = {'text':'found','point':{'found':True,'x':0,'y':0}}
+            self.assertEqual(lane.call('computer_vision',{**args,'target':'Sav'})['meta']['image_uploads'],1)
+            self.assertEqual(lane.call('computer_vision',{**args,'fresh':True})['meta']['image_uploads'],1)
+            self.assertEqual(client.return_value.locate.call_count,2)
+
     def test_vision_no_standard_billing_fallback_or_empty_result(self):
         rows = json.loads(json.dumps(ROWS)); rows[0]['config']['baseURL'] = 'https://ark.cn-beijing.volces.com/api/v3'
         with self.assertRaises(ValueError): VisionClient(rows,('vision','doubao-seed-evolving'),{},self.scope)

@@ -33,6 +33,7 @@ def _menu_action(role, available, state):
 
 def _wait_for_readback(matches, refresh, clock, sleep):
     """Poll the bound pattern. An occluded browser can need one accessibility refresh."""
+    from .computer_effects import wait_for_event
     start = clock()
     deadline = start + 1.5
     refreshed = False
@@ -48,7 +49,7 @@ def _wait_for_readback(matches, refresh, clock, sleep):
             refresh = None
             if refreshed:
                 continue
-        sleep(min(next(delays, .05), deadline - now))
+        wait_for_event(min(next(delays, .05), deadline - now), sleep)
     return 'scroll_into_view' if refreshed else None
 
 
@@ -222,7 +223,8 @@ def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
         condition = supported[0]
         for other in supported[1:]:
             condition = client.CreateOrCondition(condition, other)
-        found = _control_tree(window, client, uia, client.CreateAndCondition(public_controls, condition), cache)
+        condition = client.CreateAndCondition(public_controls, condition)
+        found = _control_tree(window, client, uia, condition, cache)
         elements, values = [], {}
         for element in found[:256]:
             def get(name):
@@ -323,6 +325,27 @@ def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
             return _act_on_pattern(handle, op, observed, start_input, radio_toggle=radio_toggle,
                                    refresh=refresh_state)
 
-        yield state, dispatch
+        if not edge_page:
+            # Use the same PID, enabled, non-password and supported-pattern
+            # filters as a full read. A hit merely schedules a fresh tree.
+            def name_probe(name, ref):
+                named = client.CreateAndCondition(condition, client.CreatePropertyCondition(ids['Name'], name))
+                def search():
+                    return bool(window.FindFirst(uia.TreeScope_Descendants, named))
+
+                # Some providers rename the button itself without sending a
+                # WinEvent. A scoped lookup on that element can wake the full
+                # reader sooner. Never use it as proof, or to infer disappearance.
+                control, operations, _ = targets[ref]
+                def renamed():
+                    return bool(control.FindFirst(uia.TreeScope_Element, named))
+                return search, renamed if operations.get('click') == 'invoke' else None
+            dispatch.name_probe = name_probe
+        try:
+            yield state, dispatch
+        finally:
+            # The caller can keep dispatch alive until after COM teardown.
+            if not edge_page:
+                del dispatch.name_probe
     finally:
         targets.clear()

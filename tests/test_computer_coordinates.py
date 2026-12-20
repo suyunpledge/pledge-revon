@@ -1,5 +1,6 @@
 """Coordinate input policy, stale pixels, unknown outcomes and real DPI mapping."""
 import json
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import queue
@@ -148,6 +149,58 @@ class CoordinateTests(unittest.TestCase):
             frame=self.observe(lane)
             self.assertFalse(lane.call('computer_click',self.args(frame,**bad))['ok'])
         self.assertFalse(self.driver.sent)
+
+    def test_gesture_requires_valid_approved_endpoints_and_is_never_replayed(self):
+        motion = Mock(return_value={'steps': 18})
+        self.driver.pointer_session = lambda: nullcontext((threading.Event(), motion))
+        lane = self.lane()
+        args = self.args(self.observe(lane), action='drag', end_x=320, end_y=210, track_radius=15)
+        for bad in ({'end_x': 400}, {'end_y': -1}, {'end_y': False}, {'track_radius': 41},
+                    {'track_radius': True}, {'end_y': None}, {'action': 'click'}, {'amount': 2},
+                    {'end_x': args['x'], 'end_y': args['y']}):
+            attempt = {**args, **bad, 'observation_id': self.observe(lane)['observation_id']}
+            result = lane.call('computer_click', attempt)
+            self.assertFalse(result['ok'])
+            self.assertIn(result['meta']['error_code'], ('invalid_arguments', 'invalid_coordinates'))
+        motion.assert_not_called()
+        self.approve.assert_not_called()
+        args['observation_id'] = self.observe(lane)['observation_id']
+        result = lane.call('computer_click', args)
+        self.assertTrue(result['ok'], result)
+        self.assertEqual(self.approve.call_args.args[1], args)
+        self.assertEqual(result['meta']['motion']['steps'], 18)
+        self.assertEqual(motion.call_args.kwargs['end']['x'], 320)
+        self.assertEqual(motion.call_args.kwargs['radius'], 15)
+        self.assertFalse(lane.call('computer_click', args)['ok'])
+        motion.assert_called_once()
+        self.assertFalse(self.driver.sent)
+
+    def test_takeover_invalidates_foreground_grant_and_never_falls_back(self):
+        stop = threading.Event()
+        def gesture(*a, **kw):
+            stop.set()
+            raise RuntimeError('interrupted after button down')
+        self.driver.pointer_session = lambda: nullcontext((stop, gesture))
+        lane = self.lane()
+        args = self.args(self.observe(lane), action='drag', end_x=310, end_y=200)
+        result = lane.call('computer_click', args)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['meta']['error_code'], 'user_takeover')
+        self.assertEqual(result['meta']['execution_state'], 'unknown')
+        self.assertTrue(self.computer.revoked.is_set())
+        self.assertFalse(lane.call('computer_screenshot', {})['ok'])
+        self.assertFalse(self.driver.sent)
+
+    def test_recheck_drag_destination_after_approval(self):
+        motion = Mock()
+        self.driver.pointer_session = lambda: nullcontext((threading.Event(), motion))
+        lane = self.lane()
+        args = self.args(self.observe(lane), action='drag', end_x=310, end_y=200)
+        self.driver.prepare_coordinate = Mock(side_effect=[{'child':1}, {'child':2}, {'child':1}, {'child':3}])
+        result = lane.call('computer_click', args)
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['meta']['error_code'], 'stale_observation')
+        motion.assert_not_called()
 
     def test_move_pixels_dpi_expiry_and_changed_native_target_rejected(self):
         lane=self.lane()

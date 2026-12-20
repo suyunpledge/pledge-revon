@@ -166,6 +166,7 @@ class WindowsControlDriver:
         if os.name != 'nt':
             raise RuntimeError('Windows controls require Windows')
         self.window, self.process_id = int(window), int(process_id)
+        self._capture_worker = None
         self.edge_page = edge_page
         self._edge_document_id = None
         if edge_page and not is_edge_process(self.process_id):
@@ -198,16 +199,34 @@ class WindowsControlDriver:
             raise ValueError('已选择的 Edge 网页发生变化，请重新选择网页后再授权。')
         self._edge_document_id = document_id
 
-    def screenshot(self, *, cancelled=None):
-        from .computer_capture import capture_window
+    def watch_effect(self, feedback):
+        from contextlib import nullcontext
+        from .computer_effects import window_events
+        self._validate_identity()
+        # A single-page grant cannot subscribe to the whole browser.
+        return nullcontext(False) if self.edge_page else window_events(self.window, self.process_id, feedback)
+
+    def bind_capture(self):
+        """The host replaces the session on grant changes, even for the same HWND."""
+        if self.edge_page:
+            return None
+        from .capture_worker import CaptureWorker
+        self._capture_worker = CaptureWorker(self.window, self.process_id)
+        return self._capture_worker
+
+    def _capture(self, **options):
         self._validate()
-        return capture_window(self.window, self.process_id, cancelled=cancelled)
+        worker = self._capture_worker
+        if worker is not None:
+            return worker.capture(**options)
+        from .computer_capture import capture_window
+        return capture_window(self.window, self.process_id, **options)
+
+    def screenshot(self, *, cancelled=None):
+        return self._capture(cancelled=cancelled)
 
     def inspect_screenshot(self, options, *, cancelled=None):
-        from .computer_capture import capture_window
-        self._validate()
-        return capture_window(self.window, self.process_id, cancelled=cancelled,
-                              inspect=options, timeout=18 if options.get('target') else 8)
+        return self._capture(cancelled=cancelled, inspect=options, timeout=18 if options.get('target') else 8)
 
     def observed_screenshot(self, *, cancelled=None):
         """Provide local control state with an ordinary or post-action screenshot."""
@@ -366,6 +385,13 @@ class WindowsControlDriver:
             raise CoordinateNotStarted('Selected window lost foreground before keyboard input')
         if cancelled is not None and cancelled.is_set(): raise CoordinateNotStarted('Input cancelled before dispatch')
         self._send(events,_release_keys)
+
+    @contextmanager
+    def pointer_session(self):
+        from functools import partial
+        from .computer_pointer import perform, watch_mouse
+        with dpi_context(self.u), watch_mouse() as watch:
+            yield watch[0], partial(perform, self, watch=watch)
 
     def coordinate_click(self, prepared, frame, *, cancelled=None, action='click', amount=3):
         if action not in _MOUSE and action not in ('scroll_up','scroll_down'):

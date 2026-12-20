@@ -213,8 +213,12 @@ class ExecutionContext:
             self.run.parent_run_id, {'agent': self.agent, 'depth': self.depth, **payload}).as_dict()
         event = redact(self.secret_scope.protect(event))
         if self.session is not None:
-            persisted = self.session.append(kind, **{k:v for k,v in event.items() if k != 'type'})
-            self.session.sync()
+            record = {k:v for k,v in event.items() if k != 'type'}
+            if getattr(self.session, 'load_history', True) is False:
+                persisted = self.session.append_synced(kind, **record)
+            else:
+                persisted = self.session.append(kind, **record)
+                self.session.sync()
             event['ordinal'] = persisted.ordinal
         if self.subscriber is not None:
             try:
@@ -227,7 +231,7 @@ class ExecutionContext:
 def create_execution_context(*, home, workspace, registry, policy=None, config=None,
         run=None, session=None, cancellation=None, capabilities=None, secret_scope=None,
         checkpoints=None, file_guard=None, subscriber=None, tool_emit=None,
-        isolate_registry=True, agent='host', depth=0, journal=True, recovered=False):
+        isolate_registry=True, agent='host', depth=0, journal=True, recovered=False, load_history=True):
     """Host factory: preserves supplied grants, never invents a default Policy."""
     workspace = Path(workspace).resolve()
     if policy is None:
@@ -245,7 +249,7 @@ def create_execution_context(*, home, workspace, registry, policy=None, config=N
     if owns_session:
         from .session import Session
         path = Path(home) / 'sessions' / 'runtime' / (hashlib.sha256(run.run_id.encode()).hexdigest() + '.jsonl')
-        session = Session(path, meta={'cwd': str(workspace), 'run_id': run.run_id,
+        session = Session(path, load_history=load_history, meta={'cwd': str(workspace), 'run_id': run.run_id,
                           'task_id': run.task_id, 'parent_run_id': run.parent_run_id})
     from .artifacts import ArtifactStore
     host_capabilities = dict(capabilities or {})
@@ -278,7 +282,9 @@ class ActionExecutor:
         if ctx.session is not None:
             started = None
             try:
-                for event in ctx.session.replay():
+                events = (ctx.session.replay_action(*key) if getattr(ctx.session, 'load_history', True) is False
+                          else ctx.session.replay())
+                for event in events:
                     if event.data.get('run_id') != key[0] or event.data.get('action_id') != key[1]:
                         continue
                     if event.type == 'tool_started':

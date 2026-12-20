@@ -9,7 +9,9 @@ import threading
 import time
 import uuid
 import weakref
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, ExitStack
+
+from .computer_effects import EXPECT_SCHEMA, Feedback, confirm_named, matches, predict, validate_expectation
 
 from .runtime_lock import named_resource_lock, cancellable_lock, LockCancelled
 from .tools import ToolResult, ToolSpec
@@ -98,13 +100,18 @@ class ComputerSession:
         self.grant_id = uuid.uuid4().hex
         self._lock = threading.RLock()
         self._revoked = threading.Event()
+        self._capture_worker = driver.bind_capture() if hasattr(type(driver), 'bind_capture') else None
         self._observations = weakref.WeakKeyDictionary()
+        # Private to this grant. Never serialize per-field digests into an observation.
+        self._value_witnesses = weakref.WeakKeyDictionary()
         from .computer_coordinates import VisualClickSession
         self.visual = VisualClickSession(self)
 
     def revoke(self):
         """Host stop/revoke must not wait for a pending approval lock."""
         self._revoked.set()
+        if self._capture_worker is not None:
+            self._capture_worker.close()
 
     @property
     def revoked(self):
@@ -166,6 +173,10 @@ class ComputerSession:
                                    'Where available, use computer_screenshot(list_controls=true) or '
                                    'computer_screenshot(target="visible label") for local VisFunc recognition.')
         self._observations[scope] = observation
+        if background:
+            self._value_witnesses[scope] = (observation['observation_id'], dict(digests))
+        else:
+            self._value_witnesses.pop(scope, None)
         return observation
 
     @staticmethod
@@ -258,16 +269,29 @@ class ComputerSession:
         action = args.get('action')
         trace = _ControlTrace(action if action in BACKGROUND_ACTIONS else 'act') if background else None
         try:
-            with self.operation(ctx.cancellation) as token:
+            with self.operation(ctx.cancellation) as token, ExitStack() as events:
                 if trace:
                     trace.next('validate')
-                result = self._act(args, ctx, background, approve, token, trace)
+                result = self._act(args, ctx, background, approve, token, trace, events)
         except LockCancelled as exc:
             result = self._failure('cancelled', str(exc))
         return trace.finish(result) if trace else result
 
-    def _act(self, args, ctx, background, approve, token, trace):
-        if (set(args) - {'observation_id', 'ref', 'action', 'text'}
+    def sequence_state(self, scope, observation_id):
+        """Preflight only. Execution still consumes and revalidates the live observation."""
+        with self._lock:
+            obs = self._observations.get(scope)
+            if (not self.revoked.is_set() and obs and obs.get('input_mode') == 'background'
+                    and obs['observation_id'] == observation_id and self.clock()-obs['captured_at'] <= self.ttl):
+                bound, digests = self._value_witnesses.get(scope, (None, {}))
+                if bound == observation_id:
+                    return obs['state'], digests
+
+    def _act(self, args, ctx, background, approve, token, trace, events):
+        allowed = {'observation_id', 'ref', 'action', 'text'}
+        if background:
+            allowed.add('expect')
+        if (set(args) - allowed
                 or not isinstance(args.get('action'), str)
                 or args.get('action') not in (BACKGROUND_ACTIONS if background else NATIVE_ACTIONS)
                 or background and (args.get('action') == 'type_text') != ('text' in args)
@@ -282,9 +306,17 @@ class ComputerSession:
                     or self.clock() - before['captured_at'] > self.ttl):
                 return self._failure('stale_observation', 'Observe the selected target again before acting')
             del self._observations[ctx.secret_scope]
+            witness = self._value_witnesses.pop(ctx.secret_scope, None)
             element = next((row for row in before['state']['elements'] if row['ref'] == args['ref']), None)
             if element is None or args['action'] not in element.get('actions', []):
                 return self._failure('unsupported_target', 'Element does not support the requested action')
+            expect = args.get('expect')
+            if 'expect' in args:
+                try:
+                    validate_expectation(expect, args['action'], element, before['state'])
+                except ValueError as exc:
+                    return self._failure('invalid_arguments', str(exc))
+            feedback = None
             dispatched = False
             try:
                 approver = self.approve if approve is None else approve
@@ -304,6 +336,9 @@ class ComputerSession:
                     trace.next('revalidate')
                 expected_value = None
                 with self._snapshot(background) as (current, dispatch):
+                    if background and (witness is None or witness[0] != before['observation_id']
+                                       or current.get('_value_digests', {}) != witness[1]):
+                        return self._failure('stale_observation', '输入框内容已变化，请重新观察。')
                     if background and '_value_digests' in current:
                         if args['action'] == 'type_text':
                             if args['ref'] not in current['_value_digests']:
@@ -321,15 +356,26 @@ class ComputerSession:
                         if self.clock() - before['captured_at'] > self.ttl:
                             raise TimeoutError('Observation expired before input; observe again')
                         self._observations.clear()
+                        self._value_witnesses.clear()
                         self.visual.observations.clear()
                         dispatched = True
                         if trace:
                             trace.details['dispatched'] = True
+                            feedback.armed = True
 
                     arguments = (args['ref'], args['action'], args.get('text', ''))
                     if background:
+                        prediction = predict(args['action'], element)
+                        feedback = Feedback(expect['state'] if expect and 'name' in expect else prediction, token)
+                        events.enter_context(feedback.listen(self.driver))
+                        trace.details['prediction'] = expect['state'] if expect else prediction
                         trace.next('dispatch_readback')
                         readback = dispatch(*arguments, before_input=start_input)
+                        if dispatched and expect and 'name' in expect and hasattr(dispatch, 'name_probe'):
+                            trace.next('await_effect')
+                            feedback.probe_name(dispatch.name_probe, expect, args['ref'])
+                            trace.details['effect_probes'] = feedback.probes
+                            trace.details['direct_probes'] = feedback.direct_probes
                     else:
                         start_input()
                         dispatch(*arguments)
@@ -340,7 +386,17 @@ class ComputerSession:
                     raise LockCancelled('Computer action cancelled')
                 if not dispatched and self.clock() - before['captured_at'] > self.ttl:
                     raise TimeoutError('Observation expired during control readback')
-                after = self._capture(ctx.secret_scope, background, expected_value=expected_value)
+                def read_after():
+                    return self._capture(ctx.secret_scope, background, expected_value=expected_value)
+
+                if expect and 'name' in expect and dispatched:
+                    try:
+                        after = confirm_named(read_after, expect, feedback)
+                    finally:
+                        trace.details['effect_reads'] = feedback.reads
+                        trace.details['confirm_gap_ms'] = feedback.confirm_gap_ms
+                else:
+                    after = read_after()
                 if token.is_set():
                     raise LockCancelled('Computer action cancelled')
                 verification = 'post_observation'
@@ -353,7 +409,8 @@ class ComputerSession:
                         verification = readback or 'dispatched_with_post_observation'
                     final_element = next((row for row in after['state']['elements'] if row['ref'] == args['ref']), None)
                     trace.state('after', final_element)
-                    if not _confirms_readback(args['action'], readback, element, final_element):
+                    if (not _confirms_readback(args['action'], readback, element, final_element)
+                            or expect and not matches(expect, after['state'], args['ref'])):
                         self._observations.pop(ctx.secret_scope, None)
                         if not dispatched:
                             return self._failure('stale_observation', '控件状态已变化，请重新观察。')
@@ -362,6 +419,17 @@ class ComputerSession:
                 meta = {
                     'execution_state': 'completed', 'verification': verification,
                     'changed': after['revision'] != before['revision']}
+                if feedback:
+                    # An Invoke receipt alone proves dispatch, not a business result.
+                    if expect and 'name' in expect:
+                        meta['verification'] = 'named_effect_readback'
+                    verified = bool(expect) or (
+                        expected_value is not None if args['action'] == 'type_text' else
+                        verification in ('select_readback', 'toggle_readback', 'expand_readback',
+                                         'collapse_readback', 'already_in_state'))
+                    meta['effect'] = dict(predicted=trace.details['prediction'], verified=verified,
+                                          event_hits=feedback.hits, listening=feedback.listening)
+                    trace.details['event_hits'] = feedback.hits
                 if background and args['action'] == 'type_text' and readback == 'scroll_into_view':
                     meta['readback_refresh'] = readback
                 receipt = self._receipt(ctx, after)
@@ -408,11 +476,13 @@ def register_computer_tools(registry, *, background=False, approve=None):
         trusted=True, effect=ToolEffect.READ, requires=('computer',))
     registry.register(ToolSpec('computer_act', 'One approved action on the selected control using a current observation/ref. '
         'type_text replaces the entire value. Background checkbox, selection and menu actions read back the target state. '
-        'Returns fresh controls. Button effects may arrive asynchronously; '
-        'verify the application result before repeating. If outcome is unknown, inspect before continuing.',
+        'Returns fresh controls. Button effects may arrive asynchronously. If outcome is unknown, inspect '
+        'before continuing.' + (' Use expect.state to check a specific result. Use appeared/disappeared with '
+        'the exact actionable control name. A verified effect needs no image.' if background else ''),
         act, read_only=False, schema={'type': 'object', 'properties': {
             'observation_id': {'type': 'string'}, 'ref': {'type': 'string'},
             'action': {'type': 'string', 'enum': list(BACKGROUND_ACTIONS if background else NATIVE_ACTIONS)},
+            **({'expect': EXPECT_SCHEMA} if background else {}),
             'text': {'type': 'string'}},
             'required': ['observation_id', 'ref', 'action'], 'additionalProperties': False}),
         trusted=True, effect=ToolEffect.DELEGATED_WRITE, requires=('computer',))

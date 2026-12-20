@@ -72,8 +72,11 @@ class Session:
     """One append-only run log."""
 
     def __init__(self, path: Path, meta: dict[str, Any] | None = None,
-                 *, forked_from: str | None = None) -> None:
+                 *, forked_from: str | None = None, load_history: bool = True) -> None:
         self.path = Path(path)
+        # A host-only action journal has no chat projection to rebuild at each
+        # open. Explicit replay() still returns the entire redacted transcript.
+        self.load_history = load_history
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.events: list[Event] = []
         self.meta: dict[str, Any] = _redact_record(dict(meta or {}))
@@ -94,7 +97,7 @@ class Session:
             return self
         self._recover_tail()
         events: list[Event] = []
-        for event in self.replay():
+        for event in (self.replay() if self.load_history else self._records(metadata_only=True)):
             if event.type == "session_meta":
                 # the meta line is identity, not history
                 self.meta = {**event.data, **self._provided_meta, "session_id": self.path.stem}
@@ -153,9 +156,12 @@ class Session:
     def sync(self) -> None:
         """Durably record execution intent before tools with unknown outcomes."""
         with resource_lock('session', self.path):
-            if self._fh is not None:
-                self._fh.flush()
-                os.fsync(self._fh.fileno())
+            self._sync_locked()
+
+    def _sync_locked(self) -> None:
+        if self._fh is not None:
+            self._fh.flush()
+            os.fsync(self._fh.fileno())
 
     def __enter__(self) -> "Session":
         return self.open()
@@ -172,7 +178,7 @@ class Session:
         self._fh.write(json.dumps(_redact_record(payload), ensure_ascii=False) + "\n")
         self._fh.flush()
 
-    def _disk_tail_ordinal(self) -> int:
+    def _disk_tail_ordinal(self, *, check_boundary=False) -> int | None:
         """Read the full final record while holding the OS writer lock.
 
         A record may exceed W2's 64 KiB window. Corruption is not a reason to
@@ -188,6 +194,8 @@ class Session:
                 position -= size
                 stream.seek(position)
                 tail = stream.read(size) + tail
+                if check_boundary and not tail.endswith(b'\n'):
+                    return None
                 trimmed = tail.rstrip(b'\r\n ')
                 if b'\n' in trimmed or position == 0:
                     line = trimmed.rsplit(b'\n', 1)[-1]
@@ -198,15 +206,28 @@ class Session:
         with resource_lock('session', self.path):
             return self._append_locked(etype, **data)
 
+    def append_synced(self, etype: str, **data: Any) -> Event:
+        """Keep the journal's writer lock through fsync, including on the first append."""
+        with resource_lock('session', self.path):
+            event = self._append_locked(etype, **data)
+            self._sync_locked()
+            return event
+
     def _append_locked(self, etype: str, **data: Any) -> Event:
         if self._fh is None:
             self.open()
         # Another crashed writer may have left a partial line since open().
-        self._recover_tail()
+        if self.load_history:
+            self._recover_tail()
         ordinal = (self.events[-1].ordinal + 1) if self.events else 1
         # QA-07（独立 QA 回归）：另一实例/进程可能已向同一文件追加——
         # 以磁盘尾部 ordinal 为下界续号，消除 [1,1] 重复。
-        disk_tail = self._disk_tail_ordinal()
+        # A runtime journal can inspect the final newline in the very same
+        # locked read as the ordinal. Repair a torn tail before reading it again.
+        disk_tail = self._disk_tail_ordinal(check_boundary=not self.load_history)
+        if disk_tail is None:
+            self._recover_tail()
+            disk_tail = self._disk_tail_ordinal()
         if disk_tail >= ordinal:
             ordinal = disk_tail + 1
         event = Event(ordinal=ordinal, type=etype, data=redact(data))
@@ -231,11 +252,24 @@ class Session:
 
     # -- reading ---------------------------------------------------------
     def replay(self) -> Iterator[Event]:
+        yield from self._records()
+
+    def replay_action(self, run_id: str, action_id: str) -> Iterator[Event]:
+        """Select before redacting large unrelated receipts. No unfiltered event leaves this reader."""
+        yield from self._records(identity=(run_id, action_id))
+
+    def _records(self, *, metadata_only=False, identity=None) -> Iterator[Event]:
         with resource_lock('session', self.path):
             lines = self.path.read_text(encoding='utf-8').splitlines() if self.path.exists() else []
         for line in lines:
             if line.strip():
+                # Parse every record, including nonmatches. A malformed line may
+                # hide a previous dispatch and must still prevent a new action.
                 event = Event.from_line(line)
+                if metadata_only and event.type != 'session_meta':
+                    continue
+                if identity is not None and (event.data.get('run_id'), event.data.get('action_id')) != identity:
+                    continue
                 event.data = _redact_record(event.data)
                 yield event
 

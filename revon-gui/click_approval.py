@@ -7,7 +7,7 @@ from gui_theme import C, FONT_SMALL, pill_button
 
 
 POINTER_LABELS={'click':'单击','double_click':'双击','right_click':'右键单击',
-                'scroll_up':'向上滚动','scroll_down':'向下滚动'}
+                'scroll_up':'向上滚动','scroll_down':'向下滚动','move':'移动','drag':'拖动'}
 
 
 def describe(args):
@@ -22,7 +22,12 @@ def describe(args):
         return '确认按键', f"按键 {combo}" + (f' × {repeat}' if repeat>1 else ''), '确认按键'
     label=POINTER_LABELS.get(args.get('action','click'),'单击')
     if args.get('action','').startswith('scroll'): label+=f" {args.get('amount',3)} 格"
-    return f'确认视觉坐标{label}', f"{label} · 截图像素 ({args['x']}, {args['y']})", f'确认{label}'
+    summary = f"{label} · 截图像素 ({args['x']}, {args['y']})"
+    if args.get('action') == 'drag':
+        summary += f" → ({args['end_x']}, {args['end_y']})"
+    if args.get('track_radius'):
+        summary += f" · 允许终点纠偏 {args['track_radius']} 像素以内"
+    return f'确认视觉坐标{label}', summary, f'确认{label}'
 
 
 class ClickApprovals:

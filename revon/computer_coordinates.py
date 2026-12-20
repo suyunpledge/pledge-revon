@@ -1,5 +1,6 @@
 """Screenshot-bound pointer and keyboard input. No guessed desktop position or replay."""
 from collections import Counter
+from contextlib import ExitStack
 import json
 import uuid
 import weakref
@@ -14,7 +15,7 @@ CLICK_NAME = 'computer_click'
 TYPE_NAME = 'computer_type'
 KEY_NAME = 'computer_key'
 INPUT_NAMES = frozenset({CLICK_NAME,TYPE_NAME,KEY_NAME})
-POINTER_ACTIONS = ('click','double_click','right_click','scroll_up','scroll_down')
+POINTER_ACTIONS = ('click','double_click','right_click','scroll_up','scroll_down','move','drag')
 _STATE = ('target','width','height','rect','client_rect','dpi','client_sha256')
 # Keystrokes go to the focused control, not a pixel, and a blinking caret changes the
 # client hash between captures; the window identity and geometry must still match.
@@ -76,7 +77,7 @@ class VisualClickSession:
                 return {**frame, 'clickable':False}
             if frame['target'] != self.computer.driver.target_id:
                 raise ValueError('Screenshot belongs to a different window')
-            if not allow_input:
+            if not allow_input or frame.get('black_client'):
                 # A display ID correlates the preview without arming a pointer or keyboard action.
                 return {**frame, 'clickable': False, 'observation_id': uuid.uuid4().hex,
                         'coordinate_space': 'screenshot_pixels'}
@@ -124,21 +125,31 @@ class VisualClickSession:
         computer = self.computer
         stopped = self._stopped(ctx)
         action = args.get('action','click')
-        if (not {'observation_id','x','y','reason'} <= set(args) <= {'observation_id','x','y','reason','action','amount'} or
-                any(type(args.get(k)) is not int for k in ('x','y')) or not _reason_ok(args) or
+        coords = ('x','y','end_x','end_y') if action == 'drag' else ('x','y')
+        radius = args.get('track_radius', 0)
+        allowed = {*coords, 'observation_id', 'reason', 'action', 'amount', 'track_radius'}
+        if (not {'observation_id','reason'} <= set(args) <= allowed or
+                any(type(args.get(k)) is not int for k in coords) or not _reason_ok(args) or
                 action not in POINTER_ACTIONS or
+                type(radius) is not int or not 0 <= radius <= 40 or
+                'track_radius' in args and action not in ('click','move','drag') or
+                action == 'drag' and (args['x'],args['y']) == (args['end_x'],args['end_y']) or
                 'amount' in args and (not action.startswith('scroll') or type(args['amount']) is not int
                                       or not 1 <= args['amount'] <= 10)):
             return self.failure('invalid_arguments','Use an observation ID, integer screenshot pixels, a short reason '
-                                'and an optional action; amount (1-10) only with scroll_up/scroll_down')
+                                'and an optional action. Drag needs distinct end_x/end_y. track_radius 0-40 only '
+                                'for move, click or drag. amount (1-10) only with scroll_up/scroll_down')
+        motion = getattr(computer.driver, 'pointer_session', None) if action in ('click','move','drag') else None
+        if (action in ('move', 'drag') or radius) and not motion:
+            return self.failure('unsupported_target','This driver does not support pointer motion')
         if ctx.policy.mode in {Mode.READ_ONLY,Mode.PLAN}:
             return self.failure('policy_denied','This mode does not permit coordinate input')
         with computer._lock:
             before = self._consume(ctx.secret_scope, args['observation_id'])
             if before is None:
                 return self.failure('stale_observation','Capture or analyze this window again before clicking')
-            if not (0 <= args['x'] < before['width'] and 0 <= args['y'] < before['height']):
-                return self.failure('invalid_coordinates','Click is outside the screenshot')
+            if any(not 0 <= args[k] < before['width' if k.endswith('x') else 'height'] for k in coords):
+                return self.failure('invalid_coordinates','Pointer endpoint is outside the screenshot')
             if stopped(): return self.failure('cancelled','Click cancelled before preparation')
             if computer.clock()-before['captured_at'] > computer.ttl:
                 return self.failure('stale_observation','Screenshot has expired; capture again')
@@ -149,6 +160,8 @@ class VisualClickSession:
                 if frame.get('client_sha256') != before['client_sha256']:
                     return self.failure('stale_observation', 'Window content changed; capture again')
                 prepared = computer.driver.prepare_coordinate(frame,args['x'],args['y'])
+                end = (computer.driver.prepare_coordinate(frame,args['end_x'],args['end_y'])
+                       if action == 'drag' else None)
                 approved = approve is not None and approve(computer.driver.target_id,dict(args),frame,token)
                 if stopped(): return self.failure('cancelled','Click cancelled during approval')
                 if not approved:
@@ -156,10 +169,22 @@ class VisualClickSession:
             except Exception as exc:
                 if stopped(): return self.failure('cancelled','Click cancelled during preparation')
                 return self.failure('preparation_failed',str(exc))
-            with named_resource_lock('computer-input','desktop',cancelled=token):
-                return self._confirmed(before,args,ctx,prepared,stopped,token)
+            with named_resource_lock('computer-input','desktop',cancelled=token), ExitStack() as stack:
+                try:
+                    takeover, gesture = stack.enter_context(motion()) if motion else (None, None)
+                except (OSError, CoordinateNotStarted) as exc:
+                    return self.failure('preparation_failed', str(exc))
+                def interrupted():
+                    return stopped() or (takeover is not None and takeover.is_set())
 
-    def _confirmed(self,before,args,ctx,prepared,stopped,token):
+                result, after = self._confirmed(before,args,ctx,prepared,interrupted,token,end,gesture,stack)
+                if takeover is not None and takeover.is_set():
+                    computer.revoke()
+                    return self.failure('user_takeover', '用户已接管鼠标，本次前台授权已撤销。请勿重试，需用户重新选择窗口。',
+                                        result.meta.get('execution_state') != 'not_started')
+                return result, after
+
+    def _confirmed(self,before,args,ctx,prepared,stopped,token,end,gesture,stack):
         computer=self.computer
         try:
             if stopped(): return self.failure('cancelled','Click cancelled before activation')
@@ -173,6 +198,8 @@ class VisualClickSession:
                 return self.failure('stale_observation','Screenshot changed or expired during approval/activation')
             if computer.driver.prepare_coordinate(frame,args['x'],args['y'])!=prepared:
                 return self.failure('stale_observation','Native click target changed during approval')
+            if end and computer.driver.prepare_coordinate(frame,args['end_x'],args['end_y']) != end:
+                return self.failure('stale_observation','Drop target changed during approval')
         except Exception as exc:
             if stopped(): return self.failure('cancelled','Click cancelled before dispatch')
             return self.failure('preparation_failed',str(exc))
@@ -181,13 +208,22 @@ class VisualClickSession:
         computer._observations.clear()
         extra = {k:args[k] for k in ('action','amount') if k in args and args.get('action','click') != 'click'}
         try:
-            computer.driver.coordinate_click(prepared,frame,cancelled=token,**extra)
+            if gesture:
+                trace = gesture(prepared, frame, token=token, action=args.get('action','click'),
+                                end=end, radius=args.get('track_radius', 0))
+            else:
+                computer.driver.coordinate_click(prepared,frame,cancelled=token,**extra)
+                trace = None
         except CoordinateNotStarted as exc:
             if stopped(): return self.failure('cancelled','Click cancelled before dispatch')
             return self.failure('target_changed',str(exc))
         except Exception as exc:
             return self.failure('coordinate_outcome_unknown',str(exc),True)
-        return self._finish(before,ctx,stopped,token,'send_input')
+        stack.close()
+        result, after = self._finish(before,ctx,stopped,token,'send_input')
+        if trace:
+            result.meta['motion'] = trace
+        return result, after
 
     def _finish(self, before, ctx, stopped, token, dispatch):
         """Post-input screenshot is a fresh observation, so the next step can chain on it."""

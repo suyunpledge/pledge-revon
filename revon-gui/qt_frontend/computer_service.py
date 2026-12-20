@@ -158,7 +158,16 @@ class ComputerService:
             if (self.automatic_session is session and self.session is session and
                     self.input_mode == 'background' and self.host.profile == 'full'):
                 return True
-            return self.host.approve('向所选窗口输入', {'target': target, **args}, token)
+            title = '向所选窗口输入'
+            if 'x' in args and 'y' in args:
+                action = args.get('action', 'click')
+                title = {'click': '单击', 'move': '移动鼠标', 'drag': '拖动鼠标'}.get(action, title)
+                title += f" ({args['x']}, {args['y']})"
+                if action == 'drag':
+                    title += f" → ({args['end_x']}, {args['end_y']})"
+                if args.get('track_radius'):
+                    title += f" · 终点纠偏最多 {args['track_radius']} 像素"
+            return self.host.approve(title, {'target': target, **args}, token)
         lane = ComputerLane(session, rows=load_user_layer(self.host.home) if consent else [],
             selection=json.loads(values.get('model') or 'null') if consent else None,
             environment={**os.environ, **secret_store.env_for()} if consent else {}, consent=consent,
@@ -306,6 +315,10 @@ class ComputerService:
         result = lane.call(name, args)
         semantic = lane.background and name in {'computer_act', 'computer_observe'}
         with self._grant_lock:
+            if self.lane is lane and result.get('meta', {}).get('error_code') == 'user_takeover':
+                self.close()
+                self.host.pages.output('computer', result['error'], publish=publish)
+                return result
             if self.lane is not lane or lane.session.revoked.is_set():
                 if not result.get('ok'):
                     return result
