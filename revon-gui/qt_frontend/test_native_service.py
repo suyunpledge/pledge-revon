@@ -719,6 +719,45 @@ class NativeServiceTests(unittest.TestCase):
         result = next(row['result'] for kind, row in self.events if kind == 'call_result')
         self.assertEqual(result['meta'], {'error_code': 'cancelled', 'execution_state': 'not_started'})
 
+    def test_tracked_pointer_import_precedes_worker_and_blocking_pipe_read(self):
+        from types import SimpleNamespace
+        from . import service_host
+        grant = SimpleNamespace(grant_id='owned', revoked=threading.Event())
+        lane = SimpleNamespace(background=False, clicks=True, session=grant)
+        computer = SimpleNamespace(lane=lane)
+        order = []
+        self.host.profile = 'manual'
+        row = dict(command='call_tool', id='tracked', computerGrant='owned',
+                   name='computer_click', arguments={'action':'drag', 'track_radius':30})
+        def load(name):
+            order.append((name, threading.get_ident()))
+        def admit(*_, **kw):
+            order.append((kw['call_id'], threading.get_ident()))
+        with patch.object(self.host.pages, 'computer', computer), patch.object(sys, 'platform', 'win32'), \
+                patch.object(service_host, 'import_module', side_effect=load) as importer, \
+                patch.object(self.host, 'work', side_effect=admit):
+            for other in [dict(row, name='computer_act'), dict(row, computerGrant='old'),
+                          dict(row, arguments={}), dict(row, arguments={'track_radius':True}),
+                          dict(row, arguments={'track_radius':41})]:
+                self.host.command(other)
+            lane.background = True
+            self.host.command(row)
+            lane.background = False
+            grant.revoked.set()
+            self.host.command(row)
+            grant.revoked.clear()
+            importer.assert_not_called()
+            order.clear()
+            self.host.command(row)
+            self.assertEqual(order, [('cv2',threading.get_ident()), ('tracked',threading.get_ident())])
+            order.clear()
+            importer.side_effect = ImportError('missing vision runtime')
+            self.host.command(row)
+            self.assertFalse(order)
+            result = next(v['result'] for k,v in self.events if k=='call_result' and v['id']=='tracked')
+            self.assertFalse(result['ok'])
+            self.assertEqual(result['meta']['execution_state'], 'not_started')
+
     def test_manual_computer_capture_waits_for_host_approval(self):
         from revon.computer_use import ComputerSession
         from .computer_service import ComputerService

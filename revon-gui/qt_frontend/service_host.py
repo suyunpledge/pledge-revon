@@ -1,5 +1,6 @@
 """Private JSON service process. No UI toolkit, foreign window or message pump."""
 from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
 import argparse
 import json
 import os
@@ -223,6 +224,24 @@ class ServiceHost:
             opened.append(path)
         self.emit('opened', project=str(self.workspace), files=opened)
 
+    def _prepare_pointer_vision(self, row):
+        # In the frozen Windows host a worker's first NumPy import can wait
+        # indefinitely while this thread is reading the next pipe command.
+        # Load OpenCV (including NumPy) before starting a tracked gesture,
+        # outside the input lock and takeover hook. No cost on normal startup.
+        if sys.platform != 'win32' or row.get('name') != 'computer_click':
+            return
+        args = row.get('arguments')
+        if not isinstance(args, dict) or args.get('action', 'click') not in ('move', 'click', 'drag'):
+            return
+        radius = args.get('track_radius')
+        if type(radius) is not int or not 1 <= radius <= 40:
+            return
+        lane = getattr(self.pages.computer, 'lane', None)
+        if (lane and self.profile != 'sandbox' and lane.clicks and not lane.background
+                and row.get('computerGrant') == lane.session.grant_id and not lane.session.revoked.is_set()):
+            import_module('cv2')
+
     def command(self, row):
         command = row.get('command')
         if command == 'navigate':
@@ -285,6 +304,7 @@ class ServiceHost:
                         result['meta'] = {'execution_state': 'unknown' if possible_input else 'not_started'}
                     self.emit('call_result', id=row['id'], result=result)
             try:
+                self._prepare_pointer_vision(row)
                 self.work(invoke, call_id=row['id'])
             except Exception as exc:
                 self.emit('call_result', id=row['id'], result={'ok': False, 'error': str(redact(str(exc))),
