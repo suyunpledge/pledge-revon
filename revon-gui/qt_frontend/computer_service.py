@@ -315,8 +315,10 @@ class ComputerService:
         result = lane.call(name, args)
         semantic = lane.background and name in {'computer_act', 'computer_observe'}
         with self._grant_lock:
-            if self.lane is lane and result.get('meta', {}).get('error_code') == 'user_takeover':
+            if self.lane is lane and result.get('meta', {}).get('error_code') in {
+                    'user_takeover', 'human_verification_required'}:
                 self.close()
+                self.host.publish_tools()
                 self.host.pages.output('computer', result['error'], publish=publish)
                 return result
             if self.lane is not lane or lane.session.revoked.is_set():

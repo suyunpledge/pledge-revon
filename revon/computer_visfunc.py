@@ -1,7 +1,30 @@
 """Local VisFunc recognition for a single, already captured Windows client area."""
 from collections import Counter
 
-from ._vendor.visfunc import screen_text, ui_elements
+from ._vendor.visfunc import human_verification, screen_text, ui_elements
+
+
+class VerificationRequired(ValueError):
+    """A positive signal blocks the entire grant, including outstanding refs."""
+
+    def __init__(self):
+        super().__init__('检测到需要人工验证，已暂停该窗口的自动操作。请用户自行处理后重新选择并授权原窗口，'
+                         '重新观察结果，不要重放触发验证的操作。')
+
+
+def verification_prompt(state):
+    """Check labels only. Editable field contents never participate in matching."""
+    def labels():
+        for row in state['elements']:
+            kind = str(row.get('class', '')).casefold()
+            if kind == 'comboboxex32' or kind.startswith('richedit'):
+                continue
+            label = row.get('name')
+            if label is None and kind in ('button', 'static'):
+                label = row.get('text')
+            yield {'name': label, 'control_type': kind,
+                   'toggle_state': 'on' if row.get('checked') == 1 else 'off'}
+    return state.get('human_verification') is True or human_verification.from_controls(labels())
 
 
 def _label(item):
@@ -33,6 +56,9 @@ def inspect_window(driver, frame, request):
         if _inside(item['center_px'], client) and item['control_type'] not in ('window', 'title_bar'):
             # Do not send field values to the model, or use them as selectors.
             elements.append({k: v for k, v in item.items() if k != 'value'} if 'value' in item else item)
+
+    if human_verification.from_controls(elements):
+        return {'source': 'visfunc_uia', 'status': 'human_verification_required'}
 
     def describe(item):
         result = {'label': _label(item), 'role': item['control_type'], 'enabled': item['enabled']}
@@ -102,6 +128,8 @@ def inspect_window(driver, frame, request):
         result = screen_text.ScreenTextReader().read(bgr[dy:bottom-origin_y, dx:right-origin_x])
     except ImportError:
         return {'source': 'visfunc_ocr', 'status': 'unavailable'}
+    if human_verification.from_lines(result.get('lines')):
+        return {'source': 'visfunc_ocr', 'status': 'human_verification_required'}
     matches = screen_text.find_text(result, query, exact=True)
     unique = {tuple(hit['bbox_px']): hit for hit in matches}
     if len(unique) != 1:

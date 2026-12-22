@@ -12,6 +12,7 @@ import weakref
 from contextlib import contextmanager, nullcontext, ExitStack
 
 from .computer_effects import EXPECT_SCHEMA, Feedback, confirm_named, matches, predict, validate_expectation
+from .computer_visfunc import VerificationRequired, verification_prompt
 
 from .runtime_lock import named_resource_lock, cancellable_lock, LockCancelled
 from .tools import ToolResult, ToolSpec
@@ -100,6 +101,7 @@ class ComputerSession:
         self.grant_id = uuid.uuid4().hex
         self._lock = threading.RLock()
         self._revoked = threading.Event()
+        self._verification_pending = False
         self._capture_worker = driver.bind_capture() if hasattr(type(driver), 'bind_capture') else None
         self._observations = weakref.WeakKeyDictionary()
         # Private to this grant. Never serialize per-field digests into an observation.
@@ -135,17 +137,34 @@ class ComputerSession:
             return self.driver.background_controls()
         return nullcontext((self.driver.observe(), self.driver.act))
 
+    def check_verification(self, *, state=None, frame=None):
+        """Called under the grant lock. Only a fresh user grant can resume input."""
+        if (self._verification_pending
+                or state is not None and verification_prompt(state)
+                or frame is not None and (frame.get('local') or {}).get('status') == 'human_verification_required'):
+            self._verification_pending = True
+            self._observations.clear()
+            self._value_witnesses.clear()
+            self.visual.observations.clear()
+            raise VerificationRequired()
+
+    def verification_failure(self, *, dispatched=False):
+        return self._failure('human_verification_required', str(VerificationRequired()), unknown=dispatched)
+
     def _capture(self, scope, background=False, *, expected_value=None):
+        self.check_verification()
         if background:
             with self.driver.background_controls() as (snapshot, _):
                 state = dict(snapshot)
                 digests = state.pop('_value_digests', {})
+                self.check_verification(state=state)
                 if expected_value is not None:
                     ref, value = expected_value
                     if digests.get(ref) != hashlib.sha256(value.encode('utf-8', 'surrogatepass')).hexdigest():
                         raise ValueError('最新观察未能确认同一控件的文本，请重新核对。')
         else:
             state = self.driver.observe()
+            self.check_verification(state=state)
         # Capture only JSON contracts; never silently stringify native handles.
         state = json.loads(json.dumps(state, allow_nan=False))
         if (not isinstance(state, dict) or not isinstance(state.get('elements'), list)
@@ -259,6 +278,8 @@ class ComputerSession:
                 if token.is_set():
                     raise LockCancelled('Computer observation cancelled')
                 return ToolResult(True, receipt, meta={'execution_state': 'completed'})
+            except VerificationRequired:
+                return self.verification_failure()
             except Exception as exc:
                 self._observations.pop(ctx.secret_scope, None)
                 if token.is_set():
@@ -272,7 +293,10 @@ class ComputerSession:
             with self.operation(ctx.cancellation) as token, ExitStack() as events:
                 if trace:
                     trace.next('validate')
+                self.check_verification()
                 result = self._act(args, ctx, background, approve, token, trace, events)
+        except VerificationRequired:
+            result = self.verification_failure()
         except LockCancelled as exc:
             result = self._failure('cancelled', str(exc))
         return trace.finish(result) if trace else result
@@ -336,6 +360,7 @@ class ComputerSession:
                     trace.next('revalidate')
                 expected_value = None
                 with self._snapshot(background) as (current, dispatch):
+                    self.check_verification(state=current)
                     if background and (witness is None or witness[0] != before['observation_id']
                                        or current.get('_value_digests', {}) != witness[1]):
                         return self._failure('stale_observation', '输入框内容已变化，请重新观察。')
@@ -397,6 +422,14 @@ class ComputerSession:
                         trace.details['confirm_gap_ms'] = feedback.confirm_gap_ms
                 else:
                     after = read_after()
+                    if (background and dispatched and readback == 'dispatched_with_post_observation'
+                            and after['revision'] == before['revision']):
+                        # UIA Invoke can return before the application delivers its
+                        # click. An unchanged tree may still be missing a handoff.
+                        # Wait only on this path, then re-read once, never re-invoke.
+                        trace.next('settle_invoke')
+                        feedback.wait(.16, quiet=True)
+                        after = read_after()
                 if token.is_set():
                     raise LockCancelled('Computer action cancelled')
                 verification = 'post_observation'
@@ -436,6 +469,8 @@ class ComputerSession:
                 if token.is_set():
                     raise LockCancelled('Computer action cancelled')
                 return ToolResult(True, receipt, meta=meta)
+            except VerificationRequired:
+                return self.verification_failure(dispatched=dispatched)
             except Exception as exc:
                 self._observations.pop(ctx.secret_scope, None)
                 if not dispatched:
@@ -456,6 +491,10 @@ def register_computer_tools(registry, *, background=False, approve=None):
     def observe(args, ctx):
         offset = args.get('offset', 0)
         observation_id = args.get('observation_id')
+        # Step may put the empty argument object in the optional ID field.
+        # Only a first-page read can use this placeholder, never an action.
+        if background and offset == 0 and observation_id == '{}':
+            observation_id = ''
         if (set(args) - ({'offset', 'observation_id'} if background else set())
                 or type(offset) is not int or not 0 <= offset < 256
                 or 'observation_id' in args and (not isinstance(observation_id, str)
@@ -466,12 +505,12 @@ def register_computer_tools(registry, *, background=False, approve=None):
         return ctx.extras['computer'].act(args, ctx, background=background, approve=approve)
     registry.register(ToolSpec('computer_observe',
         'List actionable accessibility controls in the selected background window, with fresh single-use refs. '
-        'Start with {}. For the next page pass next_offset as offset and the same observation_id. Use computer_act only for actions listed on a current ref.' if background else
+        'Omit both arguments for a fresh observation. For the next page pass next_offset as offset and the same observation_id. Use computer_act only for actions listed on a current ref.' if background else
         'List classic native controls (buttons, text boxes) of the host-selected window with fresh refs. '
         'For Qt or other custom windows, use computer_screenshot with list_controls=true or target when available.',
         observe, schema={'type': 'object', 'properties': {
             'offset': {'type': 'integer', 'minimum': 0, 'maximum': 255},
-            'observation_id': {'type': 'string', 'description': 'ID from the preceding page, for nonzero offset'}} if background else {},
+            'observation_id': {'type': 'string', 'description': 'Omit for the first page. Copy the preceding ID only with a positive offset.'}} if background else {},
             'additionalProperties': False}),
         trusted=True, effect=ToolEffect.READ, requires=('computer',))
     registry.register(ToolSpec('computer_act', 'One approved action on the selected control using a current observation/ref. '

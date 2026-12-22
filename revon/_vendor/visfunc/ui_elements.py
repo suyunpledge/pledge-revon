@@ -239,6 +239,66 @@ def window_title(hwnd: int) -> str:
     return buffer.value
 
 
+def window_process_name(hwnd: int) -> str:
+    """Return only the executable name for the selected HWND, never its path."""
+    _require_windows()
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    pid = w.DWORD()
+    user = c.WinDLL('user32', use_last_error=True)
+    user.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
+    if not user.GetWindowThreadProcessId(hwnd, c.byref(pid)):
+        raise OSError('Cannot read selected window owner')
+    return process_name(pid.value)
+
+
+def process_name(pid: int) -> str:
+    _require_windows()
+    import ctypes as c
+    from ctypes import wintypes as w
+    import os
+
+    kernel = c.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD)]
+    process = kernel.OpenProcess(0x1000, False, pid)
+    if not process:
+        raise OSError('Cannot inspect process')
+    try:
+        path = c.create_unicode_buffer(32768)
+        size = w.DWORD(len(path))
+        if not kernel.QueryFullProcessImageNameW(process, 0, path, c.byref(size)):
+            raise OSError('Cannot read process name')
+        return os.path.basename(path.value).casefold()
+    finally:
+        kernel.CloseHandle(process)
+
+
+def desktop_state() -> str:
+    """VisFunc desktop gate with pointer-sized Windows handles."""
+    if sys.platform != "win32":
+        return "interactive"
+    import ctypes
+    from ctypes import wintypes
+
+    kernel, user = ctypes.windll.kernel32, ctypes.windll.user32
+    session = wintypes.DWORD()
+    if not kernel.ProcessIdToSessionId(kernel.GetCurrentProcessId(), ctypes.byref(session)):
+        return "unknown"
+    if session.value == 0:
+        return "service"
+    user.OpenInputDesktop.restype = wintypes.HANDLE
+    user.CloseDesktop.argtypes = [wintypes.HANDLE]
+    desktop = user.OpenInputDesktop(0, False, 0x0100)  # DESKTOP_SWITCHDESKTOP
+    if not desktop:
+        return "locked"
+    user.CloseDesktop(desktop)
+    return "interactive"
+
+
 def _window(client: _Client, title: str | None, hwnd: int | None) -> Any:
     import ctypes
 
@@ -481,6 +541,8 @@ def perform(
     text: str | None = None,
     control_type: str | None = None,
     element_ref: str | None = None,
+    before_click=None,
+    before_action=None,
 ) -> dict:
     """Act on the best element matching `query` through UI Automation patterns.
 
@@ -502,7 +564,10 @@ def perform(
         item = _describe(element)
         if item is not None:
             pairs.append((item, element))
-    target = _action_target([item for item, _ in pairs], query, action, control_type, element_ref)
+    items = [item for item, _ in pairs]
+    if before_action is not None:
+        before_action(items)
+    target = _action_target(items, query, action, control_type, element_ref)
     title_before_action = window.CurrentName or ""
     element = next(el for item, el in pairs if item is target)
     uia = client.uia
@@ -533,6 +598,8 @@ def perform(
         ):
             handle = pattern(name, interface)
             if handle is not None:
+                if before_click is not None:
+                    before_click(target)
                 call(handle)
                 done = name
                 break
@@ -554,6 +621,10 @@ def perform(
     }
 
 
+class ClickTargetChanged(ValueError):
+    """The requested screen target could not be verified before posting input."""
+
+
 def post_click(root: int, x: int, y: int) -> dict:
     """Click at screen point (x, y) inside window `root` by posting mouse messages.
 
@@ -569,11 +640,12 @@ def post_click(root: int, x: int, y: int) -> dict:
     user32.WindowFromPoint.argtypes = [wintypes.POINT]
     user32.WindowFromPoint.restype = wintypes.HWND
     user32.GetAncestor.restype = wintypes.HWND
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
     rect = wintypes.RECT()
     user32.GetWindowRect(root, ctypes.byref(rect))
     if not (rect.left <= x < rect.right and rect.top <= y < rect.bottom):
         bounds = [rect.left, rect.top, rect.right, rect.bottom]
-        raise ValueError(f"point ({x}, {y}) is outside the window {bounds}")
+        raise ClickTargetChanged(f"point ({x}, {y}) is outside the window {bounds}")
     point = wintypes.POINT(x, y)
     target = user32.WindowFromPoint(point)
     owner = wintypes.DWORD()
@@ -581,7 +653,11 @@ def post_click(root: int, x: int, y: int) -> dict:
     user32.GetWindowThreadProcessId(target, ctypes.byref(owner))
     user32.GetWindowThreadProcessId(root, ctypes.byref(mine))
     if not target or owner.value != mine.value:
-        raise ValueError(f"point ({x}, {y}) is covered by another application's window")
+        raise ClickTargetChanged(f"point ({x}, {y}) is covered by another application's window")
+    if user32.GetAncestor(target, 2) != root:  # GA_ROOT; an owned popup is a different window.
+        raise ClickTargetChanged(
+            f"point ({x}, {y}) is covered by another window of the same application"
+        )
     local = wintypes.POINT(x, y)
     if not user32.ScreenToClient(target, ctypes.byref(local)):
         raise OSError("could not map the screen point into the target window")

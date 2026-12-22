@@ -587,6 +587,32 @@ class NativeServiceTests(unittest.TestCase):
                 service.call('computer_observe', {}, grant=grant)
             driver.return_value.observe.assert_not_called()
 
+    def test_human_verification_withdraws_grant_and_clears_pending_controls(self):
+        from contextlib import contextmanager
+        from .computer_service import ComputerService
+
+        class Driver:
+            target_id = 'fixture:manual-check'
+            @contextmanager
+            def background_controls(self):
+                yield {'elements': [{'ref':'uia:1', 'class':'checkbox', 'name':'请完成人机验证',
+                                     'actions':['click']}]}, None
+
+        service = self.host.pages.computer = ComputerService(self.host)
+        self.host.profile = 'full'
+        service.windows = [{'window': 1, 'process_id': 2, 'title': 'Selected'}]
+        with patch('qt_frontend.computer_service.WindowsControlDriver', return_value=Driver()):
+            service.action('bind', {'id': '1'})
+        grant = service.session
+        result = service.call('computer_observe', {}, grant=grant.grant_id)
+        self.assertEqual(result['meta']['error_code'], 'human_verification_required')
+        self.assertTrue(grant.revoked.is_set())
+        self.assertIsNone(service.controls)
+        self.assertIsNone(service.lane)
+        self.assertIsNone(service.automatic_session)
+        with self.assertRaises(PermissionError):
+            service.call('computer_observe', {}, grant=grant.grant_id)
+
     def test_background_actions_and_continuous_approval_belong_to_one_window_grant(self):
         from contextlib import contextmanager
         from revon.computer_use import ComputerSession

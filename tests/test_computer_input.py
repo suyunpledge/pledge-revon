@@ -54,6 +54,19 @@ class LaneCase(unittest.TestCase):
 
 
 class KeyboardSessionTests(LaneCase):
+    def test_verification_detected_during_approval_cannot_arm_keyboard_or_retry(self):
+        lane = self.lane()
+        shot = self.shot(lane)
+        self.driver.observed_screenshot = Mock(return_value={
+            **self.driver.screenshot(), 'local': {'status': 'human_verification_required'}})
+        for _ in range(2):
+            result = lane.call('computer_type', dict(observation_id=shot, text='test', reason='editor'))
+            self.assertFalse(result['ok'])
+            self.assertEqual(result['meta']['error_code'], 'human_verification_required')
+        self.assertFalse(self.driver.keys)
+        self.assertFalse(self.computer.visual.observations)
+        self.assertEqual(self.approve.call_count, 1)
+
     def test_screenshot_pins_known_native_keyboard_focus_privately_until_dispatch(self):
         self.driver.keyboard_target = Mock(return_value=(12, 0))
         self.driver.keyboard_input = Mock()

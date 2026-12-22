@@ -25,6 +25,7 @@ Edge 窗口完全被遮挡时，网页可能已接收文本，但辅助功能树
 - Agent 调用 `computer_screenshot({})` 可取得控件名称、角色和勾选状态。调用 `computer_screenshot({"target":"保存","role":"button"})` 限定控件类型；省略 `role` 可同时查找自绘文字。遇到同名控件时可用返回的自动化 ID 缩小范围。
 - 唯一匹配且可用时返回当前截图的 `point` 和 `observation_id`。重名、禁用或 OCR 置信度低时返回对应状态。实际点击、输入和按键沿用窗口授权和逐次确认。操作后的截图附带新控件状态，可直接核对复选框等变化。
 - 识别模块直接集成自本机 VisFunc 项目的 `svsg/recognition/ui_elements.py`、`screen_text.py`。窗口截图和识别在有超时、可取消的本地进程内完成。只有显式启用云端视觉并调用 `computer_vision` 才会向视觉模型发送截图。
+- 当已读取的控件或 OCR 文字出现人工验证提示时，Revon 停止该窗口的操作并撤销授权。请自行处理后重新选择原窗口、核对页面与提交结果。不要直接重发上一条操作。详见[VisFunc 兼容说明](visfunc-compatibility.md)。
 
 在「电脑操作」里刷新并选择窗口。手动批准或完全访问模式下，Work 对话可以立即调用 `computer_observe` 读取这个窗口的标准控件。要操作其中一个按钮或输入框，把观察结果的 `observation_id` 和该控件的 `ref` 分别作为 `computer_screenshot` 的 `observation_id`、`control_ref`。它会返回一张新截图的 ID 及原图像素落点 `point.x`、`point.y`。这一步只在本机执行。自绘界面也可以在获得授权后使用 `computer_vision` 定位。
 

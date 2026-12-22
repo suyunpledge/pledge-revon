@@ -144,21 +144,11 @@ def list_windows(*, exclude_pid=None):
 def is_edge_process(pid):
     if os.name != 'nt':
         return False
-    kernel = c.WinDLL('kernel32', use_last_error=True)
-    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
-    kernel.OpenProcess.restype = w.HANDLE
-    kernel.CloseHandle.argtypes = [w.HANDLE]
-    kernel.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD)]
-    process = kernel.OpenProcess(0x1000, False, pid)
-    if not process:
-        return False
+    from ._vendor.visfunc.ui_elements import process_name
     try:
-        path = c.create_unicode_buffer(32768)
-        size = w.DWORD(len(path))
-        return bool(kernel.QueryFullProcessImageNameW(process, 0, path, c.byref(size))
-                    and os.path.basename(path.value).lower() == 'msedge.exe')
-    finally:
-        kernel.CloseHandle(process)
+        return process_name(pid) == 'msedge.exe'
+    except OSError:
+        return False
 
 
 class WindowsControlDriver:
@@ -440,6 +430,9 @@ class WindowsControlDriver:
         self._validate_identity()
 
     def _validate_identity(self):
+        from ._vendor.visfunc.ui_elements import desktop_state
+        if desktop_state() != 'interactive':
+            raise PermissionError('无法访问交互桌面。请解锁或离开安全桌面后重新观察。')
         owner = w.DWORD()
         if not self.u.IsWindow(self.window):
             raise ValueError('Selected window no longer exists')

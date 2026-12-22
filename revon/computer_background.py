@@ -6,6 +6,7 @@ import json
 import time
 
 from ._vendor.visfunc.ui_elements import CONTROL_TYPES
+from ._vendor.visfunc.human_verification import from_controls
 
 
 # Some Qt providers expose a writable ValuePattern on ordinary command buttons.
@@ -175,6 +176,19 @@ def _control_tree(window, client, uia, condition, cache):
     return [found.GetElement(index) for index in range(min(found.Length, 257))]
 
 
+def _edge_prompt(document, client, uia, public):
+    """Static prompts have no action pattern. Do not mix them into the 256 action slots."""
+    condition = client.CreateAndCondition(public, client.CreateAndCondition(
+        client.CreatePropertyCondition(uia.UIA_ControlTypePropertyId, uia.UIA_TextControlTypeId),
+        client.CreatePropertyCondition(uia.UIA_IsOffscreenPropertyId, False)))
+    request = client.CreateCacheRequest()
+    request.TreeScope = uia.TreeScope_Element
+    request.AddProperty(uia.UIA_NamePropertyId)
+    labels = document.FindAllBuildCache(uia.TreeScope_Descendants, condition, request)
+    return from_controls({'name': labels.GetElement(i).CachedName}
+                         for i in range(min(labels.Length, 512)))
+
+
 def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
     import comtypes.client
     uia = _automation_types()
@@ -280,6 +294,8 @@ def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
         if edge_page:
             # Building a large tree may outlive the active tab. Do not publish a
             # tree for a document that ceased being selected during enumeration.
+            if _edge_prompt(window, client, uia, public_controls):
+                state['human_verification'] = True
             check_document()
             state['document_ref'] = document_id
 
@@ -294,6 +310,9 @@ def _snapshot(hwnd, pid, edge_page=False, verify_document=None):
             handle = raw.QueryInterface(getattr(uia, 'IUIAutomation' + pattern + 'Pattern'))
 
             def start_input():
+                from ._vendor.visfunc.ui_elements import desktop_state
+                if desktop_state() != 'interactive':
+                    raise PermissionError('交互桌面不可用，已停止后台输入。')
                 if edge_page:
                     check_document()
                 if (element.CurrentProcessId != pid or element.CurrentIsPassword

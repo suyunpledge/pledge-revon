@@ -43,6 +43,7 @@ TOOL_LABELS = {
     '7zip_extract': '7-Zip 解压', 'comfyui_run': 'ComfyUI',
     'generate_image': '生成图片', 'generate_video': '生成视频',
     'inspect_image_layout': '核验原图布局',
+    'inspect_image_space': '分析单图纵深与遮挡',
     'verify_selection_pixels': '逐像素复核选区外', 'file_fingerprint': '核对文件 SHA-256',
     'remove_extra_image_object': '局部移除多余物体',
     'restore_selection_pixel': '从原图恢复指定像素',
@@ -172,6 +173,21 @@ def tool_schemas(gateway, local):
         if isinstance(name, str) and name:
             rows[name] = row
     return [rows[name] for name in sorted(rows)]
+
+
+def _bound_window_tool(local, name):
+    target = local.get(name, (None, None))[1]
+    return (name.startswith('computer_') and isinstance(target, tuple) and len(target) == 3
+            and target[:2] == ('service', name) and bool(target[2]))
+
+
+def _window_context(local, offered):
+    names = {row['function']['name'] for row in offered or ()}
+    if not all(n in names and _bound_window_tool(local, n) for n in ('computer_observe', 'computer_act')):
+        return ''
+    return ('用户已绑定桌面窗口的后台控件通道。操作该窗口或其中的表单时，先用 computer_observe 读取控件，'
+            '再用 computer_act 操作本次返回的控件。无需连接浏览器或使用前台输入。'
+            '如需人工验证则立即停下，不能重试或改用其他通道。')
 
 
 def receipt_outcome(result):
@@ -457,6 +473,14 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
     def model_tools():
         restricted = bool(checks and checks.get('pixel_request'))
         defaults = acceptance.observation_defaults(checks)
+        # The 2D object detector cannot verify occlusion and may load a large
+        # local VLM. Keep it for mixed tasks and existing edit checks.
+        from .work_png import depth_only
+        latest = next((m for m in reversed(messages) if m.role == 'user'), None)
+        spatial = (not chat_mode and latest and depth_only(latest)
+                   and not (checks and (checks.get('edit') or checks.get('editing')))
+                   and mcp_tools.get('keystone_inspect_image_space', (None, None))[1] == ('visual', 'inspect_image_space')
+                   and any(t['function']['name'] == 'keystone_inspect_image_space' for t in tools or ()))
         offered = []
         for row in tools or ():
             fn = row['function']
@@ -465,6 +489,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                 offered.append(row)
                 continue
             visual = mcp_tools.get(name, (None, None))[1] == ('visual', name.removeprefix('keystone_'))
+            if spatial and visual and name == acceptance.LAYOUT:
+                continue
             if checks and checks.get('observe_only') and mcp_tools.get(name, (None, None))[1] not in acceptance.READ_ONLY_OBSERVERS:
                 continue
             if restricted and (not visual or name not in {acceptance.RESTORE, acceptance.PIXELS, acceptance.LAYOUT, acceptance.DIGEST}):
@@ -769,6 +795,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         tool_context = STEP_WORK_CONTEXT if stable_work else TOOL_CONTEXT
         context = '\n'.join(part for part in (system_context, '' if stable_work else role_context,
                             guidance, tool_context if tools else '',
+                            _window_context(mcp_tools, offered_tools) if not chat_mode else '',
                             MEDIA_CONTEXT if media_available else '',
                             decisions.GUIDANCE if on_question is not None and tools_enabled else '',
                             TODO_GUIDANCE if on_todos and tools and not stable_work else '',
@@ -788,7 +815,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                 verify_hint = '本轮尚无恢复回执。可使用已保存的差异点完成用户要求的修复。'
                 continue
             if (checks and not verify_hint and not checks.get('edit') and turn + 1 < max_turns
-                    and (checks['editing'] or any(r['kind'] == 'other' for r in checks['requirements']))):
+                    and (checks['editing'] or any(r['kind'] == 'other' and not (
+                        checks.get('observe_only') and acceptance.read_only_clause(r)) for r in checks['requirements']))):
                 verify_at = len(execution_messages())
                 verify_hint = ('交付前还没有相应工具证据。请使用已授权工具核验以下用户条件；'
                                '若无法核验，请说明原因。不得重复已提交的修改。\n'
@@ -864,6 +892,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
             continue
         stopped, switch_reason = None, ''
         image_review = ''
+        handoff = ''
         office_followup = False
         for call_index, call in enumerate(calls):
             name = call['function']['name']
@@ -880,14 +909,14 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                         'meta': {'execution_state': 'not_started'}}
             if cancel.is_set():
                 stopped = GenerationCancelled('已停止工具调用')
-            if not stopped and not image_review and name == UPDATE_TODOS and name in available and on_todos:
+            if not stopped and not image_review and not handoff and name == UPDATE_TODOS and name in available and on_todos:
                 result_update = todos.update(arguments)
                 if result_update.ok:
                     on_todos(result_update.meta['todos'])
                 messages.append(ChatMessage('tool', json.dumps({'ok': result_update.ok,
                     'content': result_update.content or result_update.error}, ensure_ascii=False), tool_call_id=call['id']))
                 continue
-            if stopped is None and not image_review:
+            if stopped is None and not image_review and not handoff:
                 stage('permission', '正在检查权限 · ' + tool_label(name))
                 try:
                     if not tools_enabled:
@@ -1032,7 +1061,15 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                 receipt(name, response)
             if progress is not None:
                 stage('result', tool_label(name) + ' · ' + receipt_outcome(response))
-            if name == acceptance.RESTORE and checks and checks.get('pixel_request') and not image_review:
+            if handoff:
+                continue  # Journal each remaining call as unexecuted, without issuing another action.
+            if (_bound_window_tool(mcp_tools, name) and not response.get('ok')
+                    and response.get('meta', {}).get('error_code') == 'human_verification_required'):
+                handoff = ('检测到人工验证，已停止操作并撤销该窗口授权。请自行完成验证，重新选择原窗口后再继续。'
+                           '请先核对页面状态，避免重复提交。')
+                if response['meta'].get('execution_state') == 'unknown':
+                    handoff += '上一步已发出，结果尚未确认。'
+            elif name == acceptance.RESTORE and checks and checks.get('pixel_request') and not image_review:
                 image_review = response.get('content') or response.get('error') or '未取得像素恢复回执。'
                 if not response.get('ok'):
                     checks['pixel_error'] = image_review
@@ -1056,6 +1093,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
         next_round()
         if stopped is not None:
             raise stopped
+        if handoff:
+            return CompletionResult(handoff)
         halt = resolve_office()
         if halt:
             return halt

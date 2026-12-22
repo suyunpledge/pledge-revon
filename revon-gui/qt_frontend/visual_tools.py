@@ -51,6 +51,18 @@ def tools(provider, *, chat=False):
                  'mask': {'type': 'string', 'description': 'Saved .selection.png path. Omit for the original '
                           'corrected filename; for a renamed copy use the original correction’s mask_path.'}},
                 'source', 'target'))
+        catalog['inspect_image_space'] = (
+            'Local VisFunc estimates of relative depth and occlusion in one photo. 单图空间、前后、纵深和遮挡。'
+            'First call with path ONLY. Get sampled point IDs and original pixel coordinates. Then pass the same path, '
+            'scene_id and queries. Points are not object identities. Use inspect_image_layout for counts or left/right. '
+            'Never infer metres, click positions or a certain answer from weak evidence.',
+            obj({'path': {'type': 'string', 'description': 'Work PNG attachment ref, workspace PNG/JPEG/WebP or '
+                          'VisFunc monocular/1 JSON (planes/1 reads its base scene only).'},
+                 'scene_id': {'type': 'string', 'description': 'Copy from the overview when querying point IDs.'},
+                 'queries': {'type': 'array', 'maxItems': 6, 'items': {'type': 'string', 'maxLength': 72},
+                             'description': 'Exact strings only. For a boundary pair (a,b) query front:a:b for depth '
+                             'and cover:a:b for occlusion. Replace a,b with the returned numeric IDs. '
+                             'Also accepts point:a and near:anchor:a:b. No labels or explanatory text.'}}, 'path'))
         catalog['inspect_image_layout'] = (
             'Observe objects, colors, counts and positions in an existing workspace image or uploaded Work PNG using local VisFunc. '
             'For open questions, omit target counts and read the observed boxes and colors. '
@@ -130,7 +142,7 @@ def pdf_text(path, number, workspace):
     return {'ok': True, 'content': redact(content[:16000]), 'meta': {'page': number, 'pages': count, 'truncated': len(content) > 16000}}
 
 
-def call(target, args, workspace, folder, cancel, *, chat=False, uploads=None):
+def call(target, args, workspace, folder, cancel, *, chat=False, uploads=None, scene_reader=None):
     key = target[1]
     try:
         if cancel.is_set():
@@ -139,10 +151,17 @@ def call(target, args, workspace, folder, cancel, *, chat=False, uploads=None):
         if type(page) is not int or page < 1:
             raise ValueError('页码从 1 开始。')
         if key == 'view_image':
+            from .work_png import REFERENCE as PNG_REFERENCE, snapshot_path
             reference = args.get('path', '')
             if not isinstance(reference, str):
                 raise ValueError('请提供图片路径。')
-            if REFERENCE.fullmatch(reference):
+            snapshot = PNG_REFERENCE.fullmatch(reference)
+            if snapshot:
+                if chat or reference not in (uploads or {}):
+                    raise ValueError('只能查看当前 Work 对话中已发送的 PNG 附件。')
+                path = snapshot_path(folder, reference)
+                root = folder
+            elif REFERENCE.fullmatch(reference):
                 path = attachment_path(folder, reference)
                 root = folder
             elif chat:
@@ -150,7 +169,7 @@ def call(target, args, workspace, folder, cancel, *, chat=False, uploads=None):
             else:
                 path = workspace_path(workspace, reference)
                 root = workspace
-            image = image_data(path, root=root)
+            image = image_data(path, root=root, expected_sha256=snapshot[1] if snapshot else None)
             return {'ok': True, 'content': '图片已提供给模型。', '_visual_observation': image}
         if chat:
             raise ValueError('请进入 Work 后读取办公文件。')
@@ -168,6 +187,9 @@ def call(target, args, workspace, folder, cancel, *, chat=False, uploads=None):
         if key == 'remove_extra_image_object':
             from .image_removal import remove_extra
             return remove_extra(workspace, args, cancel)
+        if key == 'inspect_image_space':
+            from .image_space import SceneReader
+            return (scene_reader or SceneReader()).inspect(workspace, folder, uploads, args, cancel)
         if key == 'inspect_image_layout':
             from .object_layout import inspect_existing
             from .work_png import REFERENCE as PNG_REFERENCE, snapshot_path

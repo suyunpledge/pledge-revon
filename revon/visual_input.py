@@ -1,5 +1,6 @@
 """Small, in-memory image observations for routes with explicit vision support."""
 import base64
+from hashlib import sha256
 from pathlib import Path
 import struct
 import zlib
@@ -43,9 +44,11 @@ def image_path(root, reference):
     return path
 
 
-def image_data(path, *, root=None):
+def image_data(path, *, root=None, expected_sha256=None):
     """Strip PNG ancillary text and JPEG application metadata before transport."""
     raw = read_public_bytes(path, limit=MAX_BYTES, root=root)
+    if expected_sha256 is not None and sha256(raw).hexdigest() != expected_sha256:
+        raise ValueError('上传的图片快照已改变，请重新添加。')
     if path.suffix.lower() == '.png' and raw.startswith(b'\x89PNG\r\n\x1a\n'):
         data = bytearray(raw[:8])
         offset = 8

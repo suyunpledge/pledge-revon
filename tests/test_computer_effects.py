@@ -90,6 +90,60 @@ class EffectsTests(unittest.TestCase):
     def act(self):
         return self.lane.call('computer_act', self.args)
 
+    def test_step_empty_id_placeholder_is_only_a_fresh_read(self):
+        initial = self.lane.call('computer_observe', {'observation_id': '{}'})
+        self.assertTrue(initial['ok'], initial)
+        self.assertTrue(json.loads(initial['content'])['observation_id'])
+        self.assertFalse(self.lane.call('computer_observe', {'offset': 1, 'observation_id': '{}'})['ok'])
+        self.assertFalse(self.lane.call('computer_act', {'observation_id':'{}', 'ref':'c', 'action':'click'})['ok'])
+        self.assertEqual(self.driver.ops, [])
+
+    def test_delayed_prompt_is_read_after_unchanged_invoke_without_a_second_click(self):
+        from unittest.mock import patch
+        snapshot = self.driver.background_controls
+        self.driver.no_effect = True
+        appeared = threading.Event()
+
+        @contextmanager
+        def controls():
+            with snapshot() as (state, dispatch):
+                if appeared.is_set():
+                    state['elements'][1]['name'] = '请完成人机验证'
+                yield state, dispatch
+
+        self.driver.background_controls = controls
+        args = dict(observation_id=self.args['observation_id'], ref='c', action='click')
+        with patch('revon.computer_effects.Feedback.wait', side_effect=lambda *a, **kw: appeared.set()) as wait:
+            result = self.lane.call('computer_act', args)
+        wait.assert_called_once()
+        self.assertEqual(result['meta']['error_code'], 'human_verification_required')
+        self.assertEqual(result['meta']['execution_state'], 'unknown')
+        self.assertEqual(self.driver.ops, ['c'])
+
+    def test_handoff_after_first_effect_stops_sequence_and_rejects_stale_replay(self):
+        snapshot = self.driver.background_controls
+
+        @contextmanager
+        def controls():
+            with snapshot() as (state, dispatch):
+                if self.driver.ops:
+                    state['elements'][1]['name'] = '请完成人机验证'
+                yield state, dispatch
+
+        self.driver.background_controls = controls
+        result = self.act()
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['meta']['error_code'], 'human_verification_required')
+        self.assertEqual(result['meta']['execution_state'], 'unknown')
+        self.driver.background_controls = snapshot
+        self.assertFalse(self.act()['ok'])
+        self.assertFalse(self.lane.call('computer_observe', {})['ok'])
+        self.assertEqual(self.driver.ops, ['a'])
+        self.assertEqual(self.decisions, ['a'])
+        # No automatic resume on disappearing prompts. A fresh grant is independent.
+        fresh = ComputerSession(self.driver)
+        self.assertTrue(fresh.observe(self.lane.ctx.tool_context(), background=True).ok)
+
     def test_verified_steps_use_fresh_refs_and_no_cloud_frames(self):
         actions = next(t['function'] for t in self.lane.schemas() if t['function']['name']=='computer_act')
         self.assertIn('then', actions['parameters']['properties'])

@@ -22,6 +22,39 @@ from revon.secrets import SecretScope
 
 
 class RecognitionTests(unittest.TestCase):
+    def test_manual_prompt_preempts_matching_control_and_ocr_target(self):
+        from types import SimpleNamespace
+        driver = SimpleNamespace(window=42, process_id=5)
+        frame = dict(rect=[0, 0, 90, 90], client_rect=[0, 0, 90, 90], png=b'fixture')
+        controls = [dict(name=text, control_type='text', center_px=[20, 20])
+                    for text in ['請完成', '人機驗證', 'ok']]
+        tree = dict(window=dict(window_id=42, process_id=5), elements=controls, truncated=False)
+        with patch.object(computer_visfunc.ui_elements, 'list_elements', return_value=tree):
+            found = computer_visfunc.inspect_window(driver, frame, {'target':'ok'})
+            self.assertEqual(found, {'source':'visfunc_uia', 'status':'human_verification_required'})
+            tree['elements'] = []
+            with patch.object(computer_visfunc.screen_text, 'load_bgr'), patch.object(
+                    computer_visfunc.screen_text, 'ScreenTextReader') as reader:
+                reader.return_value.read.return_value = {'lines':[{'text': 'Verify you are human'}]}
+                blocked = computer_visfunc.inspect_window(driver, frame, {'target':'ok'})
+                self.assertEqual(blocked, {'source':'visfunc_ocr', 'status':'human_verification_required'})
+
+    def test_neutral_labels_and_user_input_do_not_pause(self):
+        self.assertFalse(computer_visfunc.verification_prompt({'elements': [
+            {'class': 'Edit', 'text':'I am not a robot'},
+            {'class': 'edit', 'name':'请完成人机验证'},
+            {'class':'checkbox', 'checked':1, 'name':"I'm not a robot"},
+            {'class':'button', 'name':'How to solve a CAPTCHA'},
+            {'class':'text', 'name':'手机号验证码'}]}))
+        self.assertTrue(computer_visfunc.verification_prompt({'elements': [
+            {'class':'checkbox', 'checked':0, 'name':"I'm not a robot"}]}))
+
+    def test_inaccessible_desktop_is_rejected_before_window_access(self):
+        for state in ('service', 'locked', 'unknown'):
+            with patch.object(computer_visfunc.ui_elements, 'desktop_state', return_value=state):
+                with self.assertRaises(PermissionError):
+                    WindowsControlDriver._validate_identity(object())
+
     @unittest.skipUnless(sys.platform == 'win32', 'Windows Edge launcher')
     def test_background_edge_uses_its_own_profile_and_does_not_request_activation(self):
         from qt_frontend.computer_service import launch_background_edge

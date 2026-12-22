@@ -134,6 +134,8 @@ def main(argv=None):
     controller.end_tool_turn = workbench.sagix.end_turn
 
     def mcp_tools():
+        from .image_space import SceneReader
+        scene_reader = SceneReader()
         workspace = workbench.workspace
         uploads = session_refs(controller._history)
         tools = {} if workbench.permission == 'sandbox' else workbench.mcp.chat_tools(workspace)
@@ -154,7 +156,8 @@ def main(argv=None):
             if isinstance(target, tuple) and target[0] == 'sagix':
                 return workbench.sagix.call(target[1], arguments, cancel)
             if isinstance(target, tuple) and target[0] == 'visual':
-                return visual_tools.call(target, arguments, workspace, controller.store.folder, cancel, uploads=uploads)
+                return visual_tools.call(target, arguments, workspace, controller.store.folder, cancel,
+                                         uploads=uploads, scene_reader=scene_reader)
             if target == ('project_check',):
                 return execute(args.home, workspace, workbench.permission, workbench.approve, arguments, cancel)
             if isinstance(target, str):

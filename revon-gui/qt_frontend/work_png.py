@@ -12,6 +12,17 @@ from .local_tool_runtime import ToolFailure, workspace_path
 
 LIMIT = 24 * 1024 * 1024
 REFERENCE = re.compile(r'attached/([a-f0-9]{64})\.png')
+_DEPTH = re.compile(r'遮挡|挡住|前后关系|纵深|离镜头|靠近镜头|远近|'
+                    r'\b(?:depth|occlu\w+|in front of|behind|closer to (?:the )?camera)\b', re.I)
+_LAYOUT = re.compile(r'计数|数量|多少|几[只个艘辆人件块]|各[一二三四五六七八九\d]|左[边侧方右]|右[边侧方]|'
+                     r'上下关系|物体识别|标框|边界框|布局|inspect_image_layout|'
+                     r'\b(?:count|how many|left|right|above|below|bounding box\w*|layout)\b', re.I)
+
+
+def depth_only(message):
+    """Use only the user's request, never the filename or generated attachment hints."""
+    text = message.user_text or ''
+    return bool(message.work_pngs and _DEPTH.search(text) and not _LAYOUT.search(text))
 
 
 def select(path):
@@ -57,7 +68,9 @@ def publish(folder, items):
                     tmp.unlink(missing_ok=True)
         refs[ref] = item['path']
         inputs.append({'path': ref, 'content': '用户上传的 PNG 原图：' + Path(item['path']).name +
-                       '。可用本地 VisFunc 读取物体、数量和位置，工具的 path 使用上面的附件引用。'})
+                       '。工具的 path 使用上面的附件引用，不要使用文件名。'
+                       '前后和遮挡优先用本地 inspect_image_space，首次只传 path，再用返回的 scene_id 和边界点对核对。'
+                       '物体计数与上下左右另用布局核验。'})
     return inputs, refs
 
 

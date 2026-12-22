@@ -49,6 +49,18 @@ class FakeDriver:
 
 
 class VisionTests(unittest.TestCase):
+    def test_fresh_vision_does_not_upload_a_human_verification_frame(self):
+        from unittest.mock import patch
+        self.driver.observed_screenshot = lambda **kw: {
+            **self.driver.screenshot(), 'local': {'status': 'human_verification_required'}}
+        lane = self.lane()
+        with patch('computer_runtime.VisionClient') as client:
+            response = lane.call('computer_vision', {'question':'inspect', 'fresh':True})
+            self.assertFalse(response['ok'])
+            self.assertEqual(response['meta']['error_code'], 'human_verification_required')
+            client.assert_not_called()
+            self.assertIsNone(lane.last_frame)
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.scope = SecretScope(); self.addCleanup(self.scope.close)

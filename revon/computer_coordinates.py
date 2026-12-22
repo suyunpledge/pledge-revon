@@ -6,6 +6,7 @@ import uuid
 import weakref
 
 from .computer_win32 import CoordinateNotStarted, keyboard_events, parse_key
+from .computer_visfunc import VerificationRequired
 from .policy import Mode
 from .runtime_lock import named_resource_lock, LockCancelled
 from .tools import ToolResult
@@ -73,6 +74,8 @@ class VisualClickSession:
         """Pixels stay with the caller, only bounded snapshot metadata is retained."""
         with self.computer._lock:
             self.observations.pop(scope,None)
+            if frame.get('target') == self.computer.driver.target_id:
+                self.computer.check_verification(frame=frame)
             if not all(key in frame for key in _STATE):
                 return {**frame, 'clickable':False}
             if frame['target'] != self.computer.driver.target_id:
@@ -107,7 +110,10 @@ class VisualClickSession:
     def _guarded(self, method, args, ctx, approve, *extra):
         try:
             with self.computer.operation(ctx.cancellation) as token:
+                self.computer.check_verification()
                 return method(args, ctx, approve, token, *extra)
+        except VerificationRequired:
+            return self.computer.verification_failure(), None
         except LockCancelled as exc:
             return self.failure('cancelled', str(exc))
 
@@ -244,6 +250,8 @@ class VisualClickSession:
             return ToolResult(True,content,meta={'execution_state':'completed',
                 'verification':'post_screenshot', 'dispatch':dispatch,
                 'changed':after['client_sha256']!=before['client_sha256']}), after
+        except VerificationRequired:
+            return self.computer.verification_failure(dispatched=True), None
         except Exception as exc:
             self.observations.pop(ctx.secret_scope, None)
             if stopped(): return self.failure('cancelled_after_dispatch','Input may have completed; inspect target',True)
@@ -304,10 +312,14 @@ class VisualClickSession:
                     if computer.clock()-before['captured_at'] > computer.ttl:
                         return self.failure('stale_observation','Screenshot expired before activation')
                     computer.driver.activate_for_keyboard(cancelled=token)
-                    frame = computer.driver.screenshot(cancelled=token)
+                    capture = getattr(computer.driver, 'observed_screenshot', computer.driver.screenshot)
+                    frame = capture(cancelled=token)
+                    computer.check_verification(frame=frame)
                     if (computer.clock()-before['captured_at'] > computer.ttl or
                             any(frame.get(k) != before[k] for k in _GEOMETRY)):
                         return self.failure('stale_observation','Window changed or expired during approval/activation')
+                except VerificationRequired:
+                    return computer.verification_failure(), None
                 except Exception as exc:
                     if stopped(): return self.failure('cancelled',f'{label} cancelled before dispatch')
                     return self.failure('preparation_failed',str(exc))

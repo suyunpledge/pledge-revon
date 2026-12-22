@@ -7,6 +7,7 @@ from revon.computer_answers import FrameAnswers
 from revon.runtime_lock import cancellable_lock
 from revon.computer_sequence import run_sequence, sequence_schema
 from revon.computer_use import register_computer_tools, TargetCancellation
+from revon.computer_visfunc import VerificationRequired
 from revon.execution import ActionExecutor, ActionRequest, create_execution_context
 from revon.policy import ToolEffect
 from revon.tools import ToolRegistry, ToolSpec, ToolResult
@@ -142,6 +143,7 @@ class ComputerLane:
         if self.background and control:
             raise ValueError('后台模式请使用 computer_observe 和 computer_act 操作控件。')
         with self.session.operation(self.cancel):
+            self.session.check_verification()
             element = self.session.observed_control(self.scope, control['observation_id'], control['control_ref']) if control else None
             driver = self.session.driver
             if inspect is not None:
@@ -175,6 +177,13 @@ class ComputerLane:
         return result
 
     def _screenshot(self, args, ctx):
+        try:
+            return self._local_screenshot(args, ctx)
+        except VerificationRequired:
+            self.last_frame = None
+            return self.session.verification_failure()
+
+    def _local_screenshot(self, args, ctx):
         keys = set(args)
         if not args:
             frame = self.capture(observe=True)
@@ -194,7 +203,11 @@ class ComputerLane:
         # Coalesce concurrent identical requests per lane. The waiter still
         # gets a fresh capture. No desktop lock is held during model inference.
         with cancellable_lock(self._vision_lock, ctx.cancellation):
-            return self._answer(args)
+            try:
+                return self._answer(args)
+            except VerificationRequired:
+                self.last_frame = None
+                return self.session.verification_failure()
 
     def _answer(self, args):
         fresh = args.get('fresh', False)
@@ -207,7 +220,7 @@ class ComputerLane:
             raise ValueError('定位目标须为 1–1000 字符')
         target = args.get('target')
         local = not fresh and target and len(target) <= 256 and hasattr(self.session.driver, 'inspect_screenshot')
-        frame = self.capture(inspect={'target':target, 'uia_only':True} if local else None)
+        frame = self.capture(inspect={'target':target, 'uia_only':True} if local else None, observe=True)
         self.check()  # Never upload a capture from a revoked target.
         point = frame.get('point') or {}
         # locate() uses the label, not the free-form question. Never reuse a
