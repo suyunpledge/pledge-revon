@@ -28,6 +28,65 @@ def _canonical(value):
     return value
 
 
+def _describe_button_call(fn):
+    """Edit only the detached Step wire schema, including the follow-up shape."""
+    fields = fn.get('parameters', {}).get('properties', {})
+    if 'expect' not in fields:
+        return
+    fn['description'] = ('操作已授权窗口中的控件，使用最新观察中的引用。普通按钮只传 observation_id、ref 和 action="click"，省略 expect。'
+                         '点击是动作，不能用作状态。按钮派发后检查回执，结果不明时不要重试。'
+                         '复选框、选择项和菜单会自动读回。type_text 替换整个输入值。')
+    for props in (fields, fields.get('then', {}).get('items', {}).get('properties', {})):
+        if 'expect' in props and 'state' in props['expect'].get('properties', {}):
+            props['expect']['description'] = (
+                '可选，仅用于明确可验证的结果。普通按钮省略整个字段。'
+                '只有 appeared/disappeared 需要 name，填写将出现或消失的控件名。')
+            props['expect']['properties']['state']['description'] = '仅选枚举中的可观察状态，不填动作或其过去式。'
+
+
+def button_observation(grant, response):
+    """Keep only the ordinary buttons from a successful live background read."""
+    if not grant or not response.get('ok') or response.get('meta', {}).get('execution_state') != 'completed':
+        return None
+    try:
+        view = json.loads(response['content'])
+        if (view.get('input_mode') != 'background' or not isinstance(view.get('observation_id'), str)
+                or not view['observation_id']):
+            return None
+        rows = view['state']['elements']
+        if len({row['ref'] for row in rows}) != len(rows):
+            return None
+        buttons = {row['ref']: row.get('name') for row in rows
+                   if row.get('class') == 'button' and row.get('actions') == ['click']
+                   and row.get('enabled', True) is True
+                   and not {'checked', 'selected', 'expand_state'}.intersection(row)}
+        return grant, view['observation_id'], buttons
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        return None
+
+
+def adapt_button_click(args, grant, observed):
+    """A redundant action echo is not evidence. Never weaken an intermediate step."""
+    if (not observed or not isinstance(args, dict) or observed[0] != grant
+            or args.get('observation_id') != observed[1]):
+        return args
+    tail = args.get('then')
+    if 'then' in args and (not isinstance(tail, list) or not tail):
+        return args
+    step = tail[-1] if tail else args
+    if not isinstance(step, dict) or step.get('action') != 'click':
+        return args
+    ref, expect = step.get('ref'), step.get('expect')
+    if (not isinstance(ref, str) or ref not in observed[2] or not isinstance(expect, dict)
+            or expect.get('state') != 'clicked' or set(expect) - {'state', 'name'}):
+        return args
+    if 'name' in expect and (not isinstance(expect['name'], str) or not expect['name'].strip()
+                             or expect['name'] != observed[2][ref]):
+        return args
+    plain = {k: v for k, v in step.items() if k != 'expect'}
+    return {**args, 'then': [*tail[:-1], plain]} if tail else plain
+
+
 def catalog(rows, local):
     """Project the *current*, permission-filtered tools. Never reuse another session's rows."""
     native, extensions, readers = [], [], set()
@@ -35,6 +94,10 @@ def catalog(rows, local):
         wire = _canonical({k: v for k, v in row.items() if k != 'x-keystone-meta'})
         fn = wire['function']
         name = fn['name']
+        if name == 'computer_act' and name in local:
+            target = local[name][1]
+            if isinstance(target, tuple) and len(target) == 3 and target[:2] == ('service', name) and target[2]:
+                _describe_button_call(fn)
         meta = row.get('x-keystone-meta') or {}
         if name in _READS and name not in local and isinstance(meta, dict) and meta.get('read_only') is True:
             readers.add(name)

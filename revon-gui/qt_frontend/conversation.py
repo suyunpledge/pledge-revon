@@ -516,6 +516,7 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
     # turn; resolve current file paths at dispatch, just before authorization.
     offered_tools = model_tools()
     wire_tools, read_names = wire_catalog()
+    step_buttons = None
 
     def resolve_question(pending):
         stage('question', '正在等待决策回答')
@@ -903,6 +904,8 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                 completed_writes.clear()
             # Pure observers cannot change the artifact that was just checked.
             target = mcp_tools.get(name, (None, None))[1]
+            step_window = stable_work and _bound_window_tool(mcp_tools, name)
+            adapted_click = False
             if name != UPDATE_TODOS and target not in acceptance.READ_ONLY_OBSERVERS:
                 audit = None
             response = {'ok': False, 'error': '批次已停止，此操作未执行。',
@@ -948,6 +951,12 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                             arguments = bound_arguments(checks, arguments)
                         elif not arguments and target in acceptance.READ_ONLY_OBSERVERS:
                             arguments = acceptance.observation_defaults(checks).get(name, arguments)
+                        if step_window and name == 'computer_act':
+                            # Keep the model's original call in history. Approval, policy,
+                            # journaling and execution must all see the same effective args.
+                            effective = step_work.adapt_button_click(arguments, target[2], step_buttons)
+                            adapted_click = effective is not arguments
+                            arguments = effective
                         desktop_grant = authorize(name, arguments, cancel)
                     if cancel.is_set():
                         raise GenerationCancelled('已停止工具调用')
@@ -1052,6 +1061,11 @@ def run(client, messages, *, model, effort, cancel, authorize, chunk, checkpoint
                           else browser_reader(row['function']['name'] for row in tools))
                 if reader:
                     response['meta']['browser_tool'] = reader
+            if step_window:
+                step_buttons = (step_work.button_observation(target[2], response)
+                                if name in ('computer_observe', 'computer_act') else None)
+                if adapted_click:
+                    response['meta']['step_adapter'] = 'omitted_clicked_expectation'
             body = json.dumps(model_tool_result(name, response, desktop_readers(tools)), ensure_ascii=False)
             messages.append(ChatMessage('tool', body, tool_call_id=call['id']))
             if (response.get('ok') and name in (office.CREATE, office.APPLY, office.READ)
