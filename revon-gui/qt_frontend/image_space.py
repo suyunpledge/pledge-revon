@@ -11,13 +11,13 @@ from .local_tool_runtime import workspace_path
 from .work_png import LIMIT, REFERENCE, snapshot_path
 
 
-def _source(workspace, folder, uploads, ref):
+def image_source(workspace, folder, uploads, ref):
     if not isinstance(ref, str):
-        raise ValueError('需要工作区文件路径或当前对话的 PNG 附件引用。')
+        raise ValueError('需要工作区文件路径或当前对话的图片附件引用。')
     match = REFERENCE.fullmatch(ref)
     if match:
         if ref not in (uploads or {}):
-            raise ValueError('只能测量当前对话中已发送的 PNG 附件。')
+            raise ValueError('只能测量当前对话中已发送的图片附件。')
         return snapshot_path(folder, ref), folder, match[1]
     return workspace_path(workspace, ref), workspace, None
 
@@ -71,14 +71,14 @@ class SceneReader:
 
     def _measure(self, workspace, folder, uploads, args, queries, cancel):
         ref = args.get('path')
-        path, root, expected = _source(workspace, folder, uploads, ref)
+        path, root, expected = image_source(workspace, folder, uploads, ref)
         packet = path.suffix.lower() == '.json'
         if not packet and path.suffix.lower() not in ('.jpg', '.jpeg', '.png', '.webp'):
             raise ValueError('仅支持工作区 PNG、JPEG、WebP 和 VisFunc 场景 JSON。')
         data = read_public_bytes(path, root=root, limit=MAX_BYTES if packet else LIMIT)
         digest = sha256(data).hexdigest()
         if expected and digest != expected:
-            raise ValueError('PNG 快照已改变，请重新添加附件。')
+            raise ValueError('图片快照已改变，请重新添加附件。')
         key = (packet, digest)
         if not self._last or self._last[0] != key:
             if packet:

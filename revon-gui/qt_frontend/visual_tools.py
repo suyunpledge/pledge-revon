@@ -31,13 +31,17 @@ def tools(provider, *, chat=False):
         vision = False
     catalog = {}
     if vision:
-        desc = 'View a PNG or JPEG from this conversation.' if chat else 'Inspect a workspace PNG/JPEG or a PNG conversation attachment.'
+        desc = ('View a PNG, JPEG or WebP from this conversation.' if chat
+                else 'Inspect a current conversation image attachment or a workspace PNG, JPEG or WebP.')
         catalog['view_image'] = desc, obj({'path': PATH}, 'path')
         if not chat:
             catalog['office_render'] = ('Inspect a saved Office page, slide or worksheet chart as a PNG. '
                 'For spreadsheets page is the sheet number (2 for T2.chart).',
                 obj({'id': {'type': 'string', 'description': 'File ID from office_list.'}, 'page': PAGE}, 'id'))
     if not chat:
+        from revon.model3d import visfunc_layers
+        catalog['model3d_trace_layers'] = (visfunc_layers.DESCRIPTION,
+                                          obj(visfunc_layers.FIELDS, 'path', 'height_mm'))
         from .image_removal import REGIONS
         from .object_layout import OBJECT_LAYOUT
         catalog['file_fingerprint'] = ('Read the SHA-256 of a public workspace file for a before/after preservation check.',
@@ -151,14 +155,14 @@ def call(target, args, workspace, folder, cancel, *, chat=False, uploads=None, s
         if type(page) is not int or page < 1:
             raise ValueError('页码从 1 开始。')
         if key == 'view_image':
-            from .work_png import REFERENCE as PNG_REFERENCE, snapshot_path
+            from .work_png import REFERENCE as PNG_REFERENCE, snapshot_path, model_view
             reference = args.get('path', '')
             if not isinstance(reference, str):
                 raise ValueError('请提供图片路径。')
             snapshot = PNG_REFERENCE.fullmatch(reference)
             if snapshot:
-                if chat or reference not in (uploads or {}):
-                    raise ValueError('只能查看当前 Work 对话中已发送的 PNG 附件。')
+                if reference not in (uploads or {}):
+                    raise ValueError('只能查看当前对话中已发送的图片附件。')
                 path = snapshot_path(folder, reference)
                 root = folder
             elif REFERENCE.fullmatch(reference):
@@ -169,7 +173,10 @@ def call(target, args, workspace, folder, cancel, *, chat=False, uploads=None, s
             else:
                 path = workspace_path(workspace, reference)
                 root = workspace
-            image = image_data(path, root=root, expected_sha256=snapshot[1] if snapshot else None)
+            expected = snapshot[1] if snapshot else None
+            image = (image_data(path, root=root, expected_sha256=expected)
+                     if path.suffix.lower() in ('.png', '.jpg', '.jpeg') and path.stat().st_size <= MAX_BYTES
+                     else model_view(path, root, expected))
             return {'ok': True, 'content': '图片已提供给模型。', '_visual_observation': image}
         if chat:
             raise ValueError('请进入 Work 后读取办公文件。')
@@ -187,6 +194,17 @@ def call(target, args, workspace, folder, cancel, *, chat=False, uploads=None, s
         if key == 'remove_extra_image_object':
             from .image_removal import remove_extra
             return remove_extra(workspace, args, cancel)
+        if key == 'model3d_trace_layers':
+            from revon.model3d import visfunc_layers
+            from hashlib import sha256
+            from .image_space import image_source
+            from .work_png import LIMIT
+            path, root, expected = image_source(workspace, folder, uploads, args.get('path'))
+            raw = read_public_bytes(path, limit=LIMIT, root=root)
+            if expected and sha256(raw).hexdigest() != expected:
+                raise ValueError('上传的图片快照已改变，请重新添加。')
+            recipe = visfunc_layers.measure(raw, args, cancel)
+            return {'ok': True, 'content': json.dumps(recipe, ensure_ascii=False, separators=(',',':'), allow_nan=False)}
         if key == 'inspect_image_space':
             from .image_space import SceneReader
             return (scene_reader or SceneReader()).inspect(workspace, folder, uploads, args, cancel)
@@ -196,7 +214,7 @@ def call(target, args, workspace, folder, cancel, *, chat=False, uploads=None, s
             ref = args.get('path')
             if isinstance(ref, str) and PNG_REFERENCE.fullmatch(ref):
                 if ref not in (uploads or {}):
-                    raise ValueError('只能核验当前对话中已发送的 PNG 附件。')
+                    raise ValueError('只能核验当前对话中已发送的图片附件。')
                 return inspect_existing(snapshot_path(folder, ref), folder, args.get('object_layout'), cancel,
                                         expected=PNG_REFERENCE.fullmatch(ref)[1], filename=Path(uploads[ref]).name,
                                         reference=ref)

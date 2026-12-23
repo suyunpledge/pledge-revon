@@ -50,6 +50,9 @@ def self_intersects(pts: list[P2]) -> bool:
         v = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
         return 0 if abs(v) < 1e-12 else (1 if v > 0 else -1)
 
+    def contains(a, b, p):
+        return all(min(x,y) - 1e-12 <= z <= max(x,y) + 1e-12 for x,y,z in zip(a,b,p))
+
     for i in range(n):
         a, b = pts[i], pts[(i + 1) % n]
         for j in range(i + 2, n):
@@ -57,7 +60,9 @@ def self_intersects(pts: list[P2]) -> bool:
                 continue
             c, d = pts[j], pts[(j + 1) % n]
             o1, o2, o3, o4 = orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b)
-            if o1 * o2 < 0 and o3 * o4 < 0:
+            if (o1 * o2 < 0 and o3 * o4 < 0
+                    or o1 == 0 and contains(a,b,c) or o2 == 0 and contains(a,b,d)
+                    or o3 == 0 and contains(c,d,a) or o4 == 0 and contains(c,d,b)):
                 return True
     return False
 

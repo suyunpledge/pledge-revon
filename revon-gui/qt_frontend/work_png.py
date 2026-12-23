@@ -1,17 +1,22 @@
-"""User-selected Work PNG snapshots and session-scoped, read-only references."""
+"""Local image snapshots and conversation-scoped references."""
 from hashlib import sha256
+from base64 import b64encode
 from io import BytesIO
 import os
 from pathlib import Path
 import re
 import tempfile
 
-from PIL import Image
+from PIL import Image, ImageOps
 from revon.secrets import read_public_bytes
 from .local_tool_runtime import ToolFailure, workspace_path
 
-LIMIT = 24 * 1024 * 1024
-REFERENCE = re.compile(r'attached/([a-f0-9]{64})\.png')
+LIMIT = 64 * 1024 * 1024
+TOTAL_LIMIT = 128 * 1024 * 1024
+MAX_PIXELS = 48_000_000
+MAX_IMAGES = 8
+SUFFIXES = {'.png':'PNG', '.jpg':'JPEG', '.jpeg':'JPEG', '.webp':'WEBP'}
+REFERENCE = re.compile(r'attached/([a-f0-9]{64})\.(png|jpg|webp)')
 _DEPTH = re.compile(r'遮挡|挡住|前后关系|纵深|离镜头|靠近镜头|远近|'
                     r'\b(?:depth|occlu\w+|in front of|behind|closer to (?:the )?camera)\b', re.I)
 _LAYOUT = re.compile(r'计数|数量|多少|几[只个艘辆人件块]|各[一二三四五六七八九\d]|左[边侧方右]|右[边侧方]|'
@@ -25,24 +30,93 @@ def depth_only(message):
     return bool(message.work_pngs and _DEPTH.search(text) and not _LAYOUT.search(text))
 
 
-def select(path):
+def select(path, *, remaining=TOTAL_LIMIT):
     path = Path(path).resolve(strict=True)
-    raw = read_public_bytes(path, limit=LIMIT)
+    size = path.stat().st_size
+    if size > LIMIT:
+        raise ValueError('单张图片上限为 64 MiB。')
+    if size > remaining:
+        raise ValueError('一次附加的图片合计最多 128 MiB。')
+    return select_bytes(read_public_bytes(path, limit=min(LIMIT, remaining)), str(path))
+
+
+def select_bytes(raw, name):
+    if len(raw) > LIMIT:
+        raise ValueError('单张图片上限为 64 MiB。')
+    fmt = SUFFIXES.get(Path(name).suffix.lower())
+    if not fmt:
+        raise ValueError('支持 PNG、JPEG 和 WebP。')
     try:
-        with Image.open(BytesIO(raw), formats=('PNG',)) as image:
-            if image.width * image.height > 16 * 1024 * 1024 or image.is_animated:
-                raise ValueError('请选择不超过 16 兆像素的静态 PNG。')
+        with Image.open(BytesIO(raw), formats=(fmt,)) as image:
+            if image.width * image.height > MAX_PIXELS or getattr(image, 'is_animated', False):
+                raise ValueError('请选择不超过 4800 万像素的静态图片。')
             image.verify()
     except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
-        raise ValueError('PNG 文件损坏或无法解码。') from exc
-    return {'path': str(path), 'work_png': 'attached/' + sha256(raw).hexdigest() + '.png', 'bytes': raw}
+        raise ValueError('图片损坏，或文件内容与扩展名不符。') from exc
+    suffix = 'jpg' if fmt == 'JPEG' else fmt.lower()
+    return {'path': name, 'work_png': f'attached/{sha256(raw).hexdigest()}.{suffix}', 'bytes': raw}
 
 
 def snapshot_path(folder, ref):
     match = REFERENCE.fullmatch(ref)
     if not match:
         raise ValueError('图片附件引用无效。')
-    return workspace_path(folder, 'work-png/' + match[1] + '.png')
+    return workspace_path(folder, 'work-png/' + ref.removeprefix('attached/'))
+
+
+def atomic_snapshot(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+            tmp = Path(out.name)
+            out.write(data)
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def thumbnail(folder, ref, raw=None):
+    path = snapshot_path(folder, ref)
+    thumb = workspace_path(folder, 'attachment-thumbs/' + path.name + '.jpg')
+    if (raw is not None or path.is_file()) and thumb.is_file():
+        return thumb
+    if raw is None:
+        raw = read_public_bytes(path, limit=LIMIT, root=folder)
+    with Image.open(BytesIO(raw)) as source:
+        source.draft('RGB', (320, 320))
+        with ImageOps.exif_transpose(source) as image:
+            image.thumbnail((320, 320), Image.Resampling.LANCZOS)
+            output = BytesIO()
+            image.convert('RGB').save(output, 'JPEG', quality=83)
+    atomic_snapshot(thumb, output.getvalue())
+    return thumb
+
+
+def model_view(path, root, expected=None):
+    """Decode an authorized snapshot. Only the bounded, metadata-free copy travels."""
+    raw = read_public_bytes(path, limit=LIMIT, root=root)
+    if expected and sha256(raw).hexdigest() != expected:
+        raise ValueError('图片附件快照已改变，请重新添加。')
+    try:
+        with Image.open(BytesIO(raw), formats=('PNG', 'JPEG', 'WEBP')) as source:
+            if source.width * source.height > MAX_PIXELS or getattr(source, 'is_animated', False):
+                raise ValueError('看图需要不超过 4800 万像素的静态图像。')
+            source.draft('RGB', (2048, 2048))
+            with ImageOps.exif_transpose(source) as image:
+                image.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
+                rgba = image.convert('RGBA')
+                rgb = Image.new('RGB', rgba.size, 'white')
+                rgb.paste(rgba, mask=rgba.getchannel('A'))
+                for quality in (92, 84, 72, 55):
+                    out = BytesIO()
+                    rgb.save(out, 'JPEG', quality=quality, subsampling='4:4:4')
+                    if out.tell() <= 2 * 1024 * 1024:
+                        return 'image/jpeg', b64encode(out.getvalue()).decode('ascii')
+    except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValueError('图片不可解码。') from exc
+    raise ValueError('图片无法缩至模型输入上限。请先裁剪。')
 
 
 def publish(folder, items):
@@ -57,17 +131,9 @@ def publish(folder, items):
         path = snapshot_path(folder, ref)
         path.parent.mkdir(exist_ok=True)
         if not path.exists() or read_public_bytes(path, limit=LIMIT, root=folder) != item['bytes']:
-            tmp = None
-            try:
-                with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
-                    tmp = Path(out.name)
-                    out.write(item['bytes'])
-                os.replace(tmp, path)
-            finally:
-                if tmp is not None:
-                    tmp.unlink(missing_ok=True)
+            atomic_snapshot(path, item['bytes'])
         refs[ref] = item['path']
-        inputs.append({'path': ref, 'content': '用户上传的 PNG 原图：' + Path(item['path']).name +
+        inputs.append({'path': ref, 'content': '用户附加的原图：' + Path(item['path']).name +
                        '。工具的 path 使用上面的附件引用，不要使用文件名。'
                        '前后和遮挡优先用本地 inspect_image_space，首次只传 path，再用返回的 scene_id 和边界点对核对。'
                        '物体计数与上下左右另用布局核验。'})
@@ -96,6 +162,6 @@ def preview(folder, workspace, ref, original):
         pass
     path = snapshot_path(folder, ref)
     if sha256(read_public_bytes(path, limit=LIMIT, root=folder)).hexdigest() != digest:
-        raise ValueError('上传的 PNG 快照已改变，请重新添加。')
+        raise ValueError('图片附件快照已改变，请重新添加。')
     return path
 

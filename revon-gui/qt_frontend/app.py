@@ -185,10 +185,11 @@ def main(argv=None):
     def chat_mcp_tools():
         tools = {} if workbench.permission == 'sandbox' else workbench.mcp.chat_tools(workbench.workspace, remote_only=True)
         tools.update(visual_tools.tools(active_provider(), chat=True))
+        uploads = session_refs(controller._history)
 
         def dispatch(target, arguments, cancel):
             if isinstance(target, tuple) and target[0] == 'visual':
-                return visual_tools.call(target, arguments, None, controller.store.folder, cancel, chat=True)
+                return visual_tools.call(target, arguments, None, controller.store.folder, cancel, chat=True, uploads=uploads)
             return workbench.mcp.call_chat_tool(target, arguments, cancel)
 
         return with_packs(with_productivity((tools, dispatch), controller.store.folder), args.home, workbench.workspace)

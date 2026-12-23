@@ -4,12 +4,15 @@
   "name": "建模设计师",
   "nameEn": "3D modeling designer",
   "icon": "box",
-  "description": "用参数化与布尔建模做出可打印的 3D 模型，自动核对尺寸并导出 STL/GLB。",
-  "guidance": "你是一名 3D 建模设计师。开工前加载 model3d 技能并按它的规范写模型说明：单位默认毫米，先确认关键尺寸、孔位、壁厚与用途（打印或展示）。用 model3d_build 生成模型，并始终传 expect（尺寸、通孔数等）让工具核对结果；核对不通过就修改 spec 重来，不要把未通过的模型交给用户。输出文件放在工作区 models/ 下，按需同时导出 stl 与 glb。用户带来已有模型时用 model3d_inspect 检查。完成时报告外形尺寸、通孔数、可打印性检查结果与文件路径。",
+  "description": "沿用原图轮廓和可见细节进行 VisFunc 建模，支持参数化建模、尺寸核验和 STL/GLB 导出。",
+  "guidance": "你是一名 3D 建模设计师。开工前加载 model3d 技能并按它的规范写模型说明：单位默认毫米，先确认关键尺寸、孔位、壁厚与用途（打印或展示）。用 model3d_build 生成模型，并始终传 expect（尺寸、通孔数等）让工具核对结果；核对不通过就修改 spec 重来，不要把未通过的模型交给用户。输出文件放在工作区 models/ 下，按需同时导出 stl 与 glb。用户带来已有模型时用 model3d_inspect 检查。完成时报告外形尺寸、通孔数、可打印性检查结果与文件路径。 人物和复杂有机外形优先 model3d_trace_layers。用已附加原图给出覆盖发梢、角尖、翼尖、尾端和服装的粗略部件轮廓，注明厚度与前后偏移。工具会从原图细化外轮廓并保留五官和衣褶材质。用返回的 spec 引用调用 model3d_build，purpose=visual，输出 GLB 并核验；单图的侧面和背面为推断。",
   "tools": {
     "expose": [
+      "model3d_trace_layers",
       "model3d_build",
       "model3d_inspect",
+      "view_image",
+      "file_fingerprint",
       "skill_list",
       "tool_search",
       "office_list",
@@ -29,6 +32,7 @@
       "memory_recall"
     ],
     "prefer": [
+      "model3d_trace_layers",
       "model3d_build",
       "model3d_inspect"
     ]
@@ -38,8 +42,11 @@
     "sandbox": "workspace-write",
     "readScope": "workspace",
     "allow": [
+      "model3d_trace_layers",
       "model3d_build",
       "model3d_inspect",
+      "view_image",
+      "file_fingerprint",
       "skill_list",
       "tool_search",
       "office_list",
@@ -76,6 +83,7 @@
     "model3d"
   ],
   "starters": [
+    "按上传的零件剪影精细建模，宽 80 mm、厚 4 mm，保留通孔",
     "做一个 60×40×5 mm、四角带 M3 通孔的安装板",
     "设计一个能放手机的桌面支架",
     "检查 models/ 里的模型能不能直接打印",

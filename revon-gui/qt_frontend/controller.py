@@ -11,7 +11,7 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QObject, QPointF, Property, QRectF, Qt, QTimer, QUrl, Signal, Slot
+from PySide6.QtCore import QAbstractListModel, QBuffer, QIODevice, QModelIndex, QObject, QPointF, Property, QRectF, Qt, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QGuiApplication, QDesktopServices, QTextBlockFormat, QTextCursor, QTransform
 
 from revon_client import ChatMessage, RevonGatewayClient, GenerationCancelled, ModelStreamInterrupted
@@ -19,6 +19,7 @@ from interaction_model import ATTACHMENT_HEADER, MAX_CONTEXT_CHARS, compose_prom
 from revon.secrets import redact
 from .conversation import preview_receipt
 from .appearance import glyph_source
+from .local_tool_runtime import ToolFailure
 from .effort import LABELS as EFFORT_LABELS
 from .store import SessionStore
 from .tool_settings import WorkToolSettings
@@ -30,7 +31,7 @@ from revon.compat import desktop_config
 
 class RowsModel(QAbstractListModel):
     NAMES = ("sessionId", "title", "subtitle", "roleName", "textContent", "state", "stamp", "changeKey", "changeInfo",
-             "historyIndex", "toolReceipts", "continuable", "steps", "todos", "contemplation")
+             "historyIndex", "toolReceipts", "continuable", "steps", "todos", "contemplation", "messageAttachments")
 
     def __init__(self, rows=(), parent=None):
         super().__init__(parent)
@@ -47,7 +48,7 @@ class RowsModel(QAbstractListModel):
             i = int(role) - int(Qt.ItemDataRole.UserRole)
             if 0 <= i < len(self.NAMES):
                 name = self.NAMES[i]
-                if name in ("toolReceipts", "steps", "todos"):
+                if name in ("toolReceipts", "steps", "todos", "messageAttachments"):
                     return self.rows[index.row()].get(name, [])
                 if name == "contemplation":
                     return self.rows[index.row()].get(name) or {}
@@ -303,6 +304,47 @@ class ChatController(QObject):
     reduceMotion = Property(bool, lambda self: self._reduce_motion, notify=changed)
     solid = Property(bool, lambda self: self._solid, notify=changed)
     attachments = Property("QStringList", lambda self: [Path(x["path"]).name for x in self._attachments], notify=changed)
+    attachmentPreviews = Property('QVariantList', lambda self: [
+        self._attachment_card(Path(item['path']).name, item.get('work_png'), draft=True)
+        for item in self._attachments], notify=changed)
+
+    def _attachment_card(self, name, ref=None, *, draft=False):
+        from .work_png import snapshot_path
+        card = {'name': name, 'ref': ref or '', 'image': '',
+                'status': '待发送' if draft else '已附加'}
+        if ref:
+            try:
+                path = snapshot_path(self.store.folder, ref)
+                location = path.parent.parent / 'attachment-thumbs' / (path.name + '.jpg')
+                if draft or path.is_file():
+                    if not draft and not location.is_file():
+                        from .work_png import thumbnail
+                        location = thumbnail(self.store.folder, ref)
+                    if location.is_file():
+                        card['image'] = QUrl.fromLocalFile(str(location)).toString()
+                else:
+                    card['status'] = '原图快照缺失'
+            except (OSError, ValueError, ToolFailure):
+                card['status'] = '预览不可用'
+        return card
+
+    @Slot(str)
+    def openImageAttachment(self, ref):
+        from .work_png import session_refs, snapshot_path
+        if ref not in session_refs(self._history):
+            return
+        try:
+            path = snapshot_path(self.store.folder, ref)
+            if path.is_file():
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        except (ValueError, OSError, ToolFailure):
+            return
+
+    def _sent_cards(self, message):
+        refs = message.work_pngs or {}
+        cards = [self._attachment_card(Path(path).name, ref) for ref, path in refs.items()]
+        images = {c['name'] for c in cards}
+        return cards + [self._attachment_card(name) for name in message.attachment_names if name not in images]
     isDemo = Property(bool, lambda self: self.demo, constant=True)
 
     @Property(str, notify=draftChanged)
@@ -773,6 +815,46 @@ class ChatController(QObject):
         if url.isLocalFile():
             self.addPastedFiles([url.toLocalFile()])
 
+    @Slot('QVariantList')
+    def addAttachmentUrls(self, urls):
+        paths = [url.toLocalFile() for value in urls if (url := QUrl(value)).isLocalFile()]
+        self.addPastedFiles(paths)
+
+    @Slot(result=bool)
+    def pasteImageAttachment(self):
+        if self.busy:
+            return False
+        mime = QGuiApplication.clipboard().mimeData()
+        if not mime or not mime.hasImage() or mime.hasUrls():
+            return False
+        from .work_png import MAX_PIXELS, select_bytes
+        try:
+            image = QGuiApplication.clipboard().image()
+            if image.isNull() or image.width() * image.height() > MAX_PIXELS:
+                raise ValueError('剪贴板图片不可读或超过 4800 万像素。')
+            buf = QBuffer()
+            buf.open(QIODevice.OpenModeFlag.WriteOnly)
+            if not image.save(buf, "PNG"):
+                raise ValueError('无法读取剪贴板图片。')
+            item = select_bytes(bytes(buf.data()), '剪贴板-' + uuid.uuid4().hex[:6] + '.png')
+            self._store_attachments([*self._attachments, item])
+        except (ValueError, OSError, ToolFailure) as exc:
+            self._error = str(redact(str(exc)))
+        self.changed.emit()
+        return True
+
+    def _store_attachments(self, items):
+        from .work_png import MAX_IMAGES, TOTAL_LIMIT, thumbnail
+        images = [item for item in items if item.get('work_png')]
+        if len(images) > MAX_IMAGES or sum(len(item['bytes']) for item in images) > TOTAL_LIMIT:
+            raise ValueError('一次最多附加 8 张图片，图片合计最多 128 MiB。')
+        if images:
+            self.store.folder.mkdir(parents=True, exist_ok=True)
+            for item in images:
+                thumbnail(self.store.folder, item['work_png'], item['bytes'])
+        self._attachments = items
+        self._error = ''
+
     @Slot('QStringList', result=bool)
     def addPastedFiles(self, paths):
         if self._busy or not paths:
@@ -780,21 +862,21 @@ class ChatController(QObject):
         try:
             if self._client is None:
                 self._client = self.factory(self._gateway)
+            from .work_png import MAX_IMAGES, SUFFIXES, TOTAL_LIMIT, select
             attachments = {item['path']: item for item in self._attachments}
             for name in paths:
                 path = Path(name)
-                if self._conversation_mode == 'work' and path.suffix.lower() == '.png':
-                    from .work_png import select
-                    item = select(path)
-                    held = sum(len(a.get('bytes', b'')) for key, a in attachments.items() if key != item['path'])
-                    if held + len(item['bytes']) > 48 * 1024 * 1024:
-                        raise ValueError('本轮 PNG 附件合计最多 48 MiB。')
+                if path.suffix.lower() in SUFFIXES:
+                    path = path.resolve(strict=True)
+                    queued = [item for key, item in attachments.items() if key != str(path) and item.get('work_png')]
+                    if len(queued) >= MAX_IMAGES:
+                        raise ValueError('一次最多附加 8 张图片。')
+                    item = select(path, remaining=TOTAL_LIMIT - sum(len(item['bytes']) for item in queued))
                 else:
                     item = read_attachment(path, secret_scope=self._client.secret_scope)
                 attachments[item['path']] = item
-            self._attachments = list(attachments.values())
-            self._error = ""
-        except (OSError, ValueError) as exc:
+            self._store_attachments(list(attachments.values()))
+        except (OSError, ValueError, ToolFailure) as exc:
             self._error = str(redact(str(exc)))
             self.changed.emit()
             return False
@@ -812,8 +894,9 @@ class ChatController(QObject):
         self._send_message(self._draft.strip(), self._attachments, clear_composer=True)
 
     def _send_message(self, text, attachments, *, clear_composer):
-        if self.busy or not text:
+        if self.busy or not (text or attachments):
             return
+        text = text or '请查看所附内容。'
         if self._run_command(text):
             return
         if self.demo:
@@ -828,8 +911,6 @@ class ChatController(QObject):
         try:
             from .work_png import publish
             from .local_tool_runtime import ToolFailure
-            if self._conversation_mode != 'work' and any(a.get('work_png') for a in attachments):
-                raise ValueError('请切回 Work 模式发送 PNG 附件。')
             inputs, work_pngs = publish(self.store.folder, attachments)
             prompt = compose_prompt(text, inputs, secret_scope=self._client.secret_scope)
             from .desktop_skills import selected_skill
@@ -844,6 +925,7 @@ class ChatController(QObject):
         self._history.append(ChatMessage("user", prompt, user_text=text, requested_planning=planning, selected_skill=skill,
                             attachment_names=tuple(Path(a["path"]).name for a in attachments), work_pngs=work_pngs))
         self._messages.append({"roleName": "user", "textContent": text, "state": "complete",
+                               "messageAttachments": self._sent_cards(self._history[-1]),
                                "historyIndex": len(self._history) - 1})
         if clear_composer:
             self._draft, self._attachments = "", []
@@ -988,6 +1070,8 @@ class ChatController(QObject):
             elif message.content:
                 rows.append({'roleName': message.role, 'textContent': message.user_text or message.content,
                              'state': 'complete', 'historyIndex': index, 'steps': message.steps or []})
+                if message.role == 'user':
+                    rows[-1]['messageAttachments'] = self._sent_cards(message)
                 if message.role == 'assistant' and not message.tool_calls and receipts:
                     rows[-1]['toolReceipts'] = receipts.copy()
                     receipts.clear()

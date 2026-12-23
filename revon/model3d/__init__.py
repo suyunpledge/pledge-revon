@@ -1,9 +1,9 @@
-"""Parametric 3D modelling for the agent, standard library only.
+"""Parametric 3D modelling for the agent.
 
 Pipeline: JSON spec → mesh (``spec``/``csg``/``profiles``) → checks
 (``validate``) → files (``io``) → preview (``render``). The agent-facing tools
-live in ``revon.model3d_tools``; this package has no revon dependencies,
-so it can be tested and reused on its own.
+live in ``revon.model3d_tools``. Core geometry uses only the standard library.
+The optional image-driven VisFunc adapter loads desktop libraries on demand.
 """
 from .mesh import Matrix, Mesh
 from .spec import SpecError, compile_spec, parse_spec

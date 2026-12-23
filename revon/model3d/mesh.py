@@ -38,12 +38,18 @@ def tri_normal(a: Vec, b: Vec, c: Vec) -> Vec:
 class Mesh:
     vertices: list[Vec] = field(default_factory=list)
     triangles: list[tuple[int, int, int]] = field(default_factory=list)
+    colors: list[Vec] = field(default_factory=list)
 
     def copy(self) -> "Mesh":
-        return Mesh(list(self.vertices), list(self.triangles))
+        return Mesh(list(self.vertices), list(self.triangles), list(self.colors))
 
     def extend(self, other: "Mesh") -> "Mesh":
         base = len(self.vertices)
+        if self.colors or other.colors:
+            neutral = (0.72, 0.74, 0.78)
+            if not self.colors:
+                self.colors = [neutral] * base
+            self.colors.extend(other.colors or [neutral] * len(other.vertices))
         self.vertices.extend(other.vertices)
         self.triangles.extend((a + base, b + base, c + base) for a, b, c in other.triangles)
         return self
@@ -58,7 +64,7 @@ class Mesh:
         return (min(xs), min(ys), min(zs)), (max(xs), max(ys), max(zs))
 
     def flipped(self) -> "Mesh":
-        return Mesh(list(self.vertices), [(a, c, b) for a, b, c in self.triangles])
+        return Mesh(list(self.vertices), [(a, c, b) for a, b, c in self.triangles], list(self.colors))
 
     def signed_volume(self) -> float:
         v = self.vertices
@@ -68,21 +74,24 @@ class Mesh:
         return total / 6.0
 
     def transformed(self, m: "Matrix") -> "Mesh":
-        out = Mesh([m.apply(p) for p in self.vertices], list(self.triangles))
+        out = Mesh([m.apply(p) for p in self.vertices], list(self.triangles), list(self.colors))
         return out.flipped() if m.determinant() < 0 else out
 
     def welded(self, tol: float = 1e-6) -> "Mesh":
         """Merge coincident vertices, drop unused ones and index-degenerate triangles."""
         index: dict[tuple[int, int, int], int] = {}
         verts: list[Vec] = []
+        colors = []
         remap: list[int] = []
         inv = 1.0 / tol
-        for p in self.vertices:
+        for i, p in enumerate(self.vertices):
             key = (round(p[0] * inv), round(p[1] * inv), round(p[2] * inv))
             slot = index.get(key)
             if slot is None:
                 slot = index[key] = len(verts)
                 verts.append(p)
+                if self.colors:
+                    colors.append(self.colors[i])
             remap.append(slot)
         tris = []
         for a, b, c in self.triangles:
@@ -93,8 +102,10 @@ class Mesh:
         if len(used) != len(verts):
             pack = {old: new for new, old in enumerate(used)}
             verts = [verts[i] for i in used]
+            if colors:
+                colors = [colors[i] for i in used]
             tris = [(pack[a], pack[b], pack[c]) for a, b, c in tris]
-        return Mesh(verts, tris)
+        return Mesh(verts, tris, colors)
 
 
 class Matrix:

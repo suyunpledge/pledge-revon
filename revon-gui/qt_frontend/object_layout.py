@@ -124,7 +124,7 @@ def inspect_existing(path, workspace, constraints, cancel, *, expected=None, fil
     layout = normalize(constraints)
     image, digest = image_snapshot(path, workspace)
     if expected is not None and digest != expected:
-        raise ToolFailure('上传的 PNG 快照已改变，请重新添加。')
+        raise ToolFailure('上传的图片快照已改变，请重新添加。')
     try:
         check = assessment(image, layout, local_vision_model(cancel), cancel)
     except RequestCancelled:

@@ -41,7 +41,7 @@ def _basis(name):
     return _iso_basis() if name == "iso" else VIEWS[name]
 
 
-def _projected_faces(mesh: Mesh, view: str, w: int, h: int, margin: int):
+def _projected_faces(mesh: Mesh, view: str, w: int, h: int, margin: int, front=None):
     """Yield lit faces in the Python reference renderer's draw order."""
     R, U, F = _basis(view)
     v = mesh.vertices
@@ -57,6 +57,7 @@ def _projected_faces(mesh: Mesh, view: str, w: int, h: int, margin: int):
     oy = (h - (y1 - y0) * s) / 2 - y0 * s
     scr = [(p[0] * s + ox, h - (p[1] * s + oy), p[2]) for p in proj]
     light = _norm((0.35, 0.25, 1.0))
+    uv = [front.uv(x,z) for x,_,z in v] if front is not None else None
     for a, b, c in mesh.triangles:
         n = cross(sub(v[b], v[a]), sub(v[c], v[a]))
         nn = math.sqrt(dot(n, n))
@@ -72,15 +73,22 @@ def _projected_faces(mesh: Mesh, view: str, w: int, h: int, margin: int):
         area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
         if abs(area) < 1e-12:
             continue
-        yield scr[a], scr[b], scr[c], 1.0 / area, lum, is_front
+        material = mesh.colors[a] if mesh.colors else None
+        texture = (uv[a],uv[b],uv[c]) if uv and n[1] < -1e-9 else None
+        yield scr[a], scr[b], scr[c], 1.0 / area, lum, is_front, material, texture
 
 
-def _raster(mesh: Mesh, view: str, w: int, h: int, margin: int = 6):
-    """Return (depth, shade, front) buffers; None where empty."""
+def _raster(mesh: Mesh, view: str, w: int, h: int, margin: int = 6, *, colors=False, photo=None):
+    """Return depth and optional lit RGB, with None where empty."""
     depth: list = [None] * (w * h)
-    shade = [0.0] * (w * h)
-    front = [True] * (w * h)
-    for (ax, ay, az), (bx, by, bz), (cx, cy, cz), inv, lum, is_front in _projected_faces(mesh, view, w, h, margin):
+    pixels = [None] * (w * h) if colors else None
+    front, image = photo if photo is not None else (None, None)
+    if image is not None:
+        samples = image.load()
+        tw, th = image.size
+    for a, b, c, inv, lum, is_front, material, texture in _projected_faces(mesh, view, w, h, margin, front):
+        (ax, ay, az), (bx, by, bz), (cx, cy, cz) = a, b, c
+        color = _face_color(lum, is_front, material) if colors else None
         minx = max(0, int(math.floor(min(ax, bx, cx))))
         maxx = min(w - 1, int(math.ceil(max(ax, bx, cx))))
         miny = max(0, int(math.floor(min(ay, by, cy))))
@@ -99,9 +107,15 @@ def _raster(mesh: Mesh, view: str, w: int, h: int, margin: int = 6):
                 k = row + px
                 if depth[k] is None or z > depth[k]:
                     depth[k] = z
-                    shade[k] = lum
-                    front[k] = is_front
-    return depth, shade, front
+                    if pixels is not None:
+                        if texture is not None and is_front:
+                            (au,av),(bu,bv),(cu,cv) = texture
+                            u = min(tw-1,max(0,int((w0*au+w1*bu+w2*cu)*tw)))
+                            v = min(th-1,max(0,int((w0*av+w1*bv+w2*cv)*th)))
+                            pixels[k] = bytes(samples[u,v])
+                        else:
+                            pixels[k] = color
+    return depth, pixels
 
 
 def png_bytes(width: int, height: int, rgb: bytearray) -> bytes:
@@ -118,44 +132,50 @@ def png_bytes(width: int, height: int, rgb: bytearray) -> bytes:
             + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b""))
 
 
-def _face_color(lum, front):
+def _face_color(lum, front, material=None):
     if front:
+        if material is not None:
+            return bytes(round(255 * channel * (0.62 + 0.38 * lum)) for channel in material)
         channels = (70 + 150 * lum, 110 + 125 * lum, 150 + 100 * lum)
     else:
         channels = (120 + 135 * lum, 30 + 40 * lum, 120 + 135 * lum)
     return bytes(min(255, int(c)) for c in channels)
 
 
-def _python_tile(mesh, view, size):
-    depth, shade, front = _raster(mesh, view, size, size)
+def _python_tile(mesh, view, size, photo=None):
+    _, pixels = _raster(mesh, view, size, size, colors=True, photo=photo)
     tile = bytearray(b"\xfa\xfa\xfc") * (size * size)
-    for k, z in enumerate(depth):
-        if z is not None:
-            tile[k * 3:k * 3 + 3] = _face_color(shade[k], front[k])
+    for k, color in enumerate(pixels):
+        if color is not None:
+            tile[k * 3:k * 3 + 3] = color
     return tile
 
 
-def contact_sheet(mesh: Mesh, size: int = 256, *, backend: str | None = None) -> bytes:
+def contact_sheet(mesh: Mesh, size: int = 256, *, backend: str | None = None, front=None) -> bytes:
     """2x2 PNG: iso | front / top | right."""
     from . import native_preview
 
     backend = backend or os.environ.get("REVON_3D_RENDERER", "auto")
     if backend not in ("auto", "python", "native"):
         raise ValueError("3D renderer must be auto, python or native")
-    draw = native_preview.load() if backend != "python" else None
-    if backend == "native" and draw is None:
+    # The native rasterizer has a fixed inspection palette. Colored parts use
+    # the reference renderer so the preview matches the exported materials.
+    material = mesh.colors or front is not None
+    draw = native_preview.load() if backend != "python" and not material else None
+    if backend == "native" and draw is None and not material:
         raise RuntimeError("Native 3D preview is unavailable on this installation")
     size = max(64, min(1024, int(size)))
     W, H = size * 2 + 3, size * 2 + 3
     img = bytearray(b"\x9a\xa0\xaa") * (W * H)
     views = ("iso", "front", "top", "right")
     tiles = None
+    photo = (front, front.image()) if front is not None else None
     if draw is not None:
         tiles = native_preview.draw_tiles(draw, mesh, map(_basis, views), _norm((0.35, 0.25, 1.0)), size)
         if tiles is None and backend == "native":
             raise ValueError("Native 3D preview could not rasterize this mesh")
     for idx, view in enumerate(views):
-        tile = tiles[idx] if tiles is not None else _python_tile(mesh, view, size)
+        tile = tiles[idx] if tiles is not None else _python_tile(mesh, view, size, photo)
         ox = 1 + (idx % 2) * (size + 1)
         oy = 1 + (idx // 2) * (size + 1)
         for y in range(size):
@@ -180,7 +200,7 @@ def ascii_view(mesh: Mesh, view: str = "top", cols: int = 40) -> list[str]:
     # terminal cells are ~2x taller than wide: halve rows to keep proportions
     rows = max(4, min(cols, int(round(cols * span_y / span_x / 2))))
     sub_x, sub_y = 2, 4  # supersample per character cell
-    depth, _shade, front = _raster(mesh, view, cols * sub_x, rows * sub_y, margin=0)
+    depth, _ = _raster(mesh, view, cols * sub_x, rows * sub_y, margin=0)
     if all(d is None for d in depth):
         return []
     # shade by the model's full depth extent, not the visible range: a flat top

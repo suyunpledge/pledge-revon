@@ -8,6 +8,7 @@ from .office_controller import CATALOG as OFFICE, OFFICE_WRITES
 from pack_runtime import TOOLS as PACK_TOOLS
 
 MEDIATED = READ_PATH_TOOLS | set(READERS) | CATALOG.keys() | OFFICE.keys() | PACK_TOOLS.keys() | {'write_file', 'edit_file', 'apply_patch', 'delete_file', 'tool_search',
+                             'model3d_trace_layers', 'model3d_build', 'model3d_inspect',
                              'public_search', 'view_image', 'inspect_image_layout', 'inspect_image_space', 'file_fingerprint', 'verify_selection_pixels', 'remove_extra_image_object', 'read_pdf', 'office_render', 'run_check', '7zip_extract', 'generate_image', 'generate_video',
                              'calculator', 'datetime', 'text_transform', 'unit_convert', 'restore_selection_pixel'}
 
@@ -59,13 +60,13 @@ def authorize(profile, workspace, name, args, approve, cancel=None, template=Non
     # policy. Sandbox exposes only the mediated allowlist above; manual/full
     # can reach other host tools after this explicit desktop grant.
     effect = ToolEffect.FILE_READ if name in READ_PATH_TOOLS else None
-    if name in {'view_image', 'inspect_image_layout', 'inspect_image_space', 'file_fingerprint', 'verify_selection_pixels', 'read_pdf'}:
+    if name in {'view_image', 'inspect_image_layout', 'inspect_image_space', 'model3d_trace_layers', 'model3d_inspect', 'file_fingerprint', 'verify_selection_pixels', 'read_pdf'}:
         effect = ToolEffect.FILE_READ
     if name in READERS or name in PACK_TOOLS:
         effect = ToolEffect.READ
     if name in {'office_list', 'office_read', 'office_render'}:
         effect = ToolEffect.FILE_READ
-    if name in WRITE_TOOLS or name in FILES or name in OFFICE_WRITES or name in {'7zip_extract', 'comfyui_run', 'generate_image', 'generate_video', 'remove_extra_image_object', 'restore_selection_pixel'}:
+    if name in WRITE_TOOLS or name in FILES or name in OFFICE_WRITES or name in {'model3d_build', '7zip_extract', 'comfyui_run', 'generate_image', 'generate_video', 'remove_extra_image_object', 'restore_selection_pixel'}:
         effect = ToolEffect.WRITE
     if name == 'run_check':
         # The Work handler uses the composed policy and presents the resolved command

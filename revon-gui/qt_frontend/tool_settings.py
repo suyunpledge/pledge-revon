@@ -7,6 +7,7 @@ from .conversation import tool_label, tool_schemas
 
 
 _GROUPS = {
+    '3D 建模': ('model3d_trace_layers', 'model3d_build', 'model3d_inspect'),
     'Sagix 浏览器': ('browser_connect', 'browser_tabs', 'browser_observe', 'browser_verify', 'browser_controls', 'browser_click', 'browser_type', 'browser_scroll', 'browser_switch_tab', 'browser_disconnect'),
     '计算': ('calculator', 'unit_convert', 'datetime', 'evaluate_math', 'summarize_numbers'),
     '图表与办公': ('plot_chart', 'create_document', 'create_spreadsheet', 'create_slides',

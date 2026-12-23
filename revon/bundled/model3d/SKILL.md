@@ -1,8 +1,8 @@
 ---
 name: model3d
-version: 1.0.0
-description: 3D 建模 playbook — build printable/exportable 3D models (STL/OBJ/glTF) with model3d_build in a plan → build → check → export loop
-allowed-tools: [model3d_build, model3d_inspect, read_file, list_dir]
+version: 1.1.0
+description: 3D 建模与 VisFunc 原图精细建模 — reference contours and textures, model3d_build STL/OBJ/glTF export
+allowed-tools: [model3d_trace_layers, model3d_build, model3d_inspect, read_file, list_dir]
 ---
 # 3D modelling playbook (model3d)
 
@@ -12,7 +12,7 @@ hand: the tool compiles a short JSON spec, checks the mesh and writes the file i
 ## Loop: plan → build → check → export
 1. **Plan (no tool call).** Fix the units (default mm), the overall size and every key dimension
    the user gave. Decide the part tree: base solid, added parts (union), cut features (difference).
-   If a size is missing, pick a sensible real-world value and say so in the answer.
+   Ask for missing measured dimensions. State any assumptions for concept models.
 2. **Build + check + export in one call.** Call `model3d_build` with `spec`, `path`
    (`models/<name>.stl` for printing, `.glb` for games/web, add `formats` for more) and an
    `expect` block restating the request: `{"size":[40,40,10],"through_holes":1}`.
@@ -21,7 +21,7 @@ hand: the tool compiles a short JSON spec, checks the mesh and writes the file i
    Do not re-read or inspect the file: the result already re-read it.
    Keep the plan short: approximate angles with rounded coordinates instead of long derivations.
 4. **Answer** with the file path(s), the measured size, and any assumption you made.
-   Two build calls is normal; more than three means the plan was wrong — re-plan.
+   Keep each build confined to one reviewed part or assembly.
 
 ## Spec essentials
 - `{"units":"mm","model":NODE}`. Transforms on any node: `translate`, `rotate` (degrees, X→Y→Z),
@@ -52,8 +52,7 @@ hand: the tool compiles a short JSON spec, checks the mesh and writes the file i
   `"rotate":[90,0,90]` — width runs along X, depth along Y, height along Z, one solid by construction.
 - Plate with a hole: `difference` of `box` and a `cylinder` overshooting top and bottom.
 - Gear: `extrude` a `gear` profile with a `holes:[{"shape":"circle","d":5}]` bore.
-- Chair/table: seat `box` + legs via `linear_array`/`mirror_copy` overlapping the seat by 1 mm,
-  all in one `union`; low-poly look = low `segments`.
+- 有机角色：用 model3d_trace_layers 提供部件粗轮廓、厚度和偏移。VisFunc 按原图细化轮廓，GLB 保留五官和衣褶材质。单图侧背为推断。
 - Bowl/vase/cup: `revolve` a closed wall profile.
 - Existing file from the user: `tool_search` "model3d_inspect", then call it with `expect` to
   check size and watertightness.

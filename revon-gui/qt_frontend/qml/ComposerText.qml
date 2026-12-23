@@ -11,11 +11,13 @@ Flickable {
     property bool horizontalScroll: false
     property bool tabNavigates: submitOnEnter
     property var attachOnPaste: null
+    property var pasteImage: null
     property string pasteWorkspace: ""
     signal submit()
 
     function handlePaste() {
         if (!attachOnPaste || input.readOnly) return false
+        if (pasteImage && pasteImage()) return true
         const data = controller.clipboardPayload(workbench.desktopPrefs.attachPastedPaths, pasteWorkspace)
         if (data.paths && attachOnPaste(data.paths)) return true
         if (data.text === undefined) return false

@@ -244,13 +244,14 @@ ApplicationWindow {
                 required property var todos
                 required property bool continuable
                 required property var contemplation
+                required property var messageAttachments
                 width: window.columnWidth
                 height: messageBody.height + (roleName === "user" ? 24 : 0)
                     + (messageActions.visible ? messageActions.height + 4 : 0)
                 Rectangle {
                     visible: message.roleName === "user"
                     anchors.right: parent.right
-                    width: Math.min(parent.width - 32, messageText.contentWidth + 32)
+                    width: Math.min(parent.width - 32, Math.max(messageText.contentWidth, message.messageAttachments.length ? 250 : 0) + 32)
                     height: messageBody.height + 24
                     radius: 16
                     color: Theme.userBubble
@@ -333,6 +334,20 @@ ApplicationWindow {
                         onTextChanged: if (polishable) Qt.callLater(polishTypography)
                         onPolishableChanged: if (polishable) Qt.callLater(polishTypography)
                         Component.onCompleted: if (polishable) Qt.callLater(polishTypography)
+                    }
+                    Flow {
+                        width: parent.width
+                        layoutDirection: Qt.RightToLeft
+                        spacing: 6
+                        visible: message.roleName === "user" && message.messageAttachments.length > 0
+                        Repeater {
+                            model: message.messageAttachments
+                            ConversationAttachment {
+                                required property var modelData
+                                attachment: modelData
+                                onActivate: controller.openImageAttachment(attachment.ref)
+                            }
+                        }
                     }
                     ToolReceipts {
                         width: parent.width
@@ -729,13 +744,13 @@ ApplicationWindow {
             objectName: "workPngDrop"
             anchors.fill: parent
             z: 9
-            enabled: controller.conversationMode === "work" && !controller.busy
-            function isPng(url) { return /^file:.*\.png$/i.test(String(url)) }
-            onEntered: drag => { drag.accepted = drag.hasUrls && drag.urls.some(isPng) }
+            enabled: !controller.busy
+            function isImage(url) { return /^file:.*\.(png|jpe?g|webp)$/i.test(String(url)) }
+            onEntered: drag => { drag.accepted = drag.hasUrls && drag.urls.some(isImage) }
             onDropped: drop => {
-                const files = drop.urls.filter(isPng)
+                const files = drop.urls.filter(isImage)
                 if (!files.length) return
-                for (const url of files) controller.addAttachment(url)
+                controller.addAttachmentUrls(files)
                 drop.accept(Qt.CopyAction)
             }
             Rectangle {
@@ -744,19 +759,33 @@ ApplicationWindow {
                 radius: 16
                 color: Theme.overlayCard
                 border.color: Theme.accent
-                Text { anchors.centerIn: parent; text: "松开以添加 PNG 原图"; color: Theme.textPrimary }
+                Text { anchors.centerIn: parent; text: "松开以附加原图"; color: Theme.textPrimary }
             }
         }
         MouseArea { anchors.fill: parent; onClicked: editor.forceActiveFocus(); cursorShape: Qt.IBeamCursor }
         Column {
             id: composerColumn
             x: 18; y: 16; width: parent.width - 36; spacing: 12
-            Flow {
-                width: parent.width; spacing: 6
+            ScrollView {
+                id: attachmentScroll
+                width: parent.width
+                height: Math.min(116, attachmentFlow.implicitHeight)
+                contentWidth: width
                 visible: controller.attachments.length > 0
-                Repeater {
-                    model: controller.attachments
-                    GlassButton { required property string modelData; required property int index; material: window.material; text: modelData; glyph: "x"; height: 29; onClicked: controller.removeAttachment(index) }
+                clip: true
+                Flow {
+                    id: attachmentFlow
+                    width: attachmentScroll.availableWidth; spacing: 6
+                    Repeater {
+                        model: controller.attachmentPreviews
+                        ConversationAttachment {
+                            required property var modelData
+                            required property int index
+                            attachment: modelData
+                            removable: true
+                            onRemove: controller.removeAttachment(index)
+                        }
+                    }
                 }
             }
             ComposerText {
@@ -765,6 +794,7 @@ ApplicationWindow {
                 height: Math.min(Math.max(60, editor.contentHeight + 10), Math.max(60, window.height * 0.19))
                 editorName: "messageEditor"
                 attachOnPaste: paths => controller.addPastedFiles(paths)
+                pasteImage: () => controller.pasteImageAttachment()
                 placeholder: "向 revon 描述你的想法…   输入 / 使用命令，Ctrl+K 打开命令面板"
                 text: controller.draft
                 onTextChanged: if (controller.draft !== text) controller.draft = text
@@ -847,7 +877,7 @@ ApplicationWindow {
                             selected: options.opened; tip: "任务决策、事前规划与外观"; onClicked: options.open()
                         }
                         Item { Layout.fillWidth: true }
-                        GlassButton { objectName: "attachButton"; embedded: true; material: window.material; glyph: "paperclip"; illustrated: true; quiet: true; tip: "添加文本附件"; enabled: !controller.busy; onClicked: files.open() }
+                        GlassButton { objectName: "attachButton"; embedded: true; material: window.material; glyph: "paperclip"; illustrated: true; quiet: true; tip: "添加图片或文件"; enabled: !controller.busy; onClicked: files.open() }
                         GlassButton {
                             objectName: "publicSearchButton"
                             embedded: true
@@ -880,7 +910,7 @@ ApplicationWindow {
                     objectName: "sendButton"
                     material: window.material; glyph: controller.busy ? "square" : "arrow-up"
                     Layout.preferredWidth: 40; Layout.preferredHeight: 40; Layout.alignment: Qt.AlignTop; cornerRadius: 20; primary: true; brand: true
-                    enabled: controller.busy || (!controller.modelSwitching && editor.text.trim().length > 0)
+                    enabled: controller.busy || (!controller.modelSwitching && (editor.text.trim().length > 0 || controller.attachments.length > 0))
                     tip: controller.busy ? "停止生成（Esc）" : "发送消息（Enter）"
                     Accessible.name: controller.busy ? "停止生成" : "发送消息"
                     onClicked: controller.busy ? controller.stop() : controller.send()
@@ -930,7 +960,7 @@ ApplicationWindow {
             elide: Text.ElideRight; width: Math.min(implicitWidth, composer.width - (shortcutHint.visible ? shortcutHint.width + 24 : 0) - 20)
         }
     }
-    Text { id: shortcutHint; visible: window.chatVisible && window.columnWidth > 520 && !controller.busy; anchors.right: composer.right; y: window.height - 30 - chatUsage.height; text: "Enter 发送  ·  Shift + Enter 换行  ·  Tab 移到按钮"; color: Theme.textMuted; font.pixelSize: Theme.captionSize }
+    Text { id: shortcutHint; visible: window.chatVisible && window.columnWidth > 520 && !controller.busy; anchors.right: composer.right; y: window.height - 30 - chatUsage.height; text: editorScroll.suggesting ? "Tab 采纳  ·  Esc 忽略  ·  Enter 发送" : "Enter 发送  ·  Shift + Enter 换行  ·  Tab 移到按钮"; color: Theme.textMuted; font.pixelSize: Theme.captionSize }
     UsageFooter {
         id: chatUsage; objectName: "chatUsageFooter"; visible: window.chatVisible
         x: composer.x + 4; width: composer.width - 8; y: window.height - height - 8
@@ -1463,7 +1493,7 @@ ApplicationWindow {
             GlassButton { material: window.material; text: "保存"; width: parent.width; onClicked: {controller.renameSession(renameField.text); renamePopup.close()} }
         }
     }
-    FileDialog { id: files; title: "添加附件"; nameFilters: controller.conversationMode === "work" ? ["PNG、文本与代码 (*.png *.txt *.md *.py *.js *.ts *.json *.qml *.css *.html)", "所有文件 (*)"] : ["文本与代码 (*.txt *.md *.py *.js *.ts *.json *.qml *.css *.html)", "所有文件 (*)"]; onAccepted: controller.addAttachment(selectedFile) }
+    FileDialog { id: files; title: "添加图片或文件"; fileMode: FileDialog.OpenFiles; nameFilters: ["图片与文本 (*.png *.jpg *.jpeg *.webp *.txt *.md *.py *.js *.ts *.json *.qml *.css *.html)", "所有文件 (*)"]; onAccepted: controller.addAttachmentUrls(selectedFiles) }
     Column {
         visible: !window.codingVisible; x: 18; y: 82; width: window.sideWidth - 36; spacing: 9
         Item {

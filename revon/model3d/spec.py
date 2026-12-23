@@ -22,6 +22,11 @@ MAX_BOOLEAN_TRIANGLES = 60_000
 COMMON = {"op", "name", "translate", "rotate", "scale", "mirror", "comment"}
 
 OPS: dict[str, tuple[set[str], str]] = {
+    "assembly": ({"children"}, '{"op":"assembly","children":[{"op":"sphere","r":5}]}'),
+    "relief": ({"outline", "thickness", "depth", "offset", "detail"},
+               '{"op":"relief","outline":[[0,0],[20,0],[10,30]],"thickness":2,"depth":4}'),
+    "sweep": ({"points", "radii", "segments"},
+              '{"op":"sweep","points":[[0,0,0],[0,1,5],[1,2,8]],"radii":[2,1,0.3]}'),
     "box": ({"size", "center"}, '{"op":"box","size":[40,40,10]}'),
     "cylinder": ({"h", "height", "r", "d", "r1", "r2", "d1", "d2", "segments", "center"},
                  '{"op":"cylinder","d":20,"h":12,"translate":[20,20,-1]}'),
@@ -204,9 +209,15 @@ class Compiler:
         if op not in OPS:
             raise _err(f"{path}.op", f"unknown op {node.get('op')!r}; use one of {sorted(OPS)}")
         allowed, example = OPS[op]
-        _check_keys({k: v for k, v in node.items() if k != "type"}, allowed | COMMON, path, example)
+        _check_keys({k: v for k, v in node.items() if k != "type"}, allowed | COMMON | {"color"}, path, example)
         mesh = getattr(self, "op_" + op)(node, path, example)
         mesh = self._transform(mesh, node, path)
+        if "color" in node:
+            color = _vec(node["color"], f"{path}.color")
+            if min(color) < 0 or max(color) > 1:
+                raise _err(path, "color must be RGB in [0,1]")
+            linear = tuple((v/12.92 if v <= .04045 else ((v+.055)/1.055)**2.4) for v in color)
+            mesh.colors = [linear] * len(mesh.vertices)
         if len(mesh.triangles) > MAX_TRIANGLES:
             raise _err(path, f"model exceeds {MAX_TRIANGLES} triangles; lower 'segments'")
         if isinstance(node.get("name"), str) and mesh.triangles:
@@ -337,6 +348,50 @@ class Compiler:
                              "lower 'segments' on curved parts")
         return csg.boolean(op, a, b)
 
+    def op_assembly(self, node, path, example):
+        children = node.get("children")
+        if not isinstance(children,list) or not 1 <= len(children) <= 64:
+            raise _err(path,"assembly requires 1–64 children",example)
+        result = Mesh()
+        for index,item in enumerate(children):
+            child = self.node(item,f"{path}.children[{index}]")
+            if len(result.triangles) + len(child.triangles) > MAX_TRIANGLES:
+                raise _err(path, "assembly exceeds triangle budget")
+            result.extend(child)
+        return result
+
+    def op_relief(self, node, path, example):
+        from .organic import relief
+        outline = node.get("outline")
+        detail = node.get("detail",3)
+        if not isinstance(outline,list) or not 3 <= len(outline) <= 180:
+            raise _err(path,"outline needs 3–180 X,Z points",example)
+        if type(detail) is not int or not 1 <= detail <= 4:
+            raise _err(path,"detail must be an integer in [1,4]",example)
+        points = [_vec(p,f"{path}.outline",2) for p in outline]
+        thickness = _num(node,"thickness",path,positive=True,default=1.)
+        depth = _num(node,"depth",path,minimum=0.,default=4.)
+        offset = _num(node,"offset",path,default=0.)
+        try:
+            return relief(points,thickness,depth,offset,detail)
+        except ValueError as exc:
+            raise _err(path,str(exc),example) from None
+
+    def op_sweep(self, node, path, example):
+        from .organic import sweep
+        points, radii = node.get("points"), node.get("radii")
+        if not isinstance(points,list) or not 2 <= len(points) <= 192 or not isinstance(radii,list) or len(points)!=len(radii):
+            raise _err(path,"points and radii need the same 2–192 sections",example)
+        centres = [_vec(p,f"{path}.points") for p in points]
+        radius = [_num({"r":r},"r",path,positive=True) for r in radii]
+        sides = _segments(node,path) or 16
+        if sides > 64:
+            raise _err(path,"sweep supports up to 64 segments")
+        try:
+            return sweep(centres,radius,sides)
+        except ValueError as exc:
+            raise _err(path,str(exc),example) from None
+
     def op_union(self, node, path, example):
         meshes = self._children(node, path, example)
         out = meshes[0]
@@ -428,6 +483,13 @@ def compile_spec(spec: Any) -> tuple[Mesh, dict[str, Any]]:
     compiler = Compiler()
     mesh = compiler.node(root, "model").welded()
     meta = {"units": units, "nodes": compiler.nodes, "parts": compiler.parts, **compiler.info}
+    envelope = json.loads(spec) if isinstance(spec, str) else spec
+    if "front_surface" in envelope:
+        from .front_surface import FrontSurface
+        try:
+            meta["front_surface"] = FrontSurface.parse(envelope["front_surface"])
+        except ValueError as exc:
+            raise SpecError(str(exc)) from exc
     if compiler.notes:
         meta["notes"] = sorted(set(compiler.notes))
     return mesh, meta

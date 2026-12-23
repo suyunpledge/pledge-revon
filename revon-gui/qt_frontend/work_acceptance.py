@@ -14,7 +14,7 @@ PIXELS = 'keystone_verify_selection_pixels'
 DIGEST = 'keystone_file_fingerprint'
 READ_ONLY_OBSERVERS = frozenset(('visual', name) for name in
                                 ('file_fingerprint', 'verify_selection_pixels', 'inspect_image_layout', 'inspect_image_space',
-                                 'view_image', 'read_pdf'))
+                                 'view_image', 'read_pdf', 'model3d_trace_layers'))
 PRESERVE = re.compile(r'保留|保持|不变|不动|别动|不[得要]?[改动]|不能改|不覆盖|维持原样|未变|未改变|没变|unchanged|\b(?:keep|preserve|retain)\b|do not (?:modify|overwrite|change)', re.I)
 FOLLOW = re.compile(r'^(?:请|现在|接下来|再|然后|那就|\s)*(?:继续|接着|补验|沿用|对同一|核验刚才|再核验|复核刚才|上一轮|上次的|同一张|resume\b|continue\b|verify the same\b)', re.I)
 IMAGE_EDIT = re.compile(r'(?:移除|去掉|去除|删除|擦除|remove|erase).{0,34}(?:船|物体|对象|boat|object|左下|右下|左上|右上)|局部(?:修图|移除)|local image edit', re.I)

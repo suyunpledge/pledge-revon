@@ -1,4 +1,4 @@
-"""Agent tools for 3D modelling: ``model3d_build`` and ``model3d_inspect``.
+"""Agent tools for 3D modelling and inspection.
 
 Host-owned, standard-library tools (``revon.model3d``). ``model3d_build``
 is a write tool: its ``path`` goes through the same Policy gate, workspace
@@ -16,6 +16,7 @@ read/compute/guess detour.
 from __future__ import annotations
 
 import os
+from hashlib import sha256
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,10 @@ BUILD_DESCRIPTION = (
     "revolve{profile in the (r,z) half-plane, angle} | union/difference/intersection{children:[...]} "
     "(difference = first child minus the rest) | linear_array{child,count,step[x,y,z]} | "
     "polar_array{child,count,angle} | mirror_copy{child,normal} | polyhedron{points,faces}. "
+    'Organic/display: assembly{children} keeps independent solids without a boolean; use purpose="visual". '
+    'sweep{points:[[x,y,z],...],radii:[...],segments} for horns or curved strands. '
+    'relief{outline:[[x,z],...],thickness,depth,offset,detail} for rounded silhouette parts, negative Y is front. '
+    'Any node accepts color:[r,g,b] in 0..1 for GLB/gltf. '
     "Every node may add translate[x,y,z], rotate[x,y,z] (degrees), scale, mirror[nx,ny,nz], name. "
     "Profiles: {shape: polygon{points} | rect{size[w,h],center,radius} | circle{r|d} | "
     "regular_polygon{sides,r|d} | gear{teeth, module|pitch_diameter|outer_diameter}, holes:[profile], "
@@ -152,7 +157,7 @@ def register_model3d_tools(reg) -> None:
             mesh, meta = compile_spec(args["spec"])
         except SpecError as exc:
             return ToolResult(False, error=f"spec error — {exc}\nNothing was written; fix the spec and call again.",
-                              meta={"error_code": "spec_error"})
+                              meta={"error_code": "spec_error", "execution_state": "not_started"})
         units = meta["units"]
         mm = UNIT_TO_MM[units]
         report = analyze(mesh, units=units, expect=expect, purpose=purpose)
@@ -167,19 +172,32 @@ def register_model3d_tools(reg) -> None:
                 targets.append((out.with_suffix("." + other), other))
         written = []
         stem = out.stem
+        front = meta.get("front_surface")
         for target, kind in targets:
-            data = encode(mesh, kind, mm_per_unit=mm, ascii_stl=bool(args.get("ascii_stl")), name=stem)
+            data = encode(mesh, kind, mm_per_unit=mm, ascii_stl=bool(args.get("ascii_stl")), name=stem, front=front)
             _atomic_bytes(target, data)
             # prove the file round-trips: re-read from disk, compare the face count
-            back = decode(target.read_bytes(), kind)
+            persisted = target.read_bytes()
+            back = decode(persisted, kind)
             same = len(back.triangles) == len(mesh.triangles)
+            readback = {}
+            if same and (front or mesh.colors) and kind in ("glb", "gltf") and units == "mm" and expect:
+                reread = analyze(back, units="mm", expect=expect, purpose=purpose)
+                if reread.get("bbox"):
+                    readback.update(reread_checks_passed=reread["passed"], reread_geometry={
+                        "size_mm": reread["bbox"]["size"], "shells": reread["shells"], "watertight": reread["watertight"],
+                    })
             written.append({"path": target.relative_to(Path(ctx.workspace).resolve()).as_posix(),
-                            "format": kind, "bytes": len(data), "reread_ok": same,
-                            "reread_triangles": len(back.triangles)})
+                            "format": kind, "bytes": len(data), "reread_ok": same and persisted == data,
+                            "sha256": sha256(persisted).hexdigest(),
+                            **({"stl_geometry_sha256": sha256(persisted[80:]).hexdigest()}
+                               if kind == "stl" and not args.get("ascii_stl") else {}),
+                            "reread_triangles": len(back.triangles), **readback})
         preview_path = None
         if args.get("preview", True) is not False and mesh.triangles:
             png = out.with_name(stem + ".preview.png")
-            _atomic_bytes(png, contact_sheet(mesh, 256))
+            textured = front is not None and any(kind in ("glb", "gltf") for _,kind in targets)
+            _atomic_bytes(png, contact_sheet(mesh, 320 if textured else 256, front=front if textured else None))
             preview_path = png.relative_to(Path(ctx.workspace).resolve()).as_posix()
 
         unit_note = {"stl": "mm", "obj": "mm", "glb": "metres, Y up", "gltf": "metres, Y up"}
@@ -195,6 +213,8 @@ def register_model3d_tools(reg) -> None:
                          f"{_size_label(row['bytes'])}; {proof})")
         if preview_path:
             lines.append(f"preview: {preview_path} (iso | front / top | right; magenta = inside-out faces)")
+        if front is not None and any(kind in ("glb", "gltf") for _,kind in targets):
+            lines.append("The GLB/glTF includes the projected reference image on front-facing surfaces.")
         lines += summary_lines(report)
         for gear in meta.get("gears", []):
             lines.append(f"gear: {gear['teeth']} teeth, module {gear['module']}, pitch diameter "
