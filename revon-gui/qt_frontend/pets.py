@@ -31,7 +31,8 @@ import time
 import uuid
 
 from PySide6.QtCore import QLockFile, QObject, Property, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QImageReader
+from PySide6.QtCore import QPoint
+from PySide6.QtGui import QCursor, QGuiApplication, QImageReader
 
 from revon.compat import desktop_config
 
@@ -48,6 +49,10 @@ ART_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.svg', '.gif'}
 MAX_MANIFEST_BYTES = 64 * 1024
 MAX_ART_BYTES = 8 * 1024 * 1024
 MAX_ART_SIDE = 4096
+AURORA_OUTFITS = {'christmas': '圣诞铃音', 'lunar': '梅雪迎春'}
+LUNAR_ACTIONS = ('bow', 'gift', 'lantern', 'startle', 'gold', 'drop')
+LUNAR_CORE = ('left', 'right', 'pickup', 'kick', 'land', 'fall')
+LUNAR_SHEETS = LUNAR_CORE + ('cheek', 'blink', 'pat', 'jump', 'sway')
 MAX_NAME = 24
 SIZE_RANGE = (32, 256)
 HAPPY_MS = 4000
@@ -160,7 +165,94 @@ def load_pack(folder, *, builtin=False):
     unknown = sorted(set(interactions) - set(INTERACTIONS))
     if unknown:
         raise PackError('interactions 里有未知的动作：' + '、'.join(map(str, unknown)))
-    return {'id': pack_id, 'name': name.strip()[:MAX_NAME], 'builtin': builtin,
+    # Animation code is bundled with Revon. No QML or scripts from user packs.
+    motion, mini, winter_mini, lunar_mini = {}, {}, {}, {}
+    outfits = []
+    lunar_actions, lunar_sheets = {}, {}
+    if builtin and pack_id == 'aurora' and data.get('motion') == 'aurora-01':
+        for atlas in ('idle', 'steps', 'views', 'poses', 'leap'):
+            sheet = _art(folder, atlas+'.png', atlas)
+            size = QImageReader(str(sheet)).size()
+            if (size.width(), size.height()) != (1536, 1024):
+                raise PackError('雪狐动作图集尺寸不符。')
+            motion[atlas] = QUrl.fromLocalFile(str(sheet)).toString()
+        # Each seasonal rig uses its own source coordinates. Treat an
+        # absent drawing as a missing option, independent of the other sets.
+        outfits.append({'id': 'classic', 'name': '极光原装', 'source': motion['idle']})
+        for outfit_id, title in AURORA_OUTFITS.items():
+            try:
+                drawing = _art(folder, outfit_id+'.png', outfit_id)
+                if QImageReader(str(drawing)).size().toTuple() == (1585, 992):
+                    outfits.append({'id': outfit_id, 'name': title,
+                                    'source': QUrl.fromLocalFile(str(drawing)).toString()})
+            except PackError:
+                pass
+        present = {choice['id'] for choice in outfits}
+        if 'lunar' in present:
+            # Keep the gesture set self-contained. A missing optional
+            # reaction may only use other drawings from this costume.
+            for key in LUNAR_SHEETS:
+                size = (1774, 887) if key in ('left', 'right') else (1254, 1254)
+                try:
+                    board = _art(folder, f'lunar_q_{key}.png', key)
+                    if QImageReader(str(board)).size().toTuple() == size:
+                        lunar_sheets[key] = QUrl.fromLocalFile(str(board)).toString()
+                except PackError:
+                    pass
+            if all(key in lunar_sheets for key in LUNAR_CORE):
+                # The existing public mini.lunar entry is the fall sheet.
+                lunar_mini['lunar'] = lunar_sheets['fall']
+            else:
+                lunar_sheets.clear()
+            for action in LUNAR_ACTIONS:
+                if action in ('lantern', 'drop'):
+                    if lunar_mini:
+                        lunar_actions[action] = lunar_sheets['left' if action == 'lantern' else 'pickup']
+                    continue
+                try:
+                    board = _art(folder, f'lunar_{action}.png', action)
+                    sheet_width = 1705 if action == 'startle' else 1706
+                    if QImageReader(str(board)).size().toTuple() == (sheet_width, 922):
+                        lunar_actions[action] = QUrl.fromLocalFile(str(board)).toString()
+                except PackError:
+                    pass
+        if 'christmas' in present:
+            # Never borrow the other outfit's frames if a sheet is missing.
+            # The second fall sequence is optional on partial installations.
+            for action in ('left', 'right', 'pickup', 'struggle', 'land', 'fall', 'fall_alt'):
+                size = (1774, 887) if action in ('left', 'right') else (1254, 1254)
+                try:
+                    board = _art(folder, f'christmas_{action}.png', action)
+                    if QImageReader(str(board)).size().toTuple() == size:
+                        winter_mini[action] = QUrl.fromLocalFile(str(board)).toString()
+                except PackError:
+                    pass
+            if not {'left', 'right', 'pickup', 'struggle', 'land', 'fall'} <= winter_mini.keys():
+                winter_mini.clear()
+        # The extra head-pat sheets are optional. A partial local update
+        # must leave the original pet, taps and Q-mode interactions usable.
+        for atlas in ('pat_soft', 'pat_cheer', 'pat_laugh'):
+            try:
+                board = _art(folder, atlas+'.png', atlas)
+                size = QImageReader(str(board)).size()
+                if (size.width(), size.height()) == (1774, 887):
+                    motion[atlas] = QUrl.fromLocalFile(str(board)).toString()
+            except PackError:
+                pass
+        # The two optional source boards are sampled at their original pixel
+        # coordinates. A missing/old board leaves the regular actor intact.
+        for atlas, expected in (('overview', (2200,3318)), ('reactions', (1536,1024))):
+            try:
+                board = _art(folder, atlas+'.png', atlas)
+                size = QImageReader(str(board)).size()
+                if (size.width(), size.height()) == expected:
+                    mini[atlas] = QUrl.fromLocalFile(str(board)).toString()
+            except PackError:
+                pass
+    return {'id': pack_id, 'name': name.strip()[:MAX_NAME], 'builtin': builtin, 'motion': motion,
+            'mini': mini if len(mini) == 2 else {}, 'winter_mini': winter_mini,
+            'lunar_mini': lunar_mini, 'lunar_sheets': lunar_sheets,
+            'lunar_actions': lunar_actions, 'outfits': outfits,
             'folder': str(folder), 'width': width, 'height': height, 'smooth': smooth, 'facing': facing,
             'states': {state: _state(folder, state, value) for state, value in states.items()},
             'faces': {state: QUrl.fromLocalFile(str(_art(folder, value, state))).toString()
@@ -368,6 +460,7 @@ class MoodTracker:
 class PetController(QObject):
     changed = Signal()
     moodChanged = Signal()
+    playRequested = Signal(str)
 
     def __init__(self, home, parent=None, *, clock=time.monotonic):
         super().__init__(parent)
@@ -395,6 +488,10 @@ class PetController(QObject):
         data = settings.get('pets') if isinstance(settings, dict) else None
         data = data if isinstance(data, dict) else {}
         self._enabled = data.get('enabled') is True
+        self._roaming = data.get('roaming', True) is not False
+        self._chibi = data.get('chibi', True) is not False
+        outfit = data.get('auroraOutfit')
+        self._outfit = outfit if isinstance(outfit, str) and outfit in AURORA_OUTFITS else 'classic'
         current = data.get('current')
         self._current = current if isinstance(current, str) and PACK_ID.fullmatch(current) else DEFAULT_PET
         names = data.get('names')
@@ -405,7 +502,7 @@ class PetController(QObject):
                 and all(type(v) is int and abs(v) <= COORD_LIMIT for v in position)):
             self._position = position
 
-    def _save(self):
+    def _save(self, *, outfit=None):
         try:
             self.folder.mkdir(parents=True, exist_ok=True)
             lock = QLockFile(str(self.folder / '.lock'))
@@ -415,8 +512,24 @@ class PetController(QObject):
                 path = desktop_config(self.home)
                 settings = SessionStore.read(path, {})
                 settings = settings if isinstance(settings, dict) else {}
-                settings['pets'] = {'enabled': self._enabled, 'current': self._current,
-                                    'names': self._names, 'position': self._position}
+                prior = settings.get('pets')
+                prior = prior if isinstance(prior, dict) else {}
+                if outfit is not None:
+                    # An outfit change is independent of the name, anchor,
+                    # companion selection and visibility in other windows.
+                    preferences = dict(prior)
+                    preferences.pop('auroraOutfit', None)
+                else:
+                    outfit = prior.get('auroraOutfit')
+                    preferences = {'enabled': self._enabled, 'current': self._current,
+                                   'names': self._names, 'position': self._position}
+                    if not self._chibi:
+                        preferences['chibi'] = False
+                    if not self._roaming:
+                        preferences['roaming'] = False
+                if isinstance(outfit, str) and outfit in AURORA_OUTFITS:
+                    preferences['auroraOutfit'] = outfit
+                settings['pets'] = preferences
                 SessionStore.atomic(path, settings)
             finally:
                 lock.unlock()
@@ -446,19 +559,38 @@ class PetController(QObject):
 
     # ------------------------------------------------------------ properties
 
+    def _outfit_source(self, pack):
+        if self._outfit == 'classic':
+            return ''
+        for choice in pack.get('outfits', []):
+            if choice['id'] == self._outfit:
+                return choice['source']
+        return ''
+
     def _current_map(self):
         pack = self._packs.get(self._current)
         if pack is None:
             return {}
+        source = self._outfit_source(pack)
+        outfit = self._outfit if source else 'classic'
+        mini_key = {'christmas': 'winter_mini', 'lunar': 'lunar_mini'}.get(outfit, 'mini')
+        mini = pack.get(mini_key, {})
         return {'id': pack['id'], 'name': self._display(pack['id']), 'width': pack['width'],
+                'outfits': pack.get('outfits', []), 'outfit': outfit, 'outfitSource': source,
                 'height': pack['height'], 'smooth': pack['smooth'], 'facing': pack['facing'],
+                'motion': pack.get('motion', {}),
+                'mini': mini,
+                'lunarSheets': pack.get('lunar_sheets', {}) if outfit == 'lunar' and mini else {},
+                'lunarActions': pack.get('lunar_actions', {}) if outfit == 'lunar' else {},
                 'faces': pack.get('faces', {}), 'interactions': pack.get('interactions', {}),
                 'states': {s: art_for(pack, s) for s in STATES}}
 
     def _rows(self):
         return [{'id': pack['id'], 'name': self._display(pack['id']), 'defaultName': pack['name'],
                  'builtin': pack['builtin'], 'custom': bool(pack.get('custom')),
-                 'preview': pack['states']['idle']['source'], 'kind': pack['states']['idle']['kind'],
+                 'outfitSource': self._outfit_source(pack),
+                 'outfit': self._outfit if pack.get('outfits') else 'classic',
+                 'motion': bool(pack.get('motion')), 'preview': pack['states']['idle']['source'], 'kind': pack['states']['idle']['kind'],
                  'frames': pack['states']['idle']['frames'], 'columns': pack['states']['idle']['columns']}
                 for pack in sorted(self._packs.values(), key=lambda p: (not p['builtin'], p['id']))]
 
@@ -472,6 +604,57 @@ class PetController(QObject):
     posY = Property(int, lambda s: s._position[1] if s._position else 0, notify=changed)
     folderPath = Property(str, lambda s: str(s.folder), constant=True)
     mood = Property(str, lambda s: s._mood, notify=moodChanged)
+    roaming = Property(bool, lambda s: s._roaming, notify=changed)
+
+    chibi = Property(bool, lambda s: s._chibi, notify=changed)
+
+    @Slot(str)
+    def setOutfit(self, outfit):
+        choices = self._packs.get(self._current, {}).get('outfits', [])
+        if outfit == self._outfit or not any(row['id'] == outfit for row in choices):
+            return
+        error = self._save(outfit=outfit)
+        if not error:
+            self._outfit = outfit
+        self._error = error or '\n'.join(self._errors)
+        self.changed.emit()
+
+    @Slot(bool)
+    def setChibi(self, value):
+        if self._chibi != value:
+            self._chibi = value
+            self._persist()
+
+    @Slot(bool)
+    def setRoaming(self, value):
+        if self._roaming != value:
+            self._roaming = value
+            self._persist()
+
+    @Slot(str)
+    def play(self, action):
+        if self.enabled and self._packs.get(self._current, {}).get('motion'):
+            self.playRequested.emit(action)
+
+    @Slot(int, int, result='QVariantMap')
+    def workArea(self, x, y):
+        screen = QGuiApplication.screenAt(QPoint(x,y)) or QGuiApplication.primaryScreen()
+        r = screen.availableGeometry()
+        return dict(left=r.x(), top=r.y(), right=r.x()+r.width(), bottom=r.y()+r.height())
+
+    @Slot(int, int, int, result=int)
+    def attention(self, x, y, width):
+        # A local bearing, never a screen capture, hook or history of pointer coordinates.
+        if not self.enabled or not self._packs.get(self._current, {}).get('motion'):
+            return -1
+        pos = QCursor.pos()
+        dx, dy = pos.x()-x, pos.y()-y
+        if dx*dx+dy*dy > (width*1.15)**2:
+            return -1
+        if abs(dx) < width*.12:
+            return 0
+        angle = 1 if abs(dx) < width*.48 else 2
+        return angle if dx > 0 else 8-angle
 
     # ----------------------------------------------------------------- slots
 
@@ -561,6 +744,8 @@ class PetController(QObject):
         controller.changed.connect(self._observe)
         if workbench is not None:
             workbench.changed.connect(self._observe)
+            if hasattr(workbench, 'codingChanged'):
+                workbench.codingChanged.connect(self._observe)
         self._observe()
 
     def observe(self, *, busy, error, approvals, stopped=False):
@@ -578,7 +763,9 @@ class PetController(QObject):
             return
         controller, workbench = self._agent
         approvals = len(workbench.property('approvals') or []) if workbench is not None else 0
-        self.observe(busy=bool(controller.property('busy')), error=controller.property('error') or '',
+        coding = (workbench.property('coding') or {}) if workbench is not None else {}
+        active = controller.property('anyBusy') or controller.property('busy') or coding.get('taskRunning')
+        self.observe(busy=bool(active), error=controller.property('error') or '',
                      approvals=approvals, stopped=controller.property('status') == '已停止')
 
     def _set_mood(self, mood):

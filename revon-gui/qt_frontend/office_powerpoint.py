@@ -118,7 +118,8 @@ def read_presentation(path):
 
     deck = Presentation(path)
     if len(deck.slides) > 999:
-        raise ValueError("演示超过 999 页。")
+        from .input_source import EditorCapacity
+        raise EditorCapacity("演示超过 999 页。")
     fields = {}
     for i, slide in enumerate(deck.slides, 1):
         key = f"S{i}"

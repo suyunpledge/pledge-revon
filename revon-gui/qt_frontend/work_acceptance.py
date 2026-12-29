@@ -13,8 +13,8 @@ LAYOUT = 'keystone_inspect_image_layout'
 PIXELS = 'keystone_verify_selection_pixels'
 DIGEST = 'keystone_file_fingerprint'
 READ_ONLY_OBSERVERS = frozenset(('visual', name) for name in
-                                ('file_fingerprint', 'verify_selection_pixels', 'inspect_image_layout', 'inspect_image_space',
-                                 'view_image', 'read_pdf', 'model3d_trace_layers'))
+                                ('file_fingerprint', 'verify_selection_pixels', 'inspect_image_layout', 'inspect_image_space', 'model3d_visfunc',
+                                 'model3d_trace_layers', 'view_image', 'read_pdf'))
 PRESERVE = re.compile(r'保留|保持|不变|不动|别动|不[得要]?[改动]|不能改|不覆盖|维持原样|未变|未改变|没变|unchanged|\b(?:keep|preserve|retain)\b|do not (?:modify|overwrite|change)', re.I)
 FOLLOW = re.compile(r'^(?:请|现在|接下来|再|然后|那就|\s)*(?:继续|接着|补验|沿用|对同一|核验刚才|再核验|复核刚才|上一轮|上次的|同一张|resume\b|continue\b|verify the same\b)', re.I)
 IMAGE_EDIT = re.compile(r'(?:移除|去掉|去除|删除|擦除|remove|erase).{0,34}(?:船|物体|对象|boat|object|左下|右下|左上|右上)|局部(?:修图|移除)|local image edit', re.I)
@@ -27,6 +27,13 @@ DIRECTIONS = dict(左='left_of', 右='right_of', 上='above', 下='below')
 COLOR = '[' + ''.join(COLORS) + ']'
 PAIR_COUNT = re.compile(rf'({COLOR})(?:色|船|和|、)*({COLOR})(?:色|两色|折纸船|船)*各([一二三四五六七八1-8])(艘|个|只)')
 PAIR_POSITION = re.compile(rf'({COLOR})[^，,；;]{{0,10}}?(?:在|位于)({COLOR})[^，,；;]{{0,7}}?([左右上下])')
+
+def is_observer(target):
+    # A connector's local descriptor includes a server dictionary. Never
+    # hash an arbitrary target or classify an MCP call as a visual read.
+    return (isinstance(target, tuple) and len(target)==2 and target[0]=='visual'
+            and isinstance(target[1],str) and target in READ_ONLY_OBSERVERS)
+
 
 # Treat an explicit positive instruction as a narrowing of a failed edit. A
 # coordinate appearing in a question, negation, or audit alone grants no write.
@@ -373,7 +380,7 @@ def bind_audit(state, result, arguments=None):
     return receipt
 
 
-def check_rows(state, audit, files, office_proof=None):
+def check_rows(state, audit, files, office_proof=None, *, geometry=None):
     edit = state.get('edit') or {}
     # Layout and survivor positions belong to the original edit result. The
     # mask comparison is a new observation of the current file at that path.
@@ -395,6 +402,8 @@ def check_rows(state, audit, files, office_proof=None):
     for row in state['requirements']:
         kind = row['kind']
         proof = values.get(kind)
+        if kind == 'other' and geometry:
+            proof = geometry.get(row['text'])
         if kind in ('office_link', 'office_body'):
             proof, problem = (office_proof or {}).get(kind, ('', ''))
         if state.get('observe_only') and read_only_clause(row):

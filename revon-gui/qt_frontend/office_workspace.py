@@ -18,7 +18,7 @@ from .office_slides import SLIDE, arrange, slide_order, validate_design
 
 EXTENSIONS = {"document": ".kdoc", "spreadsheet": ".ksheet", "presentation": ".kslides"}
 FIELDS = {
-    "document": r"P[1-9][0-9]{0,3}(?:\.(?:style|chart))?",
+    "document": r"P[1-9][0-9]{0,3}(?:\.(?:style|format|chart))?",
     "spreadsheet": r"(?:T[1-9][0-9]?\.)?(?:[A-Z]{1,2}[1-9][0-9]{0,3})|T[1-9][0-9]?\.(?:name|chart)",
     "presentation": rf"(?:{SLIDE.pattern}|slideOrder|slideTheme)",
 }
@@ -52,8 +52,11 @@ def validate(kind, field, value):
         raise ValueError("文件标题应为 1 至 120 个字符。")
     if kind == "presentation":
         validate_design(field, value)
-    if field.endswith(".style") and value not in ("paragraph", "heading", "bullet"):
-        raise ValueError("请选择正文、标题或列表。")
+    if field.endswith(".format"):
+        from .office_typography import validate_format
+        validate_format(value)
+    if field.endswith(".style") and value not in ("paragraph", "heading", "bullet", "numbered", "quote", "header", "footer", "note", "table"):
+        raise ValueError("请选择受支持的段落样式。")
     if field.endswith(".name") and (
         not value.strip() or len(value) > 31 or re.search(r"[\\/*?:\[\]]", value)
     ):
@@ -73,9 +76,25 @@ def check_embeds(fields):
         raise ValueError("单个文件最多支持 32 张工作表图表。")
 
 
+def _recent_entry(doc):
+    return dict(id=doc["id"], kind=doc["kind"], title=doc["fields"]["title"],
+                modified=doc["modified"], version=doc["version"], pending=len(doc["pending"]))
+
+
+def _file_stamp(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 class OfficeWorkspace:
-    def __init__(self, root):
+    def __init__(self, root, *, recent_cache=None):
         self.root = Path(root)
+        self._recent_cache = recent_cache
+
+    def _remember(self, path, stamp, doc):
+        if self._recent_cache is not None:
+            self._recent_cache[path] = (stamp, _recent_entry(doc))
+            if len(self._recent_cache) > 512:
+                self._recent_cache.pop(next(iter(self._recent_cache)))
 
     def folder(self):
         return workspace_path(self.root, "Office")
@@ -89,7 +108,10 @@ class OfficeWorkspace:
 
     def load(self, doc_id):
         try:
-            with ZipFile(self.location(doc_id)) as archive:
+            path = self.location(doc_id)
+            with ZipFile(path) as archive:
+                if self._recent_cache is not None:
+                    stamp = _file_stamp(os.fstat(archive.fp.fileno()))
                 item = archive.getinfo("model.json")
                 if item.file_size > MAX_BYTES:
                     raise ValueError("办公文件过大。")
@@ -119,6 +141,8 @@ class OfficeWorkspace:
                 if value is None:
                     raise ValueError("办公字段缺少内容。")
                 validate(d["kind"], key, value)
+            if self._recent_cache is not None:
+                self._remember(path, stamp, d)
             return d
         except (
             BadZipFile,
@@ -145,7 +169,8 @@ class OfficeWorkspace:
         path.parent.mkdir(exist_ok=True)
         data = json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode("utf8")
         if len(data) > MAX_BYTES or len(doc["fields"]) > 20000:
-            raise ValueError("此文件超出本地编辑容量。")
+            from .input_source import EditorCapacity
+            raise EditorCapacity("此文件超出本地编辑容量。")
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".office-")
         try:
             with os.fdopen(fd, "w+b") as stream:
@@ -153,7 +178,19 @@ class OfficeWorkspace:
                     archive.writestr("model.json", data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(tmp, self.location(doc["id"]))
+            target = self.location(doc["id"])
+            if self._recent_cache is not None:
+                written = _file_stamp(os.stat(tmp))
+            os.replace(tmp, target)
+            if self._recent_cache is not None:
+                # A post-write cache miss must never turn a committed edit into a failed one.
+                try:
+                    actual = _file_stamp(target.stat())
+                except OSError:
+                    self._recent_cache.pop(target, None)
+                else:
+                    if actual[:4] == written[:4]:
+                        self._remember(target, actual, doc)
         finally:
             Path(tmp).unlink(missing_ok=True)
 
@@ -200,6 +237,11 @@ class OfficeWorkspace:
             if p.suffix not in EXTENSIONS.values():
                 continue
             try:
+                if not chart_sources and self._recent_cache is not None:
+                    hit = self._recent_cache.get(p)
+                    if hit is not None and hit[0] == _file_stamp(p.stat(follow_symlinks=False)):
+                        rows.append(hit[1].copy())
+                        continue
                 d = self.load(p.name)
                 if chart_sources:
                     for key, value in d["fields"].items():
@@ -208,16 +250,7 @@ class OfficeWorkspace:
                                              modified=d["modified"], title=d["fields"]["title"],
                                              name=parse_chart(value).get("title") or key))
                     continue
-                rows.append(
-                    dict(
-                        id=d["id"],
-                        kind=d["kind"],
-                        title=d["fields"]["title"],
-                        modified=d["modified"],
-                        version=d["version"],
-                        pending=len(d["pending"]),
-                    )
-                )
+                rows.append(_recent_entry(d))
             except (ValueError, RuntimeError, OSError, KeyError, TypeError):
                 continue
         return sorted(rows, key=lambda row: row["modified"], reverse=True)
@@ -286,19 +319,7 @@ class OfficeWorkspace:
                 else:
                     self.record(d, changes, author, label)
             elif action in ("accept", "reject") and author == "user":
-                item = next(
-                    (x for x in d["pending"] if x["id"] == args.get("id")), None
-                )
-                if item is None:
-                    raise ValueError("建议已处理。")
-                if action == "accept":
-                    if any(
-                        fields.get(e["field"]) != e["before"] for e in item["changes"]
-                    ):
-                        raise ValueError("建议涉及的字段已变化，请拒绝后重新生成。")
-                    self.record(d, item["changes"], "ai", item["label"])
-                    d["history"][-1]["proposal"] = item["id"]
-                d["pending"].remove(item)
+                self._review(d, action, args)
             elif action == "undo" and author == "user":
                 who = args.get("author")
                 version = args.get("version")
@@ -342,6 +363,30 @@ class OfficeWorkspace:
                 raise ValueError("操作已取消。")
             self.save(d)
             return d
+
+    @classmethod
+    def _review(cls, d, action, args):
+        if "ids" in args:
+            if (set(args) != {"version", "ids"} or type(args["version"]) is not int
+                    or args["version"] != d["version"] or not d["pending"]
+                    or args["ids"] != [item["id"] for item in d["pending"]]):
+                raise ValueError("待审建议已变化，请重新核对后再批量处理。")
+            items = list(d["pending"])
+        else:
+            items = [item for item in d["pending"] if item["id"] == args.get("id")]
+            if not items:
+                raise ValueError("建议已处理。")
+        # Use one locked read/replace. Retain the per-card version sequence
+        # used by individual undo and by Work's proposal receipts.
+        for index, item in enumerate(items):
+            if index:
+                d["version"] += 1
+            if action == "accept":
+                if any(d["fields"].get(e["field"]) != e["before"] for e in item["changes"]):
+                    raise ValueError("建议涉及的字段已变化，请拒绝后重新生成。")
+                cls.record(d, item["changes"], "ai", item["label"])
+                d["history"][-1]["proposal"] = item["id"]
+            d["pending"].remove(item)
 
     @staticmethod
     def _suggest_fields(d, args):

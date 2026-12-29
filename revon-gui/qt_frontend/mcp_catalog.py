@@ -756,7 +756,7 @@ class McpCatalog(QObject):
         self._tool_schema = ''
         self._start('schema', lambda: self._request(self._presets[identifier], lambda client: client.schema(name)))
 
-    def chat_tools(self, workspace, *, remote_only=False):
+    def chat_tools(self, workspace, *, remote_only=False, row_filter=None):
         """Snapshot discovered tools for the current conversation."""
         output = {}
         if self.demo or self._busy:
@@ -768,6 +768,8 @@ class McpCatalog(QObject):
                     or (row.get('key') and not self._preset_ready(row))):
                 continue
             if remote_only and not self._remote_chat_endpoint(row):
+                continue
+            if row_filter is not None and not row_filter(row):
                 continue
             for tool in tools:
                 if row.get('key') == 'tencent-meeting' and tool['name'] not in MEETING_READ_TOOLS:

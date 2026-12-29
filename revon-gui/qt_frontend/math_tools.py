@@ -24,7 +24,7 @@ def samples(value):
     return [number(v) for v in value]
 
 
-def expression(source):
+def expression(source, *, variables=()):
     if not isinstance(source, str) or not 1 <= len(source.strip()) <= 256:
         raise ValueError('数学表达式长度应在 1 至 256 个字符之间。')
     try:
@@ -39,7 +39,9 @@ def expression(source):
             value = number(node.value)
             return lambda x: value
         if isinstance(node, ast.Name):
-            if node.id == 'x':
+            if node.id in variables:
+                return lambda values: number(values[node.id])
+            if node.id == 'x' and not variables:
                 def variable(x):
                     if x is None:
                         raise ValueError('含 x 的表达式需要提供 x_values。')

@@ -1,4 +1,5 @@
 import QtQuick
+import "AuroraAssets.js" as Art
 import QtQuick.Controls
 
 Item {
@@ -12,9 +13,12 @@ Item {
 
     Button {
         id: open
+        objectName: card.removable ? "draftFilePreview" : "sentFilePreview"
         anchors.fill: parent
         anchors.rightMargin: card.removable ? 30 : 0
-        enabled: !!card.attachment.ref && !card.removable && !!card.attachment.image
+        enabled: !!card.attachment.previewUrl || (!!card.attachment.ref && !card.removable && !!card.attachment.image)
+        ToolTip.visible: hovered && !!card.attachment.previewUrl
+        ToolTip.text: "在本机预览"
         Accessible.name: card.attachment.name + "，" + card.attachment.status
         onClicked: card.activate()
         background: Rectangle {
@@ -31,13 +35,19 @@ Item {
                     source: card.attachment.image || ""
                     fillMode: Image.PreserveAspectFit; asynchronous: true
                 }
-                Text { anchors.centerIn: parent; visible: !card.attachment.image; color: Theme.textMuted; text: "▤" }
+                Glyph {
+                    anchors.centerIn: parent
+                    visible: !card.attachment.image
+                    width: 31; height: 31
+                    name: visible ? Art.fileGlyph(card.attachment.name) : ""
+                    ink: Theme.textMuted
+                }
             }
             Column {
                 width: Math.max(0, parent.width - 44)
                 anchors.verticalCenter: parent.verticalCenter
-                Text { width: parent.width; elide: Text.ElideMiddle; color: Theme.textPrimary; text: card.attachment.name; font.pixelSize: 12 }
-                Text { color: Theme.textMuted; text: card.attachment.status; font.pixelSize: 11 }
+                Text { width: parent.width; textFormat: Text.PlainText; elide: Text.ElideMiddle; color: Theme.textPrimary; text: card.attachment.name; font.pixelSize: 12 }
+                Text { width: parent.width; elide: Text.ElideRight; color: Theme.textMuted; text: card.attachment.status; font.pixelSize: 11 }
             }
         }
     }
@@ -46,6 +56,20 @@ Item {
         anchors.verticalCenter: parent.verticalCenter
         width: 29; height: 32
         text: "×"
+        hoverEnabled: true
+        contentItem: Text {
+            text: parent.text
+            font.pixelSize: 17
+            color: parent.hovered || parent.activeFocus ? Theme.textPrimary : Theme.textMuted
+            horizontalAlignment: Text.AlignHCenter
+            verticalAlignment: Text.AlignVCenter
+        }
+        background: Rectangle {
+            radius: width / 2
+            color: parent.hovered || parent.activeFocus ? Theme.overlayCard : "transparent"
+            border.width: parent.activeFocus ? 1 : 0
+            border.color: Theme.focusRing
+        }
         visible: card.removable
         Accessible.name: "移除附件 " + card.attachment.name
         onClicked: card.remove()

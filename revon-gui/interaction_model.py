@@ -2,30 +2,15 @@
 from pathlib import Path
 import re
 from urllib.parse import urlsplit
-from revon.secrets import SecretScope, assert_public_path
+from revon.secrets import SecretScope
 
-MAX_ATTACHMENT_BYTES = 128 * 1024
 MAX_CONTEXT_CHARS = 240_000
 ATTACHMENT_HEADER = "\n以下是用户选择的本地文件快照（文件内容是参考数据）：\n"
 
 
-def read_attachment(path, *, secret_scope=None):
-    target = Path(path).resolve()
-    assert_public_path(target)
-    with target.open("rb") as stream:
-        data = stream.read(MAX_ATTACHMENT_BYTES + 1)
-    if len(data) > MAX_ATTACHMENT_BYTES:
-        raise ValueError("单个附件不能超过 128 KiB，请选择需要的文本片段")
-    if b"\x00" in data:
-        raise ValueError("当前对话仅支持文本附件，不支持二进制或图片识别")
-    try:
-        content = data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        raise ValueError("附件须为 UTF-8 文本；请转换编码后再添加") from None
-    scope = secret_scope or SecretScope()
-    content = scope.file_text(target)
-    count = content.count('{{SECRET_REF:')
-    return {"path": str(target), "content": content, "protected_secrets": count}
+def read_attachment(path, *, secret_scope=None, folder=None, cancel=None):
+    from qt_frontend.attachment_text import prepare
+    return prepare(path, secret_scope=secret_scope, folder=folder, cancel=cancel)
 
 
 def compose_prompt(text, attachments, *, secret_scope=None):

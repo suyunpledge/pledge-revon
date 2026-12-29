@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "name": "极光雪狐 · Aurora",
+  "size": [230, 236],
+  "facing": "right",
+  "motion": "aurora-01",
+  "states": {
+    "idle": { "sheet": "idle.png", "frames": 8, "fps": 3, "columns": 4 },
+    "walk": { "sheet": "steps.png", "frames": 8, "fps": 6, "columns": 4 }
+  }
+}

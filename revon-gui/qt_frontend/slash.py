@@ -68,7 +68,7 @@ def parse(text, *, models=(), model_titles=None, roles=()):
     if command == '/role':
         if not argument:
             return ('roles', '')
-        if argument in ('通用', 'general', 'none'):
+        if argument in ('通用', '通用助手', 'general', 'none'):
             return ('role', '')
         names = {name: rid for rid, name in roles}
         ids = {rid: rid for rid, _ in roles}

@@ -724,7 +724,12 @@ class BackendTests(unittest.TestCase):
             receipts = messages[slot - 4:slot]
             self.assertEqual([m.tool_call_id for m in receipts], ['t1', 't2', 't3', 't4'])
             self.assertNotIn(WORK_CONTEXT, messages[0].content)
-            self.assertIn(WORK_CONTEXT, json.loads(receipts[0].content)['content'])
+            handoff = json.loads(receipts[0].content)['content']
+            self.assertIn("当前已切换至 Work，继续处理同一条用户消息", handoff)
+            self.assertIn("keystone_read_file", handoff)
+            self.assertNotIn("keystone_read_range", handoff)
+            self.assertNotIn("keystone_tool_search", handoff)
+            self.assertNotIn("keystone_read_attachment", handoff)
             if len(stages) == 2:
                 self.assertIn('先进入 Work', json.loads(receipts[1].content)['error'])
                 self.assertIn('先进入 Work', json.loads(receipts[2].content)['error'])

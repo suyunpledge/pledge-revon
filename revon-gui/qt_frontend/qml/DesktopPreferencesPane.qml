@@ -17,6 +17,7 @@ Column {
         model: [
             ["startAtLogin", "power", "登录时启动 Revon", "Launch Revon at sign-in", "登录 Windows 后最小化启动。", "Start minimized after signing in to Windows."],
             ["showToolCalls", "workflow", "显示工具调用", "Show tool calls", "在任务消息中查看执行过程和工具结果。", "Show tool progress and results in the conversation."],
+            ["promptSuggestions", "sparkles", "下一句建议", "Prompt suggestions", "回复后额外请求一次当前模型，消耗模型额度。按 Tab 填入，不会自动发送。", "Uses one extra request to the current model after a reply. Tab inserts the suggestion without sending."],
             ["attachPastedPaths", "clipboard-paste", "粘贴路径转为附件", "Attach pasted paths", "将粘贴的本地文件引用添加为附件。", "Attach local files when pasting paths or file references."],
             ["notifications", "bell", "系统通知", "Desktop notifications", "任务结束或失败时通知。", "Notify when a task finishes or fails."],
             ["continueUnanswered", "message-circle-question", "无人回答时自动继续", "Continue unanswered questions", "普通问题等待五分钟后以空答案继续。权限审批仍须确认。", "Continue with an empty answer after five minutes. Permission prompts still require approval."],

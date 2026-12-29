@@ -65,9 +65,15 @@ def stage(source, destination, cache):
                         "Bypass", "-File", str(build / "edge/build.ps1")], env=env, check=True)
         bridge = destination / "build/edge"
         bridge.mkdir(parents=True)
+        executable = lock.get("bridge", "SagixWebView.exe")
+        if Path(executable).name != executable or not executable.endswith(".exe"):
+            raise ValueError("Invalid Sagix bridge filename")
+        if executable not in (destination / "edge_search.py").read_text("utf8"):
+            raise ValueError("Sagix bridge name and Python host disagree")
         for name in ("SagixWebView.exe", "Microsoft.Web.WebView2.Core.dll",
                      "Microsoft.Web.WebView2.WinForms.dll", "WebView2Loader.dll", "tabs-v2"):
-            shutil.copyfile(output / name, bridge / name)
+            target = executable if name == "SagixWebView.exe" else name
+            shutil.copyfile(output / name, bridge / target)
         with zipfile.ZipFile(sdk) as archive:
             for name in ("LICENSE.txt", "NOTICE.txt"):
                 (bridge / name).write_bytes(archive.read(name))

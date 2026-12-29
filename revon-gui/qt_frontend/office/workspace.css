@@ -1,0 +1,118 @@
+/* Keep the Revon shell. Thin application-coloured title bands distinguish active editors. */
+#editor[data-kind=document] { --title-band:#214b82; --title-end:#142941; }
+#editor[data-kind=spreadsheet] { --title-band:#12593e; --title-end:#112f2b; }
+#editor[data-kind=presentation] { --title-band:#853b27; --title-end:#3a2025; }
+#editor > header {
+  background:linear-gradient(108deg,var(--title-band),var(--title-end) 85%);
+  border-bottom:1px solid #ffffff14;
+}
+#editor #back,#editor #saveNow,#editor #undo,#editor #findText { color:#ebf4ff; }
+#editor #undo:disabled { opacity:.5; }
+#editor header #title { color:#fff; font-size:15px; }
+#editor header #saveState { color:#d1e4f0; font-size:12px; }
+#editor header #saveState.failed { color:#ffd0bc; }
+#editor header #commandSearch { color:#dae5f2; background:#0a162e52; border-color:#ffffff30; }
+#editor > header #export { color:#fff; border-color:#ffffff50; background:#ffffff14; }
+#editor > header #export:hover { background:#ffffff27; }
+#editor .ribbon-wrap { background:#121c2b; }
+#editor #ribbonTabs button[aria-selected=true] { color:var(--app-primary-border); }
+#editor #toolbar > #add { color:var(--app-primary-border); }
+#editor .ribbon-head { border-bottom:1px solid #ffffff08; }
+#editor nav#toolbar, #commandBand { background:#1b2738; border-color:#304155; }
+#editor #toolbar #styleButtons { border:1px solid #34445a; }
+#editor #toolbar [data-style=heading] { font-weight:650; color:#bfd8ff; }
+#wordFont { display:flex; align-items:center; gap:3px; }
+#editor #toolbar #fontMenu, #officeOverflow #fontMenu { width:114px; min-width:75px; }
+#editor #toolbar #sizeMenu, #officeOverflow #sizeMenu { width:65px; min-width:56px; }
+#wordFont select { color:var(--text); border:1px solid #425067; border-radius:5px; padding:3px; }
+#officeOverflow #wordFont { width:100%; }
+#officeOverflow #wordFont select { flex:auto; }
+#outline.k-document { padding-top:15px; }
+#outline.k-document h3 { font-size:14px; margin:0 4px 10px; font-weight:600; color:#dbe6f4; }
+#outlineSearch { width:100%; border:1px solid #33475e; border-radius:6px; font-size:13px; padding:6px 9px;
+  background:#0d1521; color:#e8f0fc; margin:0 0 8px; }
+#outlineSearch:focus { outline:1px solid var(--app-accent); }
+#outlineHits { display:block; font-size:12px; padding:2px 3px 9px; color:var(--text2); }
+#outline.searching .outline-filter { display:none; }
+#outline.k-document.titles-only.searching [data-outline]:not(.heading):not([hidden]) { display:block; }
+#outline.k-document.searching [data-outline] { white-space:normal; line-height:1.6; overflow-wrap:anywhere; }
+#outline.k-document mark { color:#e7f2ff; background:#23599d; border-radius:3px; }
+#outline.k-document button.heading { color:#d4e5fa; border-radius:6px; }
+#outline.k-document button[aria-current] { background:#203b61; color:white; }
+#editor #canvas:not(.grid) { background:#1c2635; padding:clamp(11px,1.7vw,25px); }
+#editor[data-kind=document] #canvas .paper {
+  border-radius:2px; max-width:818px; box-shadow:0 3px 15px #0003;
+  min-height:calc(100% - 12px);
+}
+#canvas .paper .heading { color:#214c80; margin-top:12px; margin-bottom:5px; }
+#canvas .paper .heading:first-child { margin-top:0; }
+#canvas .paper .quote { margin-top:6px; }
+#canvas .paper .word-table { margin:9px 0 14px; border-radius:4px; }
+#canvas .paper .word-table td { padding:6px 10px; }
+#canvas .paper .header { margin-bottom:13px; }
+#canvas .paper .header,#canvas .paper .footer { color:#53697f; }
+
+#editor #formulaActions { display:flex; align-items:center; gap:2px; }
+#editor #formulaActions button { height:23px; width:25px; padding:0; font-size:16px; border-radius:4px; }
+#formulaCancel { color:#f09286; }
+#formulaCommit { color:#65deb1; }
+#editor #toolbar [aria-pressed=true]#freezeRow,#editor #toolbar [aria-pressed=true]#fitColumns { color:#a2f3cd; background:#17433c; }
+#editor .grid table { overflow:visible; }
+#editor .grid tr th,#editor .grid td {
+  height:24px; border-color:#dce4e8; background-clip:padding-box;
+}
+#editor .grid tr > th { min-width:37px; padding:0 4px; font-size:11.5px; font-weight:500;
+  color:#4e6069; background:#eef2f4; }
+#editor .grid tr > th.active { color:#126038; background:#cbe8d9; }
+#editor .grid tr:first-child th { z-index:5; }
+#editor .grid tr:first-child th:first-child { z-index:6; }
+#editor .grid tr > th:first-child { top:auto; left:0; }
+#editor .grid tr:first-child > th:first-child { top:0; }
+#editor .grid td input { width:var(--sheet-col,86px); height:23px; font-size:13px; padding-inline:6px; }
+#editor .grid td input.formula:not(:focus) { background-image:none; }
+#editor .grid td.in-range { background:#e3f4e9; }
+#editor .grid.frozen tr:nth-child(2) > * {
+  position:sticky; top:24px; z-index:3; background-color:#f3f9f6; box-shadow:0 1px 0 #689d85;
+}
+#editor .grid.frozen tr:nth-child(2)>th { left:0; z-index:4; }
+#editor .grid.frozen tr:nth-child(2)>td input { color:#163d2f; font-weight:600; }
+#editor .grid.frozen tr:nth-child(2)>td.in-range { background:#c8e9d7; }
+
+#editor[data-kind=presentation] .slide-thumb { display:grid; grid-template-columns:22px minmax(0,1fr); align-items:start; gap:5px; margin:0 0 14px; }
+#editor[data-kind=presentation] .slide-thumb small { font-variant-numeric:tabular-nums; color:#b7c8d9; font-size:12px; }
+#editor[data-kind=presentation] .slide-thumb.on small { color:#ffb383; }
+#editor[data-kind=presentation] .slide-thumb .deck-board { border-radius:2px; margin:0; }
+#editor[data-kind=presentation] #canvas .deck-board { border-radius:2px; }
+#editor #canvas .slide-notes { margin-top:14px; padding:8px 10px; border-radius:6px; }
+#editor #canvas .slide-notes textarea { min-height:38px; height:42px; resize:vertical; }
+#editor #canvas .slide-notes textarea:focus { min-height:76px; }
+#editor #slideOverview { border-radius:5px; font-size:12px; height:23px; gap:5px; padding:2px 7px; }
+#slidesOverview { max-width:none; width:min(1040px,95vw); max-height:90vh; padding:16px; border-radius:14px;
+  color:var(--text); background:#131e2e; border:1px solid #3b4b63; }
+.sorter-head { display:flex; gap:10px; align-items:center; padding-bottom:10px; }
+.sorter-head button { padding:4px 10px; border-radius:5px; }
+#sorterRange { font-size:12px; color:#aec5da; }
+#slideGrid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(195px,100%),1fr)); gap:12px; max-height:70vh; overflow:auto; padding:5px; }
+#slideGrid .sorter-item { display:block; min-width:0; padding:7px; background:#1e2c40; border:1px solid #384864; border-radius:8px; }
+#slideGrid .sorter-item[aria-current=true] { border-color:#eb985f; background:#433032; }
+#slideGrid .sorter-item:hover { background:#2c425d; }
+#slideGrid .sorter-item > span { display:block; text-align:left; font-size:12px; font-weight:500;
+  margin-top:6px; overflow:hidden; text-overflow:ellipsis; color:#d6e2ee; }
+#slideGrid .deck-board { width:100%; pointer-events:none; }
+@media(max-width:610px) {
+  #editor #formulaActions button { width:19px; }
+  #editor #goCell { font-size:11px; padding-inline:3px; }
+  #editor #canvas .slide-notes { flex-wrap:wrap; }
+  #editor #slideOverview { font-size:0; padding:3px; gap:0; }
+  #editor #canvas .paper { padding:20px 15px; }
+  #editor[data-kind=presentation] .slide-thumb { grid-template-columns:minmax(0,1fr); gap:1px; }
+}
+@media(max-width:480px){
+  #editor header #saveState { font-size:0; }
+  #outline.k-document h3 { font-size:11px; }
+  #outlineSearch { font-size:11px; padding:5px; }
+  #editor #toolbar #fontMenu { width:98px; }
+  #editor #formulaBar .formula-fx { display:none; }
+  .sorter-head { gap:5px; font-size:12px; }
+  .sorter-head button { padding:3px 6px; }
+}

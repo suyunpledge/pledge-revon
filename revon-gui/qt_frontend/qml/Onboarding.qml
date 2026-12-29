@@ -87,18 +87,26 @@ Popup {
 
     contentItem: ColumnLayout {
         spacing: 14
-        Text {
+        AuroraIntro {
+            objectName: "guideWelcome"
             Layout.fillWidth: true
-            text: panel.showForm ? (panel.english ? "Quick model setup" : "一键配置模型")
-                  : panel.step === 0 ? (panel.english ? "Welcome to revon" : "欢迎使用 revon")
-                  : (panel.english ? "Choose your workspace mode" : "选择使用模式")
+            visible: !panel.showForm
+            title: panel.step === 0 ? (panel.english ? "Welcome to Revon" : "欢迎使用 Revon")
+                                     : (panel.english ? "Choose your workspace mode" : "选择使用模式")
+            detail: panel.step === 0 ? (panel.english ? "Choose the language for setup and workspace navigation." : "选择引导与工作台导航使用的语言。")
+                                     : (panel.english ? "You can change modes later in settings." : "之后可以在设置中重新选择。")
+            illustration: panel.step === 0 ? "aurora" : "explore"
+        }
+        Text {
+            visible: panel.showForm
+            Layout.fillWidth: true
+            text: panel.english ? "Quick model setup" : "一键配置模型"
             color: "#f3f6fa"; font.pixelSize: 24; font.weight: Font.DemiBold
         }
         Text {
+            visible: panel.showForm
             Layout.fillWidth: true; wrapMode: Text.Wrap
-            text: panel.showForm ? (panel.english ? "Use the provider’s defaults or enter an OpenAI-compatible API address." : "使用厂商预设，或填写 OpenAI 兼容接口地址。")
-                  : panel.step === 0 ? (panel.english ? "Choose the language for setup and workspace navigation." : "选择引导与工作台导航使用的语言。")
-                  : (panel.english ? "You can change modes later in settings." : "之后可以在设置中重新选择。")
+            text: panel.english ? "Use the provider’s defaults or enter an OpenAI-compatible API address." : "使用厂商预设，或填写 OpenAI 兼容接口地址。"
             color: "#a3b0c0"; font.pixelSize: 13
         }
         ColumnLayout {

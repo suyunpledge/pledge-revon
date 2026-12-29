@@ -63,7 +63,10 @@ def exercise(root):
         while not condition():
             if time.monotonic() > end:
                 raise AssertionError(description)
-            QTest.qWait(40)
+            # WebChannel requests now run on a Python worker. Give it an
+            # explicit scheduling point while waiting on the GUI thread.
+            app.processEvents()
+            time.sleep(.006)
 
     def js(code):
         results = []

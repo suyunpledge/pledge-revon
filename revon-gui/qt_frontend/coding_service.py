@@ -15,13 +15,18 @@ from revon.decisions import decision_mode
 from revon.secrets import redact
 from .terminal_service import coding_output
 from .coding_project import ProjectContext, install_project_tool
+from . import coding_team
 
 
 class CodingService:
-    def __init__(self, host):
+    def __init__(self, host, *, background=None):
         self.host = host
+        self.background = background
+        self.last_result = None
+        self.connector_scope = ''
+        self.connector_tools = []
         self.terminal = host.terminal
-        self.state = ModeState(host.home / 'gui/qt/coding')
+        self.state = host.coding.state.worker_view() if background else ModeState(host.home / 'gui/qt/coding')
         self.state.switch('development')
         self.runtime = None
         self.catalog = []
@@ -36,6 +41,13 @@ class CodingService:
         self._project_context = self._last_project = None
         self.cancel = threading.Event()
         self._initialize_lock = threading.Lock()
+        self._hint_id = ''
+        self._hint_cancel = threading.Event()
+        self.team = None
+        self.shared_contract = ''
+
+    def connector_call(self,name,args,cancel):
+        return self.host.code_connectors.call(self,name,args,cancel)
 
     def initialize(self):
         with self._initialize_lock:
@@ -55,6 +67,8 @@ class CodingService:
             runtime.bridge.agent.extra_system += (
                 '\nIn the Coding IDE, use ide_context for the active file, selected lines or unsaved text. '
                 'Project-relative file tools also work on unopened files. If a draft is unsaved this turn is read-only.')
+            if self.background:
+                runtime.guard_factory = self.background.single_guard
             self.runtime = runtime
             self.set_catalog(result['models'])
         self.publish()
@@ -66,8 +80,15 @@ class CodingService:
         pairs = {r['label']: self.runtime.catalog[r['id']] for r in rows}
         choices = model_choice_labels({pair: router.providers[pair[0]].base_url for pair in pairs.values()})
         self.model_choices = {key: choices[pair] for key, pair in pairs.items()}
+        executor=self.state.value('fullstack').get('executor')
+        if executor:
+            self.model=next((name for name,pair in pairs.items() if pair==tuple(executor)), '已失效 · '+executor[1])
+            self.selected_model_id=executor[1]
 
     def event(self, event):
+        if self.background:
+            self.background.event(event)
+            return
         data = event.get('data', event)
         if data.get('type') == 'model_request_usage':
             from .turn_usage import add_request
@@ -85,11 +106,13 @@ class CodingService:
                 'meta': {**(data.get('meta') or {}), 'execution_state': data.get('execution_state')}})
             if kind == 'tool_started':
                 receipt['outcome'] = '执行中'
+            if data.get('lane'):
+                receipt['name'] = data['lane'] + ' · ' + str(receipt.get('name') or data.get('tool') or '')
             self.host.emit('coding_receipt', receipt={**receipt, 'id': data['action_id']})
         if kind == 'tool_completed':
             changed = (data.get('meta') or {}).get('file_changes', ())
             paths = [c['path'] for c in changed if isinstance(c, dict) and isinstance(c.get('path'), str)]
-            if paths:
+            if paths and not data.get('lane'):
                 self.host.pages.refresh_documents(paths)
         output = coding_output(data)
         if output:
@@ -109,6 +132,8 @@ class CodingService:
             for i in (a.get('meta') or {}).get('change_ids', []) if isinstance(i, str)))
 
     def publish(self):
+        if self.background:
+            return
         rt = self.runtime
         changes = []
         for key, task in list(rt.tasks.items())[-50:] if rt else []:
@@ -116,13 +141,19 @@ class CodingService:
             ids = self.identifiers(record)
             if record.changes or record.diffs:
                 restored = bool(ids) and set(ids).issubset(record.reverted_change_ids)
-                changes.append(dict(id=key, count=len(record.changes), restored=restored,
+                paths = [Path(c['path']) for c in record.changes.values()]
+                lane = task.get('lane', '')
+                files = [(p.relative_to(self.host.workspace).as_posix() if lane and
+                          p.is_relative_to(self.host.workspace) else p.name) for p in paths]
+                stale = bool(self.team and self.team.board.id == task.get('team_id') and
+                             {p.casefold() for p in files}.intersection(p.casefold() for p in self.team.stale))
+                changes.append(dict(id=key, count=len(record.changes), restored=restored, lane=lane, stale=stale,
                     backups=record.deletion_backups,
-                    canRevert=bool(ids) and not restored and not any((a.get('meta') or {}).get('change_review_incomplete') for a in record.actions.values()),
-                    files=[Path(c['path']).name for c in list(record.changes.values())[:4]]))
+                    canRevert=bool(ids) and not restored and not stale and not any((a.get('meta') or {}).get('change_review_incomplete') for a in record.actions.values()),
+                    files=files[:4]))
         labels = {rt.catalog[r['id']]: r['label'] for r in self.catalog} if rt else {}
         roles = self.state.value('roles')
-        inherited = roles.get(self.role) or roles.get('default') or (rt.bridge.router.primary if rt else None)
+        inherited = roles.get(self.role) or roles.get('default') or (coding_team.default_route(rt.bridge.router) if rt else None)
         active_model_id = self.selected_model_id or (inherited[1] if inherited else '')
         active_key = self.model if self.selected_model_id else labels.get(tuple(inherited or ()))
         active_choice = self.model_choices.get(active_key, {})
@@ -130,21 +161,33 @@ class CodingService:
             project=self.host.workspace.name, locked='', busy=self.host.running, loading=False,
             queue=len(self.queue), planning=self.state.value('planning'), planningPolicy=self.state.value('planningPolicy'), model=self.model,
             role=self.role, simple=self.simple, models=['继承配置', *labels.values()],
+            fullstack=coding_team.stack_info(self, labels), team=self.team.state() if self.team else {},
+            sharedContract=self.shared_contract,
             modelChoices=self.model_choices, activeModelId=active_model_id,
             activeModelProvider=active_choice.get('provider', ''), activeModelIcon=active_choice.get('providerIcon', ''),
             roleModels={r: labels.get(tuple(p or ()), '继承配置') for r, p in roles.items()},
             contexts=[Path(p).name for p in self.contexts], hasDocument=bool(self.host.pages.active_document),
             tasks='\n'.join(self.events[-10:])[-12000:], events='\n'.join(self.events)[-12000:],
             todos=rt.evidence.todos if rt else [], canResume=bool(self.interrupted_request),
-            taskRunning=bool(rt and rt.busy and self._project_context is not None),
+            taskRunning=bool(self._project_context is not None and (rt and rt.busy or self.team and self.team.busy)),
             agents=[{'name': a.get('agent', a.get('name', 'Agent')), 'status': a.get('status', ''), 'output': str(a.get('output', ''))[:4000]}
                     for a in list(rt.evidence.agents.values())[-32:]] if rt else [], changes=changes))
 
     def message(self, role, body):
+        if self.background:
+            return
         self.host.emit('coding_message', message=dict(role=role, body=str(redact(body)), stamp=time.strftime('%H:%M')))
 
     def command(self, row):
         action, value = row.get('action'), row.get('value', '')
+        if action == 'dismissSuggestion':
+            if value == self._hint_id:
+                self._hint_cancel.set()
+                self._hint_id = ''
+            return
+        if action in ('send','delegate','retry','resume','cancel','new','restore','model','role','attach','attachPaths'):
+            self._hint_cancel.set()
+            self._hint_id = row.get('suggestion', '')
         if action == 'draft':
             version = row.get('version', 0)
             if isinstance(version, int) and version >= self.version:
@@ -152,10 +195,31 @@ class CodingService:
             return
         if action == 'cancel':
             self.cancel.set()
-            self.host.cancel.set()
+            # A stop in the foreground IDE must not cancel a Work-owned call.
+            if not self.host.active_call:
+                self.host.cancel.set()
             self.queue.clear()
             if self.runtime:
                 self.runtime.cancel()
+            return
+        if action == 'fullstack':
+            if self.host.running or self.queue:
+                raise ValueError('运行中的分工已锁定，任务结束后可以切换。')
+            payload = json.loads(value)
+            contract = payload.get('contract', self.shared_contract) if isinstance(payload,dict) else ''
+            if not isinstance(contract,str) or len(contract)>3200:
+                raise ValueError('共享约定最多 3,200 字符。')
+            if not isinstance(payload,dict):
+                raise ValueError('请选择开发模式。')
+            single_label = payload.get('executor')
+            if single_label is not None:
+                selected = self.pair(single_label)
+            coding_team.configure(self,value)
+            if single_label is not None:
+                self.selected_model_id = selected[1] if selected else ''
+                self.model = single_label
+            self.shared_contract = str(redact(contract.strip()))
+            self.publish()
             return
         if action == 'resume':
             if self.host.running or not self.interrupted_request:
@@ -168,6 +232,13 @@ class CodingService:
                 return
             if len(self.queue) >= 3:
                 raise ValueError('最多排队三个任务。')
+            if self.queue and self.team and self.interrupted_request:
+                raise ValueError('请先继续中断的前后端任务，或停止并清空队列。')
+            choice = coding_team.snapshot(self,self.shared_contract)
+            if self.team and self.team.busy and action == 'retry':
+                raise ValueError('双端任务仍在运行，请勿重复提交。')
+            if choice.mode == 'split' and action == 'delegate':
+                raise ValueError('前后端模式会直接运行两个开发师，请直接发送任务。')
             from config_model import load_user_layer
             from phase_client import planning_selection
             settings = load_user_layer(self.host.home)
@@ -178,7 +249,7 @@ class CodingService:
                 project = ProjectContext.capture(self.host.pages, self.contexts, row.get('focus'))
             from .desktop_skills import selected_skill
             request = (prompt, action == 'delegate', self.model, self.role, planning, project, planner,
-                       decision_mode(settings), selected_skill(self.host.home, self.host.workspace))
+                       decision_mode(settings), selected_skill(self.host.home, self.host.workspace), self._hint_id, choice)
             if self.host.running:
                 self.queue.append(request)
             else:
@@ -193,6 +264,8 @@ class CodingService:
             self.role = value
         elif action == 'model':
             selected = self.pair(value)
+            saved=self.state.value('fullstack')
+            self.state.configure_fullstack(saved['mode'], saved.get('frontend'),saved.get('backend'),executor=selected)
             self.selected_model_id = selected[1] if selected else ''
             self.model = value
         elif action == 'roleModel':
@@ -258,15 +331,21 @@ class CodingService:
                 raise ValueError('Coding 工作区已切换，请在新项目中重新发送任务。')
             project.read_only |= self.host.pages.unsaved
             read_only = project.read_only
+            choice = modes[3] if len(modes)>3 else coding_team.Choice('standard')
             self.interrupted_request = None
             if not resume_task:
+                previous = self.team
+                self._forget_team()
+                if choice.mode == 'split':
+                    self.team = coding_team.CodeTeam(self,choice.assignment,project,prompt,previous)
                 self.turn_usage = {}
             starting_usage = self.turn_usage
             self.last_prompt = prompt
             self._last_project = project
             self.message('user', '继续未完成的任务' if resume_task else prompt)
             self.runtime.bridge.agent.action_executor.trusted_native = not read_only and self.host.profile != 'sandbox'
-            self.status = '正在只读分析未保存的项目…' if read_only else '正在处理…'
+            self.status = ('正在只读分析未保存的项目…' if read_only else
+                           '前端与后端并行开发中…' if choice.mode == 'split' else '正在处理…')
             self.publish()
             self._project_context = project
             agent = self.runtime.bridge.agent
@@ -274,34 +353,83 @@ class CodingService:
                                              planner=planner, ask_user=self.host.ask_question)
             try:
                 from .desktop_skills import task_skill
+                from .project_extensions import code_scope
+                self.host.code_connectors.open(self, read_only)
                 skill_context = task_skill(self.host.home, self.host.workspace, modes[1]) if len(modes) > 1 else ''
-                result = self.runtime.run(prompt, explicit_model=self.pair(label), role=role,
-                    permission='read-only' if read_only else self.host.permission_mode, planning=planning, planning_model=planner,
-                    contexts=project.attachments(), delegate=delegate, cancellation=self.cancel, resume_task=resume_task,
-                    **({'skill_context': skill_context} if skill_context else {}))
+                if choice.mode == 'split':
+                    if not self.team or (resume_task and self.team.board.id != resume_task):
+                        raise ValueError('协作会话已变化，无法沿用之前的执行现场。')
+                    result = self.team.run(planning=planning, planner=planner, decisions=modes[0],
+                                           skill=skill_context, resume=bool(resume_task))
+                else:
+                    with coding_team.single_role(agent, choice.mode == 'single'), code_scope(agent,self,read_only):
+                        result = self.runtime.run(prompt, explicit_model=choice.model or self.pair(label), role=role,
+                            permission='read-only' if read_only else self.host.permission_mode,
+                            planning=planning, planning_model=planner, contexts=project.attachments(),
+                            delegate=delegate, cancellation=self.cancel, resume_task=resume_task,
+                            **({'skill_context': skill_context} if skill_context else {}))
             finally:
+                self.host.code_connectors.release(self)
                 agent.decision_handler = None
                 self._project_context = None
                 self.host.pages.refresh_documents()
+            self.last_result = result
             if self.turn_usage is starting_usage and result.get('usage'):
                 from .turn_usage import add_report
                 self.turn_usage = add_report(starting_usage, result['usage'])
             if result.get('can_resume'):
-                self.interrupted_request = (request, self.runtime.last_task_id)
+                self.interrupted_request = (request, self.team.board.id if self.team else self.runtime.last_task_id)
             resume_task = None
-            self.message('assistant', result.get('text') or result.get('output') or json.dumps(result, ensure_ascii=False, indent=2))
+            reply = result.get('text') or result.get('output')
+            self.message('assistant', reply or json.dumps(result, ensure_ascii=False, indent=2))
             self.status = '已停止' if self.cancel.is_set() else '任务结束'
+            if self.team and not result.get('ok') and not self.cancel.is_set():
+                self.status = '协作结果待核对'
             if result.get('stopped') == 'error' and self.interrupted_request:
                 self.status = '模型连接中断，可继续'
             with self.host.lock:
-                request = self.queue.pop(0) if self.queue and not self.cancel.is_set() else None
+                paused = self.team and self.interrupted_request
+                request = self.queue.pop(0) if self.queue and not paused and not self.cancel.is_set() else None
+                if (not self.team and not request and len(modes) > 2 and modes[2] and modes[2] == self._hint_id
+                        and not self.draft and result.get('ok') and isinstance(reply, str) and not self.cancel.is_set()):
+                    self._suggest(modes[2], prompt, reply)
         self.publish()
+
+    def _suggest(self, ticket, prompt, reply):
+        from .prompt_suggestions import inputs, launch, output_options
+        from revon.phase_models import phase_router
+        task = self.runtime.tasks.get(self.runtime.last_task_id, {})
+        router = task.get('router')
+        if not router:
+            return
+        cancel = self._hint_cancel = threading.Event()
+        def ask():
+            data = inputs(prompt, reply)
+            if not data or cancel.is_set():
+                return None
+            selected = phase_router(router, router.primary, None)
+            selected.retries_per_provider = 0
+            return selected.complete(data, **output_options(router.primary[1]), cancel_event=cancel)
+        def done(text, usage):
+            from .turn_usage import add_request
+            from dataclasses import asdict, is_dataclass
+            with self.host.lock:
+                if ticket != self._hint_id or cancel.is_set():
+                    return
+                counts = asdict(usage) if is_dataclass(usage) else usage
+                if isinstance(counts, dict):
+                    self.turn_usage = add_request(self.turn_usage, counts, model=router.primary[1], executor=False)
+                self.host.emit('coding_suggestion', id=ticket, text=text, usage=self.turn_usage)
+        launch(cancel, ask, done)
 
     def operation(self, action, value):
         self.initialize()
         rt = self.runtime
         if self.host.pages.unsaved and action in {'revert', 'restore', 'new'}:
             raise ValueError('请先保存或放弃编辑器修改。')
+        if action in ('new', 'restore'):
+            self._forget_team()
+            self.shared_contract = ''
         if action == 'new':
             self.interrupted_request = None
             self.last_prompt, self._last_project = '', None
@@ -329,7 +457,11 @@ class CodingService:
             self.host.emit('coding_message', message=None)
             self.message('assistant', json.dumps(result, ensure_ascii=False, indent=2))
         elif action == 'review':
-            self.message('assistant', json.dumps(rt.review(), ensure_ascii=False, indent=2))
+            if self.team:
+                self.status = self.team.recheck()
+                self.message('assistant', self.status)
+            else:
+                self.message('assistant', json.dumps(rt.review(), ensure_ascii=False, indent=2))
         elif action == 'tests':
             if self.host.profile == 'sandbox':
                 raise PermissionError('执行项目代码需要手动批准或完全访问权限。')
@@ -348,12 +480,22 @@ class CodingService:
             if action == 'revert' and result['canRevert'] and self.host.approve('回退本次代码修改', result):
                 result = rt.review_recorded_changes(ids, revert=True, permission=self.host.permission_mode)
                 record.reverted_change_ids.update(ids)
+                if self.team:
+                    self.status=self.team.reverted(record)
                 self.host.pages.output('development', result)
                 self.host.pages.refresh_documents()
         self.publish()
 
+    def _forget_team(self):
+        if self.team:
+            self.team.close()
+            self.team = None
+
     def close(self):
+        self._hint_cancel.set()
         self.cancel.set()
+        if self.team and not self.team.busy:
+            self._forget_team()
         if self.runtime:
             self.runtime.cancel()
             if not self.runtime.busy:

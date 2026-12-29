@@ -136,6 +136,7 @@ class OrganicExportTests(unittest.TestCase):
         result = measure(drawing.getvalue(),dict(height_mm=150,layers=[
             dict(name='figure',outline=rough,offset_mm=0,thickness_mm=8,depth_mm=5)]),Event())
         self.assertEqual(result['silhouette_method'],'pixels')
+        self.assertGreater(result['projection_iou'], result['seed_iou'])
         mesh, meta = compile_spec(result['spec'])
         glb = encode(mesh,'glb',front=meta['front_surface'])
         body = decode(glb,'glb')

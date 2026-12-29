@@ -31,6 +31,8 @@ class DevelopmentRuntime:
         self.emit = emit or (lambda event: None)
         self._owns_bridge = bridge is None
         self._model_router_factory = model_router_factory
+        # Host-only hook. This is not part of the wire request.
+        self.guard_factory = None
         if bridge is not None and probes is not None:
             raise ValueError('Configure probes on the borrowed bridge before attaching it')
         self._probes = probes
@@ -239,7 +241,7 @@ class DevelopmentRuntime:
                 agent.cancellation_event = self._cancel_event
                 if snap.mode == WorkMode.DEVELOPMENT:
                     from .guard import FileRevisionGuard
-                    agent.file_guard = FileRevisionGuard(self.bridge.workspace)
+                    agent.file_guard = (self.guard_factory or FileRevisionGuard)(self.bridge.workspace)
                     if planning == 'none':
                         # Direct replies skip the host's separate contemplation request.
                         # Provider-native reasoning remains governed by model adaptation.

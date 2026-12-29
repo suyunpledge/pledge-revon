@@ -4,7 +4,7 @@ from pathlib import Path
 from PySide6.QtCore import QFileSystemWatcher, QObject, Property, QSettings, Signal, Slot
 
 
-_DEFAULTS = {"showToolCalls": True, "attachPastedPaths": True, "notifications": False,
+_DEFAULTS = {"showToolCalls": True, "attachPastedPaths": True, "notifications": False, "promptSuggestions": True,
              "continueUnanswered": False, "keepAwake": False}
 
 
@@ -50,6 +50,7 @@ class DesktopPreferences(QObject):
             self.changed.emit()
 
     showToolCalls = Property(bool, lambda s: s._values["showToolCalls"], notify=changed)
+    promptSuggestions = Property(bool, lambda s: s._values["promptSuggestions"], notify=changed)
     attachPastedPaths = Property(bool, lambda s: s._values["attachPastedPaths"], notify=changed)
     continueUnanswered = Property(bool, lambda s: s._values["continueUnanswered"], notify=changed)
     notifications = Property(bool, lambda s: s._values["notifications"], notify=changed)

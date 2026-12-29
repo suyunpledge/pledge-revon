@@ -18,6 +18,9 @@ if __name__ == "__main__":
     sys.path.insert(0, str(root))
     import revon_host
     from edge_tabs import installed_runtime
+    from edge_search import HOST
+    if not HOST.is_file() or HOST.parent.resolve() != (root / "build/edge").resolve():
+        raise SystemExit("Bundled Sagix bridge missing or outside this installation")
     version = installed_runtime()
     tools = json.loads((root / "sagix-tools.json").read_text("utf8"))
     if not version or not NAMES.issubset({tool["name"] for tool in tools}):

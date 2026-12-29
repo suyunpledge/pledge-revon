@@ -387,6 +387,11 @@ FocusScope {
     Column {
         visible: !gallery.count
         x: (parent.width-width)/2; y: sky.height*0.40; spacing: 14
+        AuroraArt {
+            scene: "fox"; width: 58; height: 54; ground: "#080e1c"
+            anchors.horizontalCenter: parent.horizontalCenter
+            visible: sky.height >= 360
+        }
         Text { text: gallery.label("没有匹配的模型", "No matching models"); font.pixelSize: 19; color: Theme.textPrimary }
         AbstractButton {
             objectName: "auroraReset"

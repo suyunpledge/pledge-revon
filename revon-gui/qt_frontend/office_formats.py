@@ -1,18 +1,18 @@
 """Bounded Office interchange. Imported files stay intact; exports are new files."""
 
 import ast
-import csv
+from functools import lru_cache
 import io
 import math
 import operator
 from pathlib import Path
 import re
 import uuid
-from zipfile import ZipFile
 
 from .local_tool_runtime import workspace_path
 from .office_charts import CHART_FIELD, chart_scene, parse_chart
-from .office_chart_excel import add_excel_chart, read_excel_chart
+from .office_chart_excel import add_excel_chart
+from .office_import import import_file, export_word
 from .office_values import numeric
 
 FORMATS = {"document": ".docx", "spreadsheet": ".xlsx", "presentation": ".pptx"}
@@ -23,6 +23,16 @@ OPS = {
     ast.Div: operator.truediv,
 }
 CELL = re.compile(r"([A-Z]{1,2})([1-9][0-9]{0,3})\Z")
+CELL_TOKEN = re.compile(r"(?<![A-Z0-9.])[A-Z]{1,2}[1-9][0-9]{0,3}(?![A-Z0-9.])")
+
+
+@lru_cache(maxsize=256)
+def _formula_tree(template):
+    """Share the bounded syntax of filled-down formulas, never their cell values."""
+    tree = ast.parse(template, mode="eval")
+    if sum(1 for _ in ast.walk(tree)) > 120:
+        raise ValueError
+    return tree.body
 
 
 def col_num(name):
@@ -98,15 +108,22 @@ def calculated(fields):
         )
         if not re.fullmatch(r"[A-Z0-9.+*/() \t-]+", expression):
             raise ValueError
-        tree = ast.parse(expression, mode="eval")
-        if sum(1 for _ in ast.walk(tree)) > 120:
-            raise ValueError
+        references = {}
+
+        def placeholder(match):
+            token = f"_{len(references)}"
+            references[token] = match[0]
+            return token
+
+        # The original grammar excludes underscores. A placeholder cannot alias
+        # a literal input, and exponents such as 1E3 stay part of the number.
+        tree = _formula_tree(CELL_TOKEN.sub(placeholder, expression))
 
         def evaluate(node):
             if isinstance(node, ast.Constant) and type(node.value) in (int, float):
                 return float(node.value)
-            if isinstance(node, ast.Name) and CELL.fullmatch(node.id):
-                return float(referenced(node.id) or 0)
+            if isinstance(node, ast.Name) and node.id in references:
+                return float(referenced(references[node.id]) or 0)
             if isinstance(node, ast.BinOp) and type(node.op) in OPS:
                 return OPS[type(node.op)](evaluate(node.left), evaluate(node.right))
             if isinstance(node, ast.UnaryOp) and isinstance(
@@ -117,7 +134,7 @@ def calculated(fields):
                 )
             raise ValueError
 
-        result = evaluate(tree.body)
+        result = evaluate(tree)
         if not math.isfinite(result):
             raise ValueError
         cache[key] = format(result, ".15g")
@@ -148,112 +165,11 @@ def indices(fields, prefix):
     )
 
 
-def import_file(path):
-    path = Path(path)
-    ext = path.suffix.lower()
-    if not path.is_file() or path.stat().st_size > 20 * 1024 * 1024:
-        raise ValueError("请选择 20 MB 以内的办公文件。")
-    if ext in FORMATS.values():
-        with ZipFile(path) as pack:
-            entries = pack.infolist()
-            if (
-                len(entries) > 3500
-                or sum(e.file_size for e in entries) > 70 * 1024 * 1024
-            ):
-                raise ValueError("文件展开后超出导入容量。")
-    fields = {}
-    if ext in (".docx", ".md", ".txt"):
-        if ext == ".docx":
-            from docx import Document
-            from docx.oxml.ns import qn
-            from .office_chart_ooxml import read_chart
-
-            for i, p in enumerate(Document(path).paragraphs, 1):
-                fields["P" + str(i)] = p.text
-                for node in p._p.xpath(".//c:chart"):
-                    part = p.part.related_parts.get(node.get(qn("r:id")))
-                    if part is not None and (embedded := read_chart(part.blob)):
-                        fields[f"P{i}.chart"] = embedded
-                        fields[f"P{i}"] = p.text.removesuffix("\n")
-                        break
-                style = p.style.name if p.style else ""
-                if style.startswith(("Heading", "Title", "List Bullet")):
-                    fields[f"P{i}.style"] = "bullet" if "Bullet" in style else "heading"
-        else:
-            fields = {
-                f"P{i}": s
-                for i, s in enumerate(
-                    path.read_text(encoding="utf-8-sig").splitlines(), 1
-                )
-            }
-        return "document", fields
-    if ext in (".xlsx", ".csv"):
-        if ext == ".xlsx":
-            import openpyxl
-
-            book = openpyxl.load_workbook(
-                path, read_only=True, data_only=False, keep_links=False
-            )
-            try:
-                rows = {}
-                total = 0
-                for i, sheet in enumerate(book, 1):
-                    if i > 32 or (sheet.max_row or 0) * (sheet.max_column or 0) > 80000:
-                        raise ValueError("工作表超出导入容量。")
-                    data = rows[sheet.title] = {}
-                    for n, row in enumerate(sheet.values, 1):
-                        for col, v in enumerate(row, 1):
-                            if v is not None:
-                                data[col_name(col) + str(n)] = str(v)
-                                total += 1
-                        if total > 20000:
-                            raise ValueError("表格超出导入容量。")
-                helpers = set()
-                charts = {}
-                for sheet in book:
-                    chart = read_excel_chart(book, sheet, rows)
-                    if chart:
-                        charts[sheet.title], helper = chart
-                        helpers.add(helper)
-                for i, name in enumerate((n for n in rows if n not in helpers), 1):
-                    fields[f"T{i}.name"] = name
-                    if name in charts:
-                        fields[f"T{i}.chart"] = charts[name]
-                    prefix = "" if i == 1 else f"T{i}."
-                    fields.update((prefix + k, v) for k, v in rows[name].items())
-            finally:
-                book.close()
-        else:
-            with path.open(encoding="utf-8-sig", newline="") as stream:
-                for r, row in enumerate(csv.reader(stream), 1):
-                    for c, v in enumerate(row, 1):
-                        if v:
-                            fields[col_name(c) + str(r)] = v
-                    if len(fields) > 20000:
-                        raise ValueError("表格超出导入容量。")
-        return "spreadsheet", fields
-    if ext == ".pptx":
-        from .office_powerpoint import read_presentation
-        return "presentation", read_presentation(path)
-    raise ValueError("支持 docx、xlsx、pptx、md、txt 和 csv。")
-
-
 def export_file(workspace, d):
     f, kind = d["fields"], d["kind"]
     out = io.BytesIO()
     if kind == "document":
-        from docx import Document
-
-        book = Document()
-        for i in indices(f, "P"):
-            key = f"P{i}"
-            style = {"heading": "Heading 1", "bullet": "List Bullet"}.get(
-                f.get(key + ".style"), "Normal"
-            )
-            paragraph = book.add_paragraph(f.get(key, ""), style)
-            if key + ".chart" in f:
-                from .office_chart_ooxml import add_word_chart
-                add_word_chart(paragraph, f[key + ".chart"])
+        book = export_word(f, indices(f, "P"))
     elif kind == "presentation":
         from .office_powerpoint import build_presentation
         book = build_presentation(f)

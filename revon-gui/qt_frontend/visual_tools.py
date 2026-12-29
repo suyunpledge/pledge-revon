@@ -35,13 +35,17 @@ def tools(provider, *, chat=False):
                 else 'Inspect a current conversation image attachment or a workspace PNG, JPEG or WebP.')
         catalog['view_image'] = desc, obj({'path': PATH}, 'path')
         if not chat:
-            catalog['office_render'] = ('Inspect a saved Office page, slide or worksheet chart as a PNG. '
+            catalog['office_render'] = ('Inspect a saved Office page, slide or worksheet chart as a PNG with '
+                'built-in VisFunc layout audit (overlaps, clipping and chart readability). '
                 'For spreadsheets page is the sheet number (2 for T2.chart).',
                 obj({'id': {'type': 'string', 'description': 'File ID from office_list.'}, 'page': PAGE}, 'id'))
     if not chat:
+        from revon.model3d import visfunc
         from revon.model3d import visfunc_layers
+        catalog['model3d_visfunc'] = (visfunc.DESCRIPTION + ' Work accepts uploaded image references.',
+                                     obj(visfunc.FIELDS, 'path', 'width_mm'))
         catalog['model3d_trace_layers'] = (visfunc_layers.DESCRIPTION,
-                                          obj(visfunc_layers.FIELDS, 'path', 'height_mm'))
+                                          obj(visfunc_layers.FIELDS, 'path'))
         from .image_removal import REGIONS
         from .object_layout import OBJECT_LAYOUT
         catalog['file_fingerprint'] = ('Read the SHA-256 of a public workspace file for a before/after preservation check.',
@@ -102,6 +106,80 @@ def tools(provider, *, chat=False):
             'description': desc, 'parameters': schema}}, ('visual', key)) for key, (desc, schema) in catalog.items()}
 
 
+def _office_visfunc_audit(doc, state, page):
+    """Run VisFunc layout_audit on the rendered Office page/slide/chart for actionable agent feedback."""
+    from .office_charts import layout_audit
+    kind = doc.get('kind')
+    if kind == 'spreadsheet':
+        audit = dict((state.get('chartScene') or {}).get('audit') or {})
+        return audit or None
+    if kind == 'presentation':
+        order = state.get('slideOrder') or []
+        if not 1 <= page <= len(order):
+            return None
+        slide_id = order[page - 1]
+        fields = state.get('fields') or {}
+        design = state.get('slideDesign') or {}
+        layouts = design.get('layouts') or {}
+        layout_name = fields.get(f'{slide_id}.layout') or 'content'
+        has_right = bool(fields.get(f'{slide_id}.right'))
+        has_table = bool(fields.get(f'{slide_id}.table'))
+        embedded_chart = (state.get('embedded') or {}).get(f'{slide_id}.chart')
+        variant = int(has_right) + 2 * int(has_table or bool(embedded_chart))
+        scenes = layouts.get(layout_name) or layouts.get('content') or ()
+        if not scenes or variant >= len(scenes):
+            return None
+        scene = scenes[variant]
+        boxes = {}
+        for role, box in (scene.get('boxes') or {}).items():
+            key = slide_id if role == 'title' else f'{slide_id}.{role}'
+            if fields.get(key):
+                x, y, w, h = box[:4]
+                boxes[role] = (x, y, x + w, y + h)
+        if has_table:
+            tx, ty, tw, th = (54, 225, 400, 265) if embedded_chart else scene.get('table', (54, 225, 852, 265))
+            boxes['table'] = (tx, ty, tx + tw, ty + th)
+        if embedded_chart:
+            cx, cy, cw, ch = (470, 225, 436, 265) if has_table else scene.get('table', (54, 225, 852, 265))
+            boxes['chart'] = (cx, cy, cx + cw, cy + ch)
+        audit = dict(layout_audit(boxes, 960, 540), method='VisFunc slide box layout audit', slide=slide_id)
+        chart_audit = (embedded_chart or {}).get('audit') if isinstance(embedded_chart, dict) else None
+        if isinstance(chart_audit, dict):
+            audit['chart_overlaps'] = list(chart_audit.get('overlaps') or [])
+            audit['chart_clipped'] = list(chart_audit.get('clipped') or [])
+        return audit
+    if kind == 'document':
+        embedded = state.get('embedded') or {}
+        overlaps, clipped = [], []
+        for field, chart in embedded.items():
+            ca = chart.get('audit') if isinstance(chart, dict) else None
+            if not isinstance(ca, dict):
+                continue
+            for pair in ca.get('overlaps') or ():
+                overlaps.append(f'{field}:{pair}')
+            for item in ca.get('clipped') or ():
+                clipped.append(f'{field}:{item}')
+        if embedded:
+            return {'method': 'VisFunc document chart audit', 'charts': len(embedded),
+                    'overlaps': overlaps, 'clipped': clipped}
+    return None
+
+
+def _visfunc_summary(audit):
+    if not isinstance(audit, dict):
+        return ''
+    overlaps = list(audit.get('overlaps') or []) + list(audit.get('chart_overlaps') or [])
+    clipped = list(audit.get('clipped') or []) + list(audit.get('chart_clipped') or [])
+    if not overlaps and not clipped:
+        return ' VisFunc 版式核验通过（无标签或区块重叠/越界）。'
+    issues = []
+    if overlaps:
+        issues.append(f'{len(overlaps)} 处重叠')
+    if clipped:
+        issues.append(f'{len(clipped)} 处越界截断')
+    return ' VisFunc 检出 ' + '、'.join(issues) + '，建议调整标题、图例或版式后再复核。'
+
+
 def render(state, number, cancel):
     payload = json.dumps([state, number], ensure_ascii=True).encode('ascii')
     if len(payload) > 6 * 1024 * 1024:
@@ -130,19 +208,14 @@ def render(state, number, cancel):
 
 
 def pdf_text(path, number, workspace):
-    from PySide6.QtCore import QBuffer, QIODevice
-    from PySide6.QtPdf import QPdfDocument
+    from .input_source import source, pdf_document
     if path.suffix.lower() != '.pdf':
         raise ValueError('请提供 PDF 文件。')
-    device = QBuffer()
-    device.setData(read_public_bytes(path, limit=16 * 1024 * 1024, root=workspace))
-    device.open(QIODevice.OpenModeFlag.ReadOnly)
-    pdf = QPdfDocument()
-    pdf.load(device)
-    count = pdf.pageCount()
-    if not 1 <= number <= count:
-        raise ValueError('PDF 未能打开或页码超出范围。')
-    content = pdf.getAllText(number - 1).text() or '这页没有可提取的文本。'
+    with source(path, root=workspace) as stream, pdf_document(stream) as pdf:
+        count = pdf.pageCount()
+        if not 1 <= number <= count:
+            raise ValueError('PDF 未能打开或页码超出范围。')
+        content = pdf.getAllText(number - 1).text() or '这页没有可提取的文本。'
     return {'ok': True, 'content': redact(content[:16000]), 'meta': {'page': number, 'pages': count, 'truncated': len(content) > 16000}}
 
 
@@ -194,17 +267,24 @@ def call(target, args, workspace, folder, cancel, *, chat=False, uploads=None, s
         if key == 'remove_extra_image_object':
             from .image_removal import remove_extra
             return remove_extra(workspace, args, cancel)
-        if key == 'model3d_trace_layers':
-            from revon.model3d import visfunc_layers
+        if key in ('model3d_visfunc', 'model3d_trace_layers'):
+            from revon.model3d import visfunc, visfunc_layers
             from hashlib import sha256
             from .image_space import image_source
             from .work_png import LIMIT
             path, root, expected = image_source(workspace, folder, uploads, args.get('path'))
-            raw = read_public_bytes(path, limit=LIMIT, root=root)
+            raw = read_public_bytes(path, limit=LIMIT if expected else visfunc.LIMIT, root=root)
             if expected and sha256(raw).hexdigest() != expected:
                 raise ValueError('上传的图片快照已改变，请重新添加。')
+            if key == 'model3d_visfunc':
+                recipe = visfunc.measure(raw, args, cancel)
+                return {'ok': True, 'content': visfunc.content(recipe)}
             recipe = visfunc_layers.measure(raw, args, cancel)
-            return {'ok': True, 'content': json.dumps(recipe, ensure_ascii=False, separators=(',',':'), allow_nan=False)}
+            guide_bytes = recipe.pop('guide_image_bytes', None)
+            out = {'ok': True, 'content': visfunc.content(recipe)}
+            if guide_bytes:
+                out['_visual_observation'] = ('image/jpeg', base64.b64encode(guide_bytes).decode('ascii'))
+            return out
         if key == 'inspect_image_space':
             from .image_space import SceneReader
             return (scene_reader or SceneReader()).inspect(workspace, folder, uploads, args, cancel)
@@ -254,7 +334,11 @@ def call(target, args, workspace, folder, cancel, *, chat=False, uploads=None, s
             image = image_data(stage / name, root=exports)
             if cancel.is_set():
                 raise ValueError('操作已取消。')
-        return {'ok': True, 'content': '已渲染并提供页面图片。', '_visual_observation': image,
-                'meta': {'attachment': identifier + '/' + name, 'version': doc['version'], 'page': page, 'pages': total}}
+        visfunc_audit = _office_visfunc_audit(doc, state, page)
+        meta = {'attachment': identifier + '/' + name, 'version': doc['version'], 'page': page, 'pages': total}
+        if visfunc_audit is not None:
+            meta['visfunc_audit'] = visfunc_audit
+        return {'ok': True, 'content': '已渲染并提供页面图片。' + _visfunc_summary(visfunc_audit),
+                '_visual_observation': image, 'meta': meta}
     except (OSError, ValueError, KeyError, TypeError, ToolFailure) as exc:
         return {'ok': False, 'error': str(exc), 'meta': {'execution_state': 'not_started'}}

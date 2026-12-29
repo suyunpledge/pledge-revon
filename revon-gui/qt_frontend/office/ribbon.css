@@ -1,0 +1,215 @@
+/* Revon desktop: keep quick actions visible and give editing space to the document. */
+#editor { grid-template-rows: 48px auto minmax(0,1fr) 30px; }
+#editor > header { gap: 6px; padding-inline: 12px; background: #101824; border-bottom: 0; }
+#editor > header #kindIcon { margin-inline: 3px; }
+#title { width: min(230px, 24vw); min-width: 50px; flex-shrink: 1; }
+#editor > header button { height: 31px; border-radius: 7px; }
+#editor > header .icon-btn { width:auto; padding-inline: 7px; }
+#commandSearch { gap: 7px; min-width: 152px; justify-content: start; color: var(--text2);
+  background: #202b3b; border: 1px solid #344154; font-weight: 400; padding-inline: 9px; }
+#commandSearch:hover { background: #29374b; }
+#commandSearch kbd, #commandResults kbd { font: 11px "Segoe UI",sans-serif; color: #a5b6cd; margin-left: auto; }
+#editor > header .save { background: transparent; border: none; padding-inline: 3px; }
+#editor > header #export { padding-inline: 12px; }
+#editor .ribbon-wrap { padding: 0 12px 7px; gap: 5px; background: #101824; min-width: 0; }
+.ribbon-head, .ribbon-quick, #ribbonTabs, .format-tools, #commandBand { display:flex; align-items:center; min-width:0; }
+.ribbon-head { justify-content:space-between; min-height: 32px; gap: 5px; }
+.ribbon-quick { gap: 4px; flex-shrink: 0; }
+.ribbon-quick button, #ribbonTabs button, #commandBand button { font-size: 13px; height: 29px; padding: 0 10px; border-radius: 6px; gap: 5px; }
+#ribbonTabs { gap: 1px; overflow-x:auto; scrollbar-width:none; }
+#ribbonTabs button { position:relative; flex:none; height:32px; padding-inline:14px; font-weight: 400; color:#b8c8dc; }
+#ribbonTabs button[aria-selected="true"] { color:#fbfdff; font-weight:600; }
+#ribbonTabs button[aria-selected="true"]::after { content:""; position:absolute; inset:auto 12px 0;
+  height: 3px; background: var(--app-accent); border-radius:3px 3px 0 0; }
+.ribbon-head #aiToggle { color: #e2d9ff; }
+.ribbon-head #aiToggle[aria-expanded=true] { background: #342e51; border-color:#574c7b; }
+.ribbon-head #play { color:#ffc59d; background:var(--app-tint); }
+#foldRibbon { padding: 0 6px; color:#9fb1ca; }
+#foldRibbon[aria-expanded=false] .i { transform:rotate(180deg); }
+#editor nav#toolbar, #commandBand { min-height:44px; padding:5px 8px; gap:6px; background:#1a2534;
+  border:1px solid #2c394b; border-radius:9px; min-width:0; scrollbar-width:thin; }
+#commandBand { overflow-x:auto; }
+#commandBand button { flex:none; }
+#editor #toolbar button, #editor #toolbar select { border-radius:6px; padding-inline:9px; }
+#toolbar > #add { font-weight:550; }
+#toolbar > #add::before { content:"+"; font: 19px/1 "Segoe UI"; margin-right:1px; }
+#toolbar .tool-sep { height:22px; background: #3a485b; }
+#toolbar .segmented { border:0; border-radius:6px; background: #111b27; }
+#editor #toolbar .format-tools, #officeOverflow .format-tools { gap:1px; flex:none; }
+#editor #toolbar .format-tools button, #officeOverflow .format-tools button { width:29px; min-width:0; padding:0; height:29px; }
+.format-tools button { color: #e3ebf6; }
+.format-tools button[aria-pressed=true] { background: #27446a; color: #c4dfff; border-color: #41618b; }
+.format-tools em { font: italic 600 17px Georgia,serif; }
+.format-tools u { text-underline-offset: 3px; }
+#editor :is(#toolbar,#commandBand,.ribbon-head,header,footer) button:focus-visible,
+#wordTableDialog button:focus-visible,#officeCommands button:focus-visible { outline:2px solid #afd0ff; outline-offset:-2px; }
+#editor #formulaBar { border-radius: 6px; height: 32px; padding-inline: 4px 8px; background:#101b28; }
+#sheetAddress { gap: 1px; border-right: 1px solid var(--line-strong); padding: 0 5px 0 0; }
+#sheetAddress .i { display:none; }
+#cellAddress { width: 99px; height:24px; border-radius:4px; background:#1c2f32; color:#9fe6c3; }
+#goCell { height: 24px; border-radius:5px; padding: 0 8px; font-size: 12px; }
+#formulaBar .formula-fx { font-size:16px; color:var(--app-accent); }
+#formulaInput { min-width: 0; }
+#editor[data-kind="spreadsheet"] .desk {
+  grid-template-columns: minmax(0,1fr) clamp(248px,26vw,344px);
+  grid-template-rows:minmax(0,1fr) 36px;
+}
+#editor[data-kind="spreadsheet"].without-ai .desk { grid-template-columns:minmax(0,1fr); }
+#editor[data-kind="spreadsheet"] #collab { grid-column:2; grid-row:1 / 3; }
+#editor[data-kind="spreadsheet"] #canvas { grid-column:1; grid-row:1; padding:0; }
+#canvas.grid > table { border-radius: 0; }
+#outline.k-spreadsheet { grid-column: 1; grid-row: 2; display:flex; gap: 3px; align-items:center; overflow:auto hidden;
+  background:#141e2a; border:0; border-top:1px solid #2b394a; padding: 1px 8px 0; scrollbar-width:thin; }
+#outline.k-spreadsheet h3 { display:none; }
+#outline.k-spreadsheet button { flex:0 0 auto; margin:0; width:auto; max-width: 210px; border:0; border-radius:5px;
+  padding: 5px 14px; color: #b8c8dc; font: 13px "Segoe UI","Microsoft YaHei UI",sans-serif; }
+#outline.k-spreadsheet button.on { background: var(--app-tint); color:#b9f9d7; font-weight:600; }
+#outline.k-spreadsheet button.on::before { left: 8px; right: 8px; top:auto; bottom:0; height:2px; width:auto; }
+#outline.k-spreadsheet .sheet-plus { font-size: 19px; padding:0 9px; }
+#editor.no-outline:not([data-kind="spreadsheet"]) #outline { display:none; }
+#editor.no-outline:not([data-kind="spreadsheet"]) .desk { grid-template-columns:minmax(0,1fr) clamp(248px,26vw,344px); }
+#editor.no-outline.without-ai:not([data-kind="spreadsheet"]) .desk { grid-template-columns:minmax(0,1fr); }
+#editor footer #detail { margin-right:auto; }
+#toggleOutline { border-radius: 4px; padding: 2px 5px; height: 24px; }
+#toggleOutline[aria-pressed=true] { color:var(--app-accent); background:var(--app-tint); }
+#zoomSlider { width: clamp(68px,7vw,120px); height: 14px; accent-color:var(--app-accent); padding:0; margin-inline: 4px; }
+#canvas .paper { padding:clamp(24px,4.3vw,65px) clamp(23px,5vw,73px); }
+.paper textarea[data-format~="bold"] { font-weight: 700; }
+.paper textarea[data-format~="italic"] { font-style: italic; }
+.paper textarea[data-format~="underline"] { text-decoration:underline; text-underline-offset: 3px; }
+.paper textarea[data-format~="left"] { text-align:left; }
+.paper textarea[data-format~="right"] { text-align:right; }
+.paper textarea[data-format~="center"] { text-align:center; }
+.paper textarea[data-format~="both"] { text-align:justify; }
+.paper .header, .paper .footer, .paper .note { font-size:12px; color:#5b6c80; border-radius:0; }
+.paper .header { border-bottom: 1px solid #d3deea; margin-bottom:17px; }
+.paper .footer { border-top:1px solid #d3deea; margin-top: 20px; }
+.paper .quote { border-left:3px solid #5890d5; background:#f2f6fd; padding-inline:14px; color:#304661; }
+.word-num { display:flex; align-items:baseline; }
+.word-num span { min-width:26px; font:600 14px "Segoe UI"; color:#3768b0; }
+.word-num textarea { flex:1; min-width:0; }
+.word-table { margin: 12px 0 20px; overflow:auto; cursor:pointer; border-radius: 5px; border:1px solid #c6d6e9; }
+.word-table:focus,.word-table:hover { outline:2px solid #4a8be3; outline-offset:1px; }
+#canvas .word-table table { width:100%; border-collapse:collapse; color:#1c344e; background:white; }
+#canvas .word-table td { padding: 8px 11px; font-size:13.5px; border:1px solid #dae4f0; min-width: 64px;
+  overflow-wrap:anywhere; white-space:pre-wrap; font-variant-numeric:tabular-nums; }
+#canvas .word-table tr:first-child td { background:#e8f1ff; color:#23497b; font-weight:600; }
+#canvas .word-table tr:nth-child(2n+3) td { background:#f8fafd; }
+#wordTableDialog, #officeCommands { width:min(600px,94vw); max-height: 84vh; color:var(--text); padding:16px;
+  background:#182231; border:1px solid #3a485d; border-radius:15px; box-shadow:0 16px 50px #040b1677; }
+#wordTableDialog { width:min(760px,94vw); }
+.command-query,.table-caption { display:flex; align-items:center; gap:8px; }
+#wordTableSize { color: var(--text2); font-size: 12px; }
+#commandQuery { flex:1; min-width:0; padding:9px; }
+#commandResults, #wordTableBody { overflow:auto; max-height: min(52vh,480px); margin-block: 10px; }
+#commandResults button { display:flex; justify-content:start; width:100%; border-radius:6px; text-align:left; }
+#commandResults small { color:var(--muted); margin-left:8px; }
+#wordTableBody table { border-spacing: 4px; width:100%; }
+#wordTableBody input { min-width: 100px; width: 100%; border-radius:4px; padding:8px; border:1px solid var(--line); }
+#wordTableBody tr:first-child input { font-weight:600; color:#b7d5ff; background:#253852; }
+#wordTableBody input:focus { outline:2px solid #94bfff; }
+@media (max-width:1030px) {
+  #commandSearch kbd, #editor .find-label { display:none; }
+  #commandSearch { min-width:auto; }
+  #editor #toolbar button, #editor #toolbar select { padding-inline:7px; }
+}
+@media (max-width:900px) {
+  #editor .hint, #undo .label { display:none; }
+  #commandSearch { padding-inline:6px; }
+  #ribbonTabs button { padding-inline:10px; }
+  #ribbonTabs button[aria-selected="true"]::after { inset-inline:9px; }
+}
+@media (max-width:720px) {
+  #editor[data-kind="spreadsheet"] .desk,
+  #editor.no-outline:not([data-kind="spreadsheet"]) .desk { grid-template-columns:minmax(0,1fr); }
+  #editor > header, #editor .ribbon-wrap { padding-inline:7px; }
+  #editor #collab { top:82px; border-top-left-radius: 10px; }
+  #editor > header { gap:3px; }
+  #title { width:0; }
+  #ribbonTabs button { padding-inline: 9px; }
+  #editor > header #export { padding-inline: 7px; }
+  #editor > header #findText { display:none; }
+  #editor nav#toolbar { gap:4px; padding-inline:5px; }
+}
+@media (max-width:540px) {
+  #editor > header #saveNow, #zoomSlider { display:none; }
+  #editor header .save { font-size:0; padding:3px; gap:0; }
+  #editor .ribbon-quick button { padding-inline:6px; }
+  #editor .ribbon-quick #play, #editor .ribbon-quick #aiToggle { font-size:0; gap:0; }
+  #ribbonTabs button { padding-inline:7px; font-size:12px; }
+  #editor #canvas .paper { padding:18px 14px; }
+  #editor > header #back .label { display:none; }
+  #editor nav#toolbar button { padding-inline:6px; }
+  #editor #formulaBar { gap:5px; }
+  #editor #cellAddress { width:72px; }
+  #editor #goCell { padding-inline:5px; }
+}
+@media (max-width:390px) {
+  #editor:not([data-kind="spreadsheet"]) .desk { grid-template-columns: 75px minmax(0,1fr); }
+  #editor #outline.k-document { padding-inline:3px; }
+  #editor #outline.k-document button { padding-inline:6px; }
+  #editor .ribbon-head, #editor .ribbon-quick { gap:0; }
+  #editor #ribbonTabs button { padding-inline:6px; }
+}
+
+#editor #toggleNotes { font-size: 12px; padding: 2px 6px; height:23px; gap:5px; border-radius:5px; }
+#toggleNotes[aria-pressed=true] { background:var(--app-tint); color:#ffbd92; }
+#editor.notes-closed .slide-notes { display:none; }
+#editor #canvas.grid > table { zoom:var(--zoom); }
+#outline .outline-filter { display:flex; align-items:center; padding:3px; background:#0b111c;
+  gap:2px; border-radius:7px; margin-bottom:10px; }
+#outline .outline-filter button { flex:1; text-align:center; width:auto; margin:0; padding:3px 0;
+  font-weight:400; font-size:12px; border:0; border-radius:5px; }
+#outline .outline-filter button[aria-pressed=true] { background:var(--app-tint); color:#c9e0ff; }
+#outline.titles-only [data-outline]:not(.heading) { display:none; }
+#outline.titles-only [data-outline].heading { margin-top:0; padding-block:7px; white-space:normal; line-height:1.45; }
+#readingRoom { width:min(880px,95vw); max-width:none; height:min(88vh,960px); max-height:95vh;
+  padding:0; color:var(--text); background:#131f2e; border:1px solid #3b485d; border-radius:14px; }
+#readingRoom[open] { display:grid; grid-template-rows:auto auto minmax(0,1fr) auto; }
+.read-head,.read-tools { display:flex; align-items:center; gap:8px; padding:8px 14px; }
+.read-head { border-bottom:1px solid var(--line); }
+.read-head #readName { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.read-head .type { width:24px; height:24px; }
+.read-label { padding:2px 7px; background:#263d5a; color:#c4dcff; border-radius:6px; font-size:12px; flex:none; }
+.read-tools { flex-wrap:wrap; padding-block:7px; }
+.read-tools input { min-width:0; padding:5px 8px; font-size:13px; }
+#readPage { width:72px; }
+#readKeyword { width: min(270px,40vw); }
+#readCount { color:var(--text2); font-variant-numeric:tabular-nums; }
+.read-tools button { padding:4px 9px; border-radius:6px; }
+#readPrev,#readNext { font:20px/1 "Segoe UI"; }
+.read-page { overflow:auto; margin-inline:12px; background:#fff; color:#1d2b40; border-radius:6px; }
+#readText { font:15px/1.85 "Segoe UI","Microsoft YaHei UI",sans-serif; white-space:pre-wrap; overflow-wrap:anywhere;
+  margin:0 auto; padding:clamp(14px,5vw,54px); max-width:760px; }
+#readText mark { color:#35280d; background:#ffe389; padding:1px 2px; border-radius:3px; }
+.read-bottom { padding:10px 16px; font-size:12px; color:#c1ccda; }
+@media(max-width:700px) {
+  #commandSearch span { display:none; }
+  #editor .footer-right { gap:4px; }
+  #outline .outline-filter button { font-size:11px; }
+}
+@media(max-width:445px) {
+  #editor #toggleNotes { font-size:0; gap:0; padding-inline:4px; }
+  #outline.titles-only [data-outline].heading { overflow-wrap:anywhere; font-size:12px; }
+  .read-bottom { font-size:11px; }
+  .read-tools .spacer { display:none; }
+}
+
+/* A worksheet already has an address bar. Keep its chrome compact. */
+#editor[data-kind="spreadsheet"] { grid-template-rows: 43px auto minmax(0,1fr) 28px; }
+#editor[data-kind="spreadsheet"] .ribbon-wrap { gap:3px; padding-bottom: 4px; }
+#editor[data-kind="spreadsheet"] .ribbon-head,
+#editor[data-kind="spreadsheet"] #ribbonTabs button { height:29px; min-height:29px; }
+#editor[data-kind="spreadsheet"] :is(nav#toolbar,#commandBand) { min-height:36px; padding-block:2px; }
+#editor[data-kind="spreadsheet"] #formulaBar { height:29px; }
+#editor[data-kind="spreadsheet"] .desk { grid-template-rows:minmax(0,1fr) 32px; }
+#outline.k-spreadsheet button { padding-block:4px; }
+#readPage, #readKeyword { background:#0c1520; border:1px solid #344154; border-radius:6px; }
+#readPage:focus, #readKeyword:focus { border-color:var(--app-accent); }
+
+#commandBand [data-theme]::before { content: "Aa"; display:grid; place-items:center;
+  line-height: 1; font-size:11px; width: 23px; height:18px; border-radius:3px; font-weight:600;
+  background:#fcf8f3; color:#302521; border-bottom:2px solid #ab4c27; }
+#commandBand [data-theme="midnight"]::before { background:#112131; color:#eaf7ff; border-color:#69d0dd; }
+#commandBand [data-theme="sage"]::before { background:#eef6f2; color:#184c43; border-color:#358277; }
+#commandBand button[aria-pressed=true] { color:#fff; background:var(--app-tint); border-color:var(--app-ring); }

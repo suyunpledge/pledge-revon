@@ -65,7 +65,19 @@ class PetChat(QObject):
         self._chunked.connect(self._on_chunk)
         self._restart.connect(self._on_restart)
         self._done.connect(self._on_done)
+        self._pack_id = self._pets.currentId
+        self._pets.changed.connect(self._switch_pet)
         self.refreshGreeting()
+
+    @Slot()
+    def _switch_pet(self):
+        if self._pack_id == self._pets.currentId:
+            return
+        self._generation += 1
+        self._cancel.set()
+        self._pack_id = self._pets.currentId
+        self._busy = False
+        self.clear()
 
     # ------------------------------------------------------------- properties
 
@@ -125,7 +137,7 @@ class PetChat(QObject):
             self.changed.emit()
             return
         if not self._controller.connected:
-            self._error = '网关尚未连接。请先在主窗口连接模型网关，再来找溟月聊天。'
+            self._error = '网关尚未连接。请先在主窗口连接模型网关，再回来聊天。'
             self.changed.emit()
             return
         self._error = ''

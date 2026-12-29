@@ -65,6 +65,9 @@ def attachment_path(folder, reference):
 
 
 def _export_key(tool, arguments):
+    if tool == 'plot_chart' and isinstance(arguments, dict):
+        # Visibility of the interactive view does not change the exported PNG.
+        arguments = {k:v for k,v in arguments.items() if k != 'interactive'}
     return tool, json.dumps(arguments, sort_keys=True, ensure_ascii=False)
 
 

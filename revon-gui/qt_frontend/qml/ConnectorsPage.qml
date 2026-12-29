@@ -19,9 +19,17 @@ Item {
             && (!query || [row.name, row.detail, row.category, row.id].some(value => value.toLowerCase().includes(query)))
     })
     readonly property string selectedSetup: selected?.setup || ""
-    readonly property var groups: service.categories.map(category => ({
-        title: category, rows: page.results.filter(row => row.category === category)
-    })).filter(group => group.rows.length)
+    // Keep delegates stable while typing, including during asynchronous incubation.
+    readonly property var groups: {
+        const byCategory = new Map()
+        for (const row of service.presets) {
+            if (!byCategory.has(row.category)) byCategory.set(row.category, [])
+            byCategory.get(row.category).push(row)
+        }
+        return service.categories.filter(k => byCategory.has(k))
+            .map(k => ({title:k, rows:byCategory.get(k)}))
+    }
+    readonly property var matches: new Set(results.map(r => r.id))
     readonly property var selected: service.rows.concat(service.families, service.presets).find(row => row.id === selectedId) || null
     function connectSelected() {
         const row = page.selected
@@ -68,23 +76,26 @@ Item {
             color: "#e2ad9f"; font.pixelSize: 12; wrapMode: Text.Wrap
         }
         RowLayout {
-            Layout.fillWidth: true; visible: !page.selected && page.service.loaded
+            Layout.fillWidth: true; spacing: 8; visible: !page.selected && page.service.loaded
             Repeater {
                 model: [{key: "all", label: "全部"}, {key: "china", label: "中国"}, {key: "us", label: "美国"}, {key: "global", label: "国际"}]
                 GlassButton {
                     required property var modelData
                     objectName: "mcpRegion_" + modelData.key
-                    material: page.material; text: modelData.label; selected: page.region === modelData.key
+                    material: page.material; text: modelData.label; selected: page.region === modelData.key; quiet: !selected
                     onClicked: { page.region = modelData.key; servers.positionViewAtBeginning() }
                 }
             }
-            TextField {
-                id: searchField; objectName: "mcpSearch"
+            Item {
                 Layout.fillWidth: true; Layout.preferredHeight: 36
-                placeholderText: "搜索服务或功能"; Accessible.name: placeholderText
-                leftPadding: 11; color: "#e6ebf0"; placeholderTextColor: "#9facba"
-                onTextChanged: { page.search = text; servers.positionViewAtBeginning() }
-                background: GlassSurface { material: page.material; radius: 10; emphasis: searchField.activeFocus ? 0.45 : 0 }
+                TextField {
+                    id: searchField; objectName: "mcpSearch"; anchors.fill: parent
+                    placeholderText: "搜索服务或功能"; Accessible.name: placeholderText
+                    leftPadding: 36; rightPadding: 12; color: Theme.textPrimary; placeholderTextColor: Theme.textMuted; font.pixelSize: Theme.labelSize
+                    onTextChanged: { page.search = text; servers.positionViewAtBeginning() }
+                    background: GlassSurface { material: page.material; radius: 12; tint: "#1c223042"; emphasis: searchField.activeFocus ? 0.65 : 0 }
+                }
+                Glyph { x: 12; anchors.verticalCenter: parent.verticalCenter; name: "search"; illustrated: true; emphasized: searchField.activeFocus; width: 16; height: 16 }
             }
         }
         Item {
@@ -140,15 +151,18 @@ Item {
                     Repeater {
                         model: page.groups
                         Column {
+                            id: presetGroup
                             required property var modelData
                             width: parent.width; spacing: 8
+                            visible: modelData.rows.some(row => page.matches.has(row.id))
                             Text { text: modelData.title; color: "#aab5c4"; font.pixelSize: 13; topPadding: 14; bottomPadding: 4 }
                             Repeater {
-                                model: modelData.rows
+                                model: presetGroup.modelData.rows
                                 GlassRow {
                                     required property var modelData
                                     material: page.material; width: parent.width
                                     objectName: "mcpRow_" + modelData.id
+                                    visible: page.matches.has(modelData.id)
                                     text: modelData.name; detail: modelData.detail
                                     iconUrl: page.icon(modelData.icon); glyph: "plug"
                                     status: modelData.setup && modelData.setup.endsWith("endpoint") ? "配置地址" : modelData.setup ? "接入指南"
@@ -160,9 +174,19 @@ Item {
                             }
                         }
                     }
-                    Text {
-                        visible: !page.groups.length && !servers.count && !page.showAccounts
-                        text: "没有匹配的 MCP 服务"; color: "#aab5c4"; topPadding: 18
+                    Column {
+                        visible: !page.results.length && !servers.count && !page.showAccounts
+                        width: parent.width
+                        spacing: 10; topPadding: 22
+                        AuroraArt {
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            scene: "cloudStar"; width: 68; height: 45; ground: "#101623"
+                        }
+                        Text {
+                            width: parent.width
+                            text: "没有匹配的 MCP 服务"; color: "#aab5c4"
+                            horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap
+                        }
                     }
                 }
             }

@@ -192,11 +192,23 @@ def _read_cpu() -> Optional[float]:
 # RAM sampling
 # ---------------------------------------------------------------------------
 
-def _read_ram_windows() -> Dict[str, Optional[float]]:
+def _windows_memory_status():
+    if not _IS_WINDOWS:
+        return None
     st = _MEMORYSTATUSEX()
     st.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
-    ok = _GlobalMemoryStatusEx(ctypes.byref(st))
-    if not ok:
+    return st if _GlobalMemoryStatusEx(ctypes.byref(st)) else None
+
+
+def available_commit_bytes() -> int | None:
+    """Commit that Windows can currently grant this process, including the paging file."""
+    status = _windows_memory_status()
+    return status.ullAvailPageFile if status is not None else None
+
+
+def _read_ram_windows() -> Dict[str, Optional[float]]:
+    st = _windows_memory_status()
+    if st is None:
         return {"ram_pct": None, "ram_used_gb": None, "ram_total_gb": None}
     pct = float(st.dwMemoryLoad)
     total = st.ullTotalPhys

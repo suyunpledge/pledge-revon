@@ -1,4 +1,5 @@
 import QtQuick
+import "AuroraAssets.js" as Art
 import QtQuick.Controls
 import QtQuick.Layouts
 
@@ -125,7 +126,7 @@ Rectangle {
                     }
                     Glyph {
                         Layout.preferredWidth: 15; Layout.preferredHeight: 15
-                        name: item.modelData.directory ? (item.modelData.expanded ? "folder-open" : "folder") : /\.(py|qml|tsx?|jsx?|cs|cpp|rs)$/i.test(item.modelData.title) ? "file-code" : "file"
+                        name: item.modelData.directory ? (item.modelData.expanded ? "folder-open" : "folder") : /\.(py|qml|tsx?|jsx?|cs|cpp|rs)$/i.test(item.modelData.title) ? "file-code" : Art.fileGlyph(item.modelData.title)
                         ink: item.modelData.directory ? "#c6ab7c" : "#88afd4"
                     }
                     Text { Layout.fillWidth: true; text: item.modelData.title; color: "#d0d6de"; font.pixelSize: 12; elide: Text.ElideRight }

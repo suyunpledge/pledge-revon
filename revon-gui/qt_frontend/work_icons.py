@@ -187,6 +187,14 @@ ART = {
         <rect x="7" y="7" width="10" height="10" rx="2" fill="url(#dusk)"/>
         <path fill="#89ffef" d="m12 8 1.2 2.8L16 12l-2.8 1.2L12 16l-1.2-2.8L8 12l2.8-1.2Z"/>
     """),
+    "flask-conical": ("ice", """
+        <path d="M8 2h8v2h-1v5l6.2 9.4Q23 22 19 22H5q-4 0-2.2-3.6L9 9V4H8Z"/>
+        <path fill="url(#dusk)" d="M11 4h2v6l6.4 10H4.6L11 10Z"/>
+        <path fill="url(#mint)" d="M8.4 14q3-1.7 7.4.2l3.6 5.8H4.6Z"/>
+        <circle cx="10" cy="17.4" r="1" fill="#ebffff"/>
+        <circle cx="12.6" cy="12" r=".7" fill="#baf6ff"/>
+        <path stroke="url(#iris)" stroke-width="2.5" d="M8 2.5h8"/>
+    """),
     "book-open": ("iris", _BOOK),
     "book-open-check": ("mint", _BOOK + '<path stroke="#264b71" stroke-width="1.8" fill="none" d="m15 11 1.7 2 3.3-4"/>'),
     "calendar-clock": ("coral", """

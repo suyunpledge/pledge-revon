@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 import sys
 import threading
+import time
 import uuid
 from urllib.parse import urlsplit
 
@@ -21,6 +22,7 @@ from .pets import PetController
 from .wallpaper import Wallpaper
 from .onboarding import Onboarding
 from .model_rows import ModelRows
+from .model_preview import ModelPreview
 from .local_tools import LocalTools
 from .media_models import MediaModels
 from .office_controller import OfficeController
@@ -74,6 +76,8 @@ class WorkbenchController(QObject):
         self.home, self.demo = Path(home), demo
         self._decisions = DecisionDialogs(self.home, self, demo=demo)
         self._desktop_prefs = DesktopPreferences(self.home, self, system=system)
+        self._hint_id = self._coding_hint = ''
+        self._desktop_prefs.changed.connect(self._hint_settings_changed)
         self._desktop_prefs.changed.connect(self._sync_decision_timeout)
         self._sync_decision_timeout()
         self._mcp = McpCatalog(self.home, self, demo=demo)
@@ -95,6 +99,7 @@ class WorkbenchController(QObject):
         self._browser_visible, self._browser_loaded = False, False
         self._side_tool = 'browser'      # the side panel shows the browser or Office
         self._preview_files = []
+        self._model_preview = ModelPreview(self)
         self._browser_expanded = False
         self._before_files = 'chat'
         self._browser_url, self._browser_width = 'about:blank', 420.0
@@ -110,6 +115,8 @@ class WorkbenchController(QObject):
         self._service_tools = []
         self._computer_grant = ''
         self._service_calls = {}
+        from .code_connectors import DesktopConnectorBridge
+        self._code_connectors = DesktopConnectorBridge(self)
         self._serviceCommand.connect(self._send)
         self._coding = {}
         self._run = {}
@@ -205,6 +212,7 @@ class WorkbenchController(QObject):
     browserLoaded = Property(bool, lambda s: s._browser_loaded, notify=browserChanged)
     sideTool = Property(str, lambda s: s._side_tool, notify=browserChanged)
     previewFiles = Property('QVariantList', lambda s: s._preview_files, notify=previewChanged)
+    modelPreview = Property(QObject,lambda s:s._model_preview,constant=True)
     browserUrl = Property(str, lambda s: s._browser_url, notify=browserChanged)
     sagix = Property(QObject, lambda s: s._sagix, constant=True)
     browserWidth = Property(float, lambda s: s._browser_width, notify=browserChanged)
@@ -218,6 +226,20 @@ class WorkbenchController(QObject):
     runState = Property('QVariantMap', lambda s: s._run, notify=runChanged)
     codingMessages = Property(QObject, lambda s: s._coding_messages, constant=True)
     codingDraft = Property(str, lambda s: s._coding_draft, notify=codingDraftChanged)
+    codingSuggestion = Property(str, lambda s: s._coding_hint, notify=codingDraftChanged)
+
+    def _hint_settings_changed(self):
+        if not self._desktop_prefs.promptSuggestions:
+            self.dismissCodingSuggestion()
+
+    @Slot()
+    def dismissCodingSuggestion(self):
+        if self._hint_id and self._service_ready:
+            self._send({'command':'coding', 'action':'dismissSuggestion', 'value':self._hint_id})
+        self._hint_id = ''
+        if self._coding_hint:
+            self._coding_hint = ''
+            self.codingDraftChanged.emit()
 
     def _add_coding_receipt(self, receipt):
         messages = self._coding_messages
@@ -259,6 +281,34 @@ class WorkbenchController(QObject):
                                         'meta': {'execution_state': 'unknown'}}
         finally:
             self._service_calls.pop(identifier, None)
+
+    @Slot()
+    def prepareCode(self):
+        if self._service_ready and not self._coding.get('ready'):
+            self._send({'command':'prepare_coding'})
+
+    def call_code(self, request, cancel, progress):
+        from .work_code import denied
+        if self._closing or not self._service_ready or cancel.is_set():
+            return denied('后台 Code 服务尚未就绪。')
+        identifier = uuid.uuid4().hex
+        waiter={'done':threading.Event(),'result':None,'progress':progress}
+        self._service_calls[identifier]=waiter
+        self._serviceCommand.emit(dict(request,command='work_code',id=identifier))
+        cancelled_at = None
+        try:
+            while not waiter['done'].wait(.08):
+                if self._closing:
+                    break
+                if cancel.is_set() and cancelled_at is None:
+                    self._serviceCommand.emit({'command':'cancel_call','id':identifier})
+                    cancelled_at = time.monotonic()
+                if cancelled_at is not None and time.monotonic()-cancelled_at>6:
+                    break
+            return waiter['result'] or {'ok':False,'error':'后台 Code 已断开，先检查工作区，不能自动重复写入。',
+                'meta':{'execution_state':'unknown','error_code':'handoff_uncertain'}}
+        finally:
+            self._service_calls.pop(identifier,None)
 
     @Slot(str, str, str)
     def pageAction(self, page, action, payload):
@@ -374,6 +424,7 @@ class WorkbenchController(QObject):
         if text == self._coding_draft:
             return
         self._coding_draft = text
+        self.dismissCodingSuggestion()
         self._draft_version += 1
         if self._coding.get('ready'):
             self._send_coding_draft()
@@ -381,10 +432,18 @@ class WorkbenchController(QObject):
 
     @Slot(str, str)
     def codingAction(self, action, value):
-        if self._page != 'development' or not self._coding.get('ready'):
+        if not self._coding.get('ready'):
+            return
+        if self._page != 'development':
+            if self._page == 'chat' and action == 'fullstack':
+                self._send({'command':'coding','action':'fullstack','value':value})
             return
         self._send_coding_draft()
         row = {'command': 'coding', 'action': action, 'value': value}
+        if action in ('send','delegate','retry','resume','cancel','new','history','restore','model','role','attach','attachPaths','prompt'):
+            self.dismissCodingSuggestion()
+        if action in ('send','delegate','retry') and not self.demo and self._desktop_prefs.promptSuggestions:
+            self._hint_id = row['suggestion'] = uuid.uuid4().hex
         if action in {'send', 'delegate'}:
             self._coding_focus = {}
             self.codingContextRequested.emit()
@@ -447,6 +506,8 @@ class WorkbenchController(QObject):
 
     @Slot(str)
     def navigate(self, page):
+        if page != 'development':
+            self.dismissCodingSuggestion()
         if page == 'work':
             page = 'chat'
         if page not in PAGES or (not self._onboarding.developer and page in {'development', 'evolution'}):
@@ -588,6 +649,7 @@ class WorkbenchController(QObject):
             self._status = ''
             self.changed.emit()
             self._send({'command': 'permission', 'profile': self._profile})
+            self._send({'command':'code_connector_ready'})
             self._apply_onboarding_preferences()
             if self._model_setup_pending:
                 request, self._model_setup_pending = self._model_setup_pending, None
@@ -623,6 +685,12 @@ class WorkbenchController(QObject):
         elif kind == 'service_tools':
             self._computer_grant = row.get('computerGrant', '')
             self._service_tools = row['schemas']
+        elif kind == 'code_connector':
+            self._code_connectors.receive(row)
+        elif kind == 'work_code_progress':
+            waiter=self._service_calls.get(row.get('id'))
+            if waiter and waiter.get('progress'):
+                waiter['progress'](row)
         elif kind == 'call_result':
             waiter = self._service_calls.get(row['id'])
             if waiter:
@@ -657,6 +725,14 @@ class WorkbenchController(QObject):
             else:
                 self._coding_messages.append({'roleName': message['role'], 'textContent': message['body'],
                                               'stamp': message['stamp']})
+        elif kind == 'coding_suggestion':
+            if (self._hint_id and self._hint_id == row.get('id') and not self._coding_draft
+                    and self._desktop_prefs.promptSuggestions and self._page == 'development'):
+                self._coding_hint = row['text']
+                if isinstance(row.get('usage'), dict):
+                    self._coding['turnUsage'] = row['usage']
+                    self.codingChanged.emit()
+                self.codingDraftChanged.emit()
         elif kind == 'coding_draft':
             if row['version'] == self._draft_version and row['text'] != self._coding_draft:
                 self._coding_draft = row['text']
@@ -668,6 +744,7 @@ class WorkbenchController(QObject):
             self._unsaved = bool(row.get('unsaved'))
             workspace = row.get('workspace', self._workspace)
             if workspace != self._workspace:
+                self.dismissCodingSuggestion()
                 self._workspace = workspace
                 self._preview_files = []
                 if self._side_tool == 'preview':
@@ -762,6 +839,7 @@ class WorkbenchController(QObject):
         self._set_native_ready(False)
         self._service_ready = False
         self._service_tools = []
+        self._code_connectors.clear()
         for waiter in tuple(self._service_calls.values()):
             waiter['done'].set()
         self._busy = False
@@ -792,10 +870,10 @@ class WorkbenchController(QObject):
             self._profile = profile
             self.changed.emit()
 
-    def approve(self, title, args, cancel=None):
+    def approve(self, title, args, cancel=None, *, preview=""):
         identifier = uuid.uuid4().hex
         done = threading.Event()
-        waiter = {'done': done, 'approved': False}
+        waiter = {'done': done, 'approved': False, 'preview': preview}
         self._waiters[identifier] = waiter
         self._approvalRequested.emit(identifier, title, json.dumps(redact(args), ensure_ascii=False, indent=2))
         while not done.wait(0.1):
@@ -813,7 +891,8 @@ class WorkbenchController(QObject):
     @Slot(str, str, str)
     def _queue_local_approval(self, identifier, title, detail):
         if identifier in self._waiters:
-            self._pending.append({'id': identifier, 'title': title, 'detail': detail, 'source': 'local'})
+            self._pending.append({'id': identifier, 'title': title, 'detail': detail, 'source': 'local',
+                                  'preview': self._waiters.get(identifier,{}).get('preview','')})
             self.changed.emit()
 
     @Slot(str, bool)
@@ -892,6 +971,25 @@ class WorkbenchController(QObject):
         self._browser_width = max(300, min(720, width))
         self.browserChanged.emit()
 
+    @Slot()
+    def previewCodeHtml(self):
+        from .local_tool_runtime import ToolFailure, workspace_path
+        from revon.secrets import assert_public_path
+        if self._page != 'development' or not self._sagix.enabled:
+            return
+        doc = self._pages.get('development', {}).get('document') or {}
+        try:
+            if not doc or doc.get('dirty') or doc.get('path') in self._document_dirty:
+                raise ValueError('请先保存要预览的 HTML 文件。')
+            path = workspace_path(self._workspace, doc.get('path'))
+            if path.suffix.lower() not in ('.html','.htm') or not path.is_file():
+                raise ValueError('请先打开工作区中的 HTML 文件。')
+            assert_public_path(path)
+            self._sagix.preview_saved_html(path)
+        except (ValueError, ToolFailure, OSError) as exc:
+            self._error = str(exc)
+            self.changed.emit()
+
     @Slot(str)
     def openBrowserAddress(self, value):
         value = value.strip()
@@ -934,7 +1032,11 @@ class WorkbenchController(QObject):
         self.browserChanged.emit()
 
     def shutdown(self):
+        self.dismissCodingSuggestion()
         self._closing = True
+        self._code_connectors.clear()
+        self._model_preview.shutdown()
+        self._office.shutdown()
         self._sagix.shutdown()
         self._desktop_prefs.shutdown()
         self._decisions.shutdown()

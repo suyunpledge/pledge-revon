@@ -31,7 +31,12 @@ AbstractButton {
     implicitWidth: Math.max(36, content.implicitWidth + (embedded ? 18 : 24))
     hoverEnabled: true
     focusPolicy: Qt.StrongFocus
-    opacity: enabled ? 1 : 0.42
+    opacity: enabled ? 1 : 0.46
+    scale: down && !material.reduced && !flat ? 0.985 : 1.0
+    Behavior on scale {
+        enabled: !control.material.reduced
+        NumberAnimation { duration: 100; easing.type: Easing.OutCubic }
+    }
     Accessible.name: text || tip
     Accessible.role: Accessible.Button
     Accessible.selected: selected
@@ -59,12 +64,23 @@ AbstractButton {
         anchors.fill: parent
         visible: control.embedded
         radius: control.cornerRadius
-        color: highlighted ? "#72afff" : "#ffffff"
-        opacity: control.down ? 0.26 : highlighted ? 0.22 : control.hovered ? 0.10 : control.quiet ? 0 : 0.055
-        border.color: highlighted ? "#c9e3ff" : "transparent"
+        color: highlighted ? "#3c689c" : "#dceaff"
+        opacity: control.down ? 0.34 : highlighted ? 0.46 : control.hovered ? 0.14 : control.quiet ? 0 : 0.075
+        border.width: (!control.quiet || control.hovered || highlighted) ? 1 : 0
+        border.color: highlighted ? "#8ac2ff" : control.hovered ? "#42ffffff" : "#24ffffff"
         Behavior on opacity {
             enabled: control.embedded && !control.material.reduced
-            NumberAnimation { duration: 110 }
+            NumberAnimation { duration: 130; easing.type: Easing.OutCubic }
+        }
+    }
+    // Subtle overhead specular sheen on embedded Liquid Glass inlays.
+    Rectangle {
+        anchors.fill: parent; anchors.margins: 1
+        visible: control.embedded && (!control.quiet || control.hovered || (control.selected && !control.sharedIndicator))
+        radius: Math.max(0, control.cornerRadius - 1)
+        gradient: Gradient {
+            GradientStop { position: 0.0; color: "#22ffffff" }
+            GradientStop { position: 0.45; color: "#00ffffff" }
         }
     }
     // Primary actions get a solid fill on top of the glass so they win the
@@ -76,16 +92,28 @@ AbstractButton {
         radius: control.cornerRadius
         color: control.hovered || control.down ? Theme.primaryFillHover : Theme.primaryFill
         border.color: Theme.primaryBorder; border.width: 1
-        opacity: 0.92
+        opacity: 0.94
+        Rectangle {
+            anchors.fill: parent; anchors.margins: 1
+            radius: Math.max(0, parent.radius - 1)
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: "#38ffffff" }
+                GradientStop { position: 0.5; color: "#00ffffff" }
+            }
+        }
     }
-    // Brand fill: the aurora gradient with a soft glow underneath.
+    // Brand fill: refined oceanic aurora Liquid Glass with subtle specular depth.
     Rectangle {
         objectName: "brandGlow"
         visible: control.brand && control.enabled
         anchors.fill: parent; anchors.margins: -2
         radius: control.cornerRadius + 2
-        color: "transparent"; border.color: Theme.brandGlow; border.width: 2
-        opacity: control.hovered ? 0.9 : 0.5
+        color: "transparent"; border.color: Theme.brandGlow; border.width: 1.5
+        opacity: control.hovered ? 0.65 : 0.28
+        Behavior on opacity {
+            enabled: !control.material.reduced
+            NumberAnimation { duration: 160; easing.type: Easing.OutCubic }
+        }
     }
     Rectangle {
         objectName: "brandFill"
@@ -97,6 +125,15 @@ AbstractButton {
             orientation: Gradient.Horizontal
             GradientStop { position: 0; color: control.hovered || control.down ? Theme.brandStartHover : Theme.brandStart }
             GradientStop { position: 1; color: control.hovered || control.down ? Theme.brandEndHover : Theme.brandEnd }
+        }
+        Rectangle {
+            anchors.fill: parent; anchors.margins: 1
+            radius: Math.max(0, parent.radius - 1)
+            gradient: Gradient {
+                GradientStop { position: 0.0; color: "#3cffffff" }
+                GradientStop { position: 0.42; color: "#08ffffff" }
+                GradientStop { position: 1.0; color: "#1406101e" }
+            }
         }
     }
     // Selected list row: a short aurora rail on the leading edge.

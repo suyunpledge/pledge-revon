@@ -9,6 +9,7 @@ Popup {
     required property var material
     required property var service
     required property bool changesAllowed
+    property bool chatMode: false
     property string editing: ""
     readonly property var editRow: service.rows.find(row => row.id === editing) || null
     // 位置与尺寸由使用方给出（Overlay 内 anchors.centerIn 会算偏，同 WallpaperSettings）。
@@ -34,13 +35,14 @@ Popup {
         spacing: 12
         RowLayout {
             Layout.fillWidth: true
-            Text { Layout.fillWidth: true; text: panel.editing ? "自定义角色" : "选择角色"; color: "#eef2f7"; font.pixelSize: 20; font.weight: Font.DemiBold }
+            Text { Layout.fillWidth: true; text: panel.editing ? "自定义角色" : panel.chatMode ? "Chat 角色" : "选择角色"; color: "#eef2f7"; font.pixelSize: 20; font.weight: Font.DemiBold }
             GlassButton { visible: panel.editing !== ""; material: panel.material; glyph: "chevron-left"; text: "返回"; quiet: true; onClicked: panel.editing = "" }
             GlassButton { material: panel.material; glyph: "x"; tip: "关闭"; onClicked: panel.close() }
         }
         Text {
             Layout.fillWidth: true; wrapMode: Text.Wrap; color: "#9fabb9"; font.pixelSize: 12
             text: panel.editing ? "修改只影响你的副本，保存在 revon 主目录的 agents 文件夹。权限和工具范围沿用来源模板，且不会超过你在左下角设置的执行权限。"
+                                : panel.chatMode ? "其他专业助手和自定义角色在 Work 中可用。超出 Chat 范围时，助手会先询问是否转到 Work。"
                                 : "角色会预设指引、可用工具、权限上限与步数预算。权限只会在你的执行权限之内进一步收窄。"
         }
         Text {
@@ -55,7 +57,7 @@ Popup {
             visible: panel.editing === ""
             Layout.fillWidth: true; Layout.fillHeight: true
             clip: true; spacing: 8
-            model: [{id: "", name: "通用助手", icon: "bot", description: "不使用角色模板，按你的权限与工具设置工作。",
+            model: [{id: "", name: "通用助手", icon: "bot", description: panel.chatMode ? "日常问答、分析和交互卡片，按任务推荐合适的助手。" : "不使用角色模板，按你的权限与工具设置工作。",
                      builtin: true, permission: "沿用执行权限", maxSteps: 0, active: panel.service.activeId === ""}].concat(panel.service.rows)
             delegate: Item {
                 id: entry
@@ -82,6 +84,7 @@ Popup {
                         Text { text: entry.modelData.name; color: "#eef2f6"; font.pixelSize: 14; font.weight: Font.Medium }
                         Text { visible: entry.custom; text: "我的副本"; color: Theme.accent; font.pixelSize: 11; anchors.baseline: parent.children[0].baseline }
                         Text {
+                            visible: !panel.chatMode
                             text: entry.modelData.permission + (entry.modelData.maxSteps ? " · " + entry.modelData.maxSteps + " 步" : "")
                             color: "#8794a3"; font.pixelSize: 11; anchors.baseline: parent.children[0].baseline
                         }
@@ -93,7 +96,7 @@ Popup {
                     anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter
                     spacing: 4
                     GlassButton {
-                        visible: entry.modelData.id !== ""; material: panel.material; glyph: "copy"; text: "复制"; quiet: true
+                        visible: !panel.chatMode && entry.modelData.id !== ""; material: panel.material; glyph: "copy"; text: "复制"; quiet: true
                         tip: "复制并自定义"; enabled: panel.changesAllowed
                         onClicked: { const id = panel.service.duplicate(entry.modelData.id); if (id) panel.beginEdit(id) }
                     }

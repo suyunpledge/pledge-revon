@@ -9,17 +9,39 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>办公</title>
     <link rel="stylesheet" href="office.css" />
+    <link rel="stylesheet" href="ribbon.css" />
+    <link rel="stylesheet" href="workspace.css" />
     <script defer src="qrc:///qtwebchannel/qwebchannel.js"></script>
     <script defer src="charts.js"></script>
     <script defer src="ranges.js"></script>
     <script defer src="find.js"></script>
     <script defer src="slides.js"></script>
+    <script defer src="ribbon.js"></script>
+    <script defer src="workspace.js"></script>
     <script defer src="office.js"></script>
   </head>
   <body>
     <svg class="sprite" aria-hidden="true">
+      <defs>
+        <!-- Blend only the decorative illustration into the page. Keep the icon artwork untouched. -->
+        <filter id="fox-on-ink" color-interpolation-filters="sRGB">
+          <feColorMatrix type="matrix" values="1 0 0 0 0
+                                              0 1 0 0 0
+                                              0 0 1 0 0
+                                              1.55 1.65 .18 0 -.41"/>
+        </filter>
+      </defs>
       <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 3l1.8 4.7 4.7 1.8-4.7 1.8L12 16l-1.8-4.7-4.7-1.8 4.7-1.8z" /><path d="M19 15l.8 2.2 2.2.8-2.2.8L19 21l-.8-2.2-2.2-.8 2.2-.8z" /></symbol>
       <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6" /></symbol>
+      <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+      <symbol id="i-panel" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16M6 8h.1M6 12h.1"/></symbol>
+      <symbol id="i-lines" viewBox="0 0 24 24"><path d="M4 5h16M4 10h10M4 15h16M4 20h11"/></symbol>
+      <symbol id="i-center" viewBox="0 0 24 24"><path d="M4 5h16M7 10h10M4 15h16M6 20h12"/></symbol>
+      <symbol id="i-end" viewBox="0 0 24 24"><path d="M4 5h16M10 10h10M4 15h16M9 20h11"/></symbol>
+      <symbol id="i-new" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 10h18M3 15h18M9 10v10M15 10v10"/></symbol>
+      <symbol id="i-command" viewBox="0 0 24 24"><path d="M8 9h8v6H8zM8 9H6a2.5 2.5 0 1 1 2-2v2zm8 0h2a2.5 2.5 0 1 0-2-2v2zM8 15H6a2.5 2.5 0 1 0 2 2v-2zm8 0h2a2.5 2.5 0 1 1-2 2v-2z"/></symbol>
+      <symbol id="i-save" viewBox="0 0 24 24"><path d="M5 3h12l4 4v12c0 1-1 2-2 2H5c-1 0-2-1-2-2V5c0-1 1-2 2-2Z"/><path d="M7 3v6h9V3M8 21v-7h8v7"/></symbol>
       <symbol id="i-back" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6" /></symbol>
       <symbol id="i-undo" viewBox="0 0 24 24"><path d="M9 14L4 9l5-5" /><path d="M4 9h10a6 6 0 0 1 0 12h-3" /></symbol>
       <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 3v12M7 8l5-5 5 5M5 15v4h14v-4" /></symbol>
@@ -28,44 +50,80 @@
       <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5M12 8v4l3 2" /></symbol>
       <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2" /></symbol>
       <symbol id="i-cell" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="1" /><path d="M3 10h18M9 5v14" /></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" /><path d="M15.5 15.5L21 21" /></symbol>
     </svg>
 
     <main id="home">
       <section class="hero">
-        <p class="eyebrow">Revon Office</p>
-        <h1>今天要完成哪份文件？</h1>
-        <p class="lead">在本地创建文档、表格和演示。你和 Revon 编辑同一份文件，每处 AI 修改都可以审阅和撤销。</p>
+        <div class="hero-intro">
+          <div>
+            <p class="eyebrow"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 0C10.4 9 9 10.4 0 12c9 1.6 10.4 3 12 12 1.6-9 3-10.4 12-12C15 10.4 13.6 9 12 0Z"/></svg>Revon Office</p>
+            <h1>今天要完成哪份文件？</h1>
+            <p class="lead">和 Revon 一起编辑，AI 的修改可逐条审阅和撤销。</p>
+          </div>
+          <span class="fox folder-fox" aria-hidden="true"></span>
+        </div>
         <form id="homeAsk" class="prompt">
           <svg class="i spark"><use href="#i-spark" /></svg>
           <input
             aria-label="让 AI 创建办公文件"
-            placeholder="让 Revon 创建一份报告、表格或演示…"
+            placeholder="描述想创建的文件，或从下方开始…"
           /><button class="primary round" aria-label="发送">
             <svg class="i"><use href="#i-send" /></svg>
           </button>
         </form>
+        <div class="quick-chips" id="homeChips" aria-label="快捷办公模板提示">
+          <button type="button" class="chip" data-prompt="新建一份季度工作总结与下季度计划文档，结构清晰、重点突出">季度总结文档</button>
+          <button type="button" class="chip" data-prompt="新建一张月度销售与费用汇总表，用公式计算合计、环比与利润率，并配趋势图表">月度汇总与图表</button>
+          <button type="button" class="chip" data-prompt="新建一份 6 页项目立项汇报演示文稿，包含封面、目标、排期表格和演讲者备注">项目汇报 PPT</button>
+          <button type="button" class="chip" data-prompt="新建一份产品需求评审会议纪要，列出结论、待办事项和负责人">会议纪要模板</button>
+        </div>
       </section>
-      <div class="cards">
-        <button data-create="document">
-          <b class="type document">W</b><strong>空白文档</strong
-          ><small>报告、方案、会议纪要</small>
-        </button>
-        <button data-create="spreadsheet">
-          <b class="type spreadsheet">X</b><strong>空白表格</strong
-          ><small>数据、计算与汇总</small>
-        </button>
-        <button data-create="presentation">
-          <b class="type presentation">P</b><strong>空白演示</strong
-          ><small>幻灯片与汇报</small>
-        </button>
-        <button id="pick">
-          <b class="type import"><svg class="i"><use href="#i-import" /></svg></b
-          ><strong>导入文件</strong
-          ><small>docx · xlsx · pptx · md · csv，生成可编辑副本</small>
-        </button>
-      </div>
-      <h2 class="section-title">最近文件</h2>
-      <div id="recent"></div>
+
+      <section class="create-section" aria-label="新建或导入文件">
+        <h2 class="section-title">新建文件</h2>
+        <div class="cards">
+          <button data-create="document" class="card-document">
+            <span class="type document" aria-hidden="true"></span>
+            <strong>空白文档</strong>
+            <small>报告、方案和会议纪要</small>
+          </button>
+          <button data-create="spreadsheet" class="card-spreadsheet">
+            <span class="type spreadsheet" aria-hidden="true"></span>
+            <strong>空白表格</strong>
+            <small>公式、汇总和数据图表</small>
+          </button>
+          <button data-create="presentation" class="card-presentation">
+            <span class="type presentation" aria-hidden="true"></span>
+            <strong>空白演示</strong>
+            <small>幻灯片和演讲备注</small>
+          </button>
+          <button id="pick" class="card-import" title="以可编辑副本打开 Office、OpenDocument、PDF 文字层、RTF、CSV、TSV 和文本。保留原件，不运行宏。">
+            <span class="type import" aria-hidden="true"></span>
+            <strong>导入本地文件</strong>
+            <small>点选或拖入文件</small>
+          </button>
+        </div>
+      </section>
+
+      <section class="recent-section" aria-label="最近文件">
+        <div class="recent-head">
+          <h2 class="section-title">最近文件</h2>
+          <div class="filter-tabs" id="recentFilter" role="tablist" aria-label="按类型筛选最近文件">
+            <button type="button" role="tab" aria-selected="true" data-filter="all">全部</button>
+            <button type="button" role="tab" aria-selected="false" data-filter="document">文档</button>
+            <button type="button" role="tab" aria-selected="false" data-filter="spreadsheet">表格</button>
+            <button type="button" role="tab" aria-selected="false" data-filter="presentation">演示</button>
+          </div>
+        </div>
+        <div class="recent-columns" aria-hidden="true">
+          <span>名称</span>
+          <span>状态</span>
+          <span>修改时间</span>
+        </div>
+        <div id="recent"></div>
+      </section>
     </main>
 
     <section id="editor" hidden>
@@ -73,60 +131,120 @@
         <button id="back" class="ghost" aria-label="返回办公主页" title="返回办公主页">
           <svg class="i"><use href="#i-back" /></svg><span class="label">办公</span>
         </button>
-        <b id="kindIcon" class="type"></b
-        ><input id="title" data-field="title" aria-label="文件名" maxlength="120" />
+        <span id="kindIcon" class="type" role="img"></span>
+        <input id="title" data-field="title" aria-label="文件名" maxlength="120" />
         <span id="saveState" class="save" role="status"></span>
         <span class="spacer"></span>
-        <button id="findText" class="ghost" aria-label="查找和替换" title="查找和替换 (Ctrl+F)">
-          <svg class="i" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/></svg>
+        <button id="commandSearch" class="ghost" aria-keyshortcuts="Alt+Q" title="搜索命令 (Alt+Q)" aria-label="搜索命令">
+          <svg class="i"><use href="#i-command" /></svg><span>搜索命令</span><kbd>Alt Q</kbd>
+        </button>
+        <button id="saveNow" class="ghost icon-btn" title="立即保存 (Ctrl+S)" aria-label="立即保存"><svg class="i"><use href="#i-save"/></svg></button>
+        <button id="findText" class="ghost icon-btn" aria-label="查找和替换" title="查找和替换 (Ctrl+F)">
+          <svg class="i"><use href="#i-search" /></svg><span class="find-label">查找</span>
         </button>
         <button id="undo" class="ghost" aria-label="撤销我的编辑" title="撤销我的编辑">
-          <svg class="i"><use href="#i-undo" /></svg><span class="label">撤销我的编辑</span>
+          <svg class="i"><use href="#i-undo" /></svg><span class="label">撤销</span>
         </button>
-        <button id="export" class="primary" aria-label="导出" title="导出">
+        <button id="export" class="primary" aria-label="导出" title="导出为 Office 文件">
           <svg class="i"><use href="#i-export" /></svg><span class="label">导出</span>
         </button>
       </header>
-      <nav id="toolbar">
-        <button id="add" class="ghost"></button
-        ><select id="style" aria-label="段落样式">
-          <option value="paragraph">正文</option>
-          <option value="heading">标题</option>
-          <option value="bullet">项目符号</option>
-        </select>
-        <label id="sheetAddress" hidden
-          ><svg class="i"><use href="#i-cell" /></svg>
-          <input id="cellAddress" value="A1" title="输入 A1:B8 或按住 Shift 点击另一格选择区域" aria-label="跳转到单元格或选择区域" /><button
-            id="goCell"
-            class="ghost"
-          >
-            转到
-          </button></label
-        >
-        <!-- charts.js / slides.js rewrite these labels, so they stay text-only. -->
-        <button id="chartDesign" class="ghost" hidden>插入图表</button>
-        <button id="embedChart" class="ghost" hidden><svg class="i"><use href="#i-chart" /></svg>表格图表</button>
-        <div id="slideTools" hidden>
-          <label>版式 <select id="slideLayout"><option value="content">标题正文</option><option value="cover">封面</option><option value="columns">双栏对照</option></select></label>
-          <label>主题 <select id="slideTheme"><option value="paper">暖白</option><option value="midnight">深海</option><option value="sage">青瓷</option></select></label>
-          <label>切换 <select id="slideTransition"><option value="none">无</option><option value="fade">淡入</option></select></label>
-          <button id="editSlideTable" class="ghost" type="button">插入表格</button>
+
+      <div class="ribbon-wrap">
+        <div class="ribbon-head">
+          <div id="ribbonTabs" role="tablist" aria-label="功能区"></div>
+          <div class="ribbon-quick">
+          <button id="play" class="ghost" hidden title="从当前页放映 · Shift+F5">
+            <svg class="i"><use href="#i-play" /></svg>放映
+          </button>
+          <button id="aiToggle" class="ghost ai" aria-expanded="true">
+            <svg class="i"><use href="#i-spark" /></svg>Revon 协作
+          </button>
+            <button class="ghost" id="foldRibbon" aria-label="折叠功能区" title="折叠功能区 (Ctrl+F1)" aria-expanded="true">
+              <svg class="i"><use href="#i-chevron"/></svg>
+            </button>
+          </div>
         </div>
-        <span class="spacer"></span>
-        <button id="play" class="ghost" hidden title="从当前页放映 · Shift+F5">
-          <svg class="i"><use href="#i-play" /></svg>从当前页放映
-        </button>
-        <button id="playStart" class="ghost" hidden title="从头放映 · F5">从头放映</button>
-        <button id="aiToggle" class="ghost ai" aria-expanded="true">
-          <svg class="i"><use href="#i-spark" /></svg>Revon
-        </button>
-      </nav>
+        <nav id="toolbar" aria-label="编辑工具栏" role="tabpanel">
+          <button id="add" class="ghost tool-primary"></button>
+          <span class="tool-sep" aria-hidden="true"></span>
+          <div id="wordFont" role="group" aria-label="字体" hidden>
+            <select id="fontMenu" aria-label="整段字体" title="整段字体">
+              <option value="">默认字体</option>
+              <option value="font-yahei">微软雅黑</option><option value="font-song">宋体</option>
+              <option value="font-hei">黑体</option><option value="font-kai">楷体</option>
+              <option value="font-calibri">Calibri</option><option value="font-arial">Arial</option>
+              <option value="font-times">Times New Roman</option><option value="font-consolas">Consolas</option>
+            </select>
+            <select id="sizeMenu" title="整段字号（磅）" aria-label="整段字号"><option value="">字号</option></select>
+          </div>
+          <div id="paragraphFormat" class="format-tools" role="group" aria-label="段落文字格式" hidden>
+            <button class="ghost" data-format="bold" aria-label="段落加粗" title="段落加粗" aria-pressed="false"><strong>B</strong></button>
+            <button class="ghost" data-format="italic" aria-label="段落斜体" title="段落斜体" aria-pressed="false"><em>I</em></button>
+            <button class="ghost" data-format="underline" aria-label="段落下划线" title="段落下划线" aria-pressed="false"><u>U</u></button>
+            <span class="tool-sep"></span>
+            <button class="ghost" data-format="left" aria-label="左对齐" title="左对齐" aria-pressed="false"><svg class="i"><use href="#i-lines"/></svg></button>
+            <button class="ghost" data-format="center" aria-label="居中" title="居中" aria-pressed="false"><svg class="i"><use href="#i-center"/></svg></button>
+            <button class="ghost" data-format="right" aria-label="右对齐" title="右对齐" aria-pressed="false"><svg class="i"><use href="#i-end"/></svg></button>
+          </div>
+          <div id="styleButtons" class="segmented tool-seg" role="radiogroup" aria-label="段落样式" hidden>
+            <button type="button" role="radio" data-style="heading" aria-checked="false" title="标题">H 标题</button>
+            <button type="button" role="radio" data-style="paragraph" aria-checked="true" title="正文">¶ 正文</button>
+            <button type="button" role="radio" data-style="bullet" aria-checked="false" title="项目符号">• 列表</button>
+          </div>
+          <select id="style" aria-label="段落样式" hidden>
+            <option value="paragraph">正文</option>
+            <option value="heading">标题</option>
+            <option value="bullet">项目符号</option>
+            <option value="numbered">编号</option><option value="quote">引用</option>
+            <option value="header">页眉</option><option value="footer">页脚</option>
+            <option value="note">注释</option><option value="table">表格</option>
+          </select>
+          <select id="quickFormula" aria-label="插入常用函数" title="在当前单元格插入常用公式" hidden>
+            <option value="">Σ 常用函数</option>
+            <option value="SUM">Σ 求和 (SUM)</option>
+            <option value="AVERAGE">平均值 (AVERAGE)</option>
+            <option value="COUNT">计数 (COUNT)</option>
+            <option value="MAX">最大值 (MAX)</option>
+            <option value="MIN">最小值 (MIN)</option>
+          </select>
+          <!-- charts.js / slides.js rewrite these labels, so they stay text-only. -->
+          <button id="fitColumns" type="button" class="ghost" title="按当前可见内容调整列宽" hidden>适应列宽</button>
+          <button id="freezeRow" type="button" class="ghost" title="滚动时固定当前网格的首行" aria-pressed="false" hidden>冻结首行</button>
+          <button id="chartDesign" class="ghost" hidden>插入图表</button>
+          <button id="embedChart" class="ghost" hidden><svg class="i"><use href="#i-chart" /></svg>表格图表</button>
+          <div id="slideTools" hidden>
+            <label>版式 <select id="slideLayout"><option value="content">标题正文</option><option value="cover">封面</option><option value="columns">双栏对照</option></select></label>
+            <label>主题 <select id="slideTheme"><option value="paper">暖白</option><option value="midnight">深海</option><option value="sage">青瓷</option></select></label>
+            <label>切换 <select id="slideTransition"><option value="none">无</option><option value="fade">淡入</option></select></label>
+            <button id="editSlideTable" class="ghost" type="button">插入表格</button>
+          </div>
+          <span class="spacer"></span>
+          <button id="playStart" class="ghost" hidden title="从头放映 · F5">从头放映</button>
+        </nav>
+        <div id="commandBand" role="tabpanel" hidden></div>
+        <div id="formulaBar" hidden aria-label="公式编辑栏">
+          <label id="sheetAddress" hidden>
+            <svg class="i"><use href="#i-cell" /></svg>
+            <input id="cellAddress" value="A1" title="输入 A1:B8 或按住 Shift 点击另一格选择区域" aria-label="跳转到单元格或选择区域" />
+            <button id="goCell" class="ghost">转到</button>
+          </label>
+          <span hidden id="formulaRef" class="formula-ref">A1</span>
+          <div id="formulaActions" role="group" aria-label="编辑公式">
+            <button id="formulaCancel" class="ghost" type="button" title="取消编辑 (Esc)" aria-label="取消编辑">×</button>
+            <button id="formulaCommit" class="ghost" type="button" title="确认输入 (Enter)" aria-label="确认输入">✓</button>
+          </div>
+          <span class="formula-fx" aria-hidden="true">fx</span>
+          <input id="formulaInput" aria-label="编辑当前单元格内容或公式" placeholder="输入数值、文本或公式，例如 =SUM(B2:B10)" autocomplete="off" />
+        </div>
+      </div>
+
       <div class="desk">
         <aside id="outline"></aside>
         <div id="canvas"></div>
         <aside id="collab" aria-label="Revon 协作">
           <div class="collab-head">
-            <h2><svg class="i spark"><use href="#i-spark" /></svg>Revon</h2>
+            <h2><svg class="i spark"><use href="#i-spark" /></svg>Revon 助手</h2>
             <div class="segmented" role="radiogroup" aria-label="AI 写入模式">
               <button type="button" role="radio" data-mode="suggest" title="AI 的修改需要你确认后才生效">建议</button
               ><button type="button" role="radio" data-mode="direct" title="AI 的修改立即生效，可按作者撤销">直接编辑</button>
@@ -137,13 +255,14 @@
             </select>
           </div>
           <div class="selection" id="selection">上下文 · 整份文件</div>
+          <div class="collab-chips" id="collabChips" aria-label="快捷协作指令"></div>
           <form id="ask" class="composer">
             <textarea
-              placeholder="描述想要的修改，例如：把第二节改得正式一点"
+              placeholder="告诉 Revon 你的修改需求（Ctrl+Enter 发送）…"
               aria-label="AI 编辑要求"
             ></textarea>
             <div class="composer-row">
-              <span>选中段落或单元格可缩小范围</span
+              <span>选中段落、单元格或幻灯片可精准定位</span
               ><button class="primary round" aria-label="发送给 Revon">
                 <svg class="i"><use href="#i-send" /></svg>
               </button>
@@ -162,9 +281,79 @@
         </aside>
       </div>
       <footer>
-        <span id="detail"></span><span class="hint">Ctrl+S 立即保存</span>
+        <button type="button" class="ghost" id="toggleOutline" title="切换导航窗格" aria-label="切换导航窗格" aria-pressed="true"><svg class="i"><use href="#i-panel"/></svg></button>
+        <span id="detail"></span>
+        <div class="footer-right">
+          <button id="slideOverview" class="ghost" hidden title="幻灯片浏览" aria-label="幻灯片浏览"><svg class="i"><use href="#i-grid" /></svg>浏览</button>
+          <button id="toggleNotes" class="ghost" hidden aria-pressed="true" title="显示或隐藏演讲者备注"><svg class="i"><use href="#i-lines"/></svg>备注</button>
+          <span class="hint">Ctrl+S 保存 · Ctrl+F 查找</span>
+          <div class="zoom-controls" id="zoomControls" aria-label="视图缩放">
+            <button type="button" id="zoomOut" class="ghost" aria-label="缩小" title="缩小">−</button>
+            <button type="button" id="zoomReset" class="ghost" title="重置缩放为 100%">100%</button>
+            <input type="range" id="zoomSlider" aria-label="缩放比例" min="75" max="140" step="5" value="100" />
+            <button type="button" id="zoomIn" class="ghost" aria-label="放大" title="放大">+</button>
+          </div>
+        </div>
       </footer>
     </section>
+
+    <dialog id="slidesOverview" aria-labelledby="slidesOverviewHeading">
+      <div class="sorter-head"><strong id="slidesOverviewHeading">幻灯片浏览</strong><span id="sorterRange"></span>
+        <span class="spacer"></span>
+        <button id="sorterPrev" type="button" class="ghost" aria-label="上一组">‹</button>
+        <button id="sorterNext" type="button" class="ghost" aria-label="下一组">›</button>
+        <button id="sorterClose" type="button" class="ghost">关闭</button>
+      </div>
+      <div id="slideGrid"></div>
+    </dialog>
+    <dialog id="readingRoom" aria-labelledby="readName">
+      <div class="read-head">
+        <span class="type document" aria-hidden="true"></span>
+        <strong id="readName"></strong>
+        <span class="read-label">只读</span>
+        <span class="spacer"></span>
+        <button type="button" class="ghost" id="closeReader">关闭</button>
+      </div>
+      <div class="read-tools">
+        <input id="readKeyword" maxlength="256" type="search" placeholder="在文中查找" aria-label="在文中查找"/>
+        <button type="button" id="readFind" class="ghost">查找下一处</button>
+        <span class="spacer"></span>
+        <button type="button" class="ghost" id="readPrev" aria-label="上一段">‹</button>
+        <input type="number" min="1" id="readPage" aria-label="跳转段号" />
+        <span id="readCount"></span>
+        <button type="button" class="ghost" id="readNext" aria-label="下一段">›</button>
+      </div>
+      <div class="read-page" tabindex="0" aria-label="文件正文"><pre id="readText"></pre></div>
+      <div class="read-bottom" role="status" id="readStatus"></div>
+    </dialog>
+    <dialog id="officeCommands" aria-label="搜索命令">
+      <div class="command-query"><svg class="i"><use href="#i-search"/></svg>
+        <input type="search" id="commandQuery" aria-label="查找命令" placeholder="查找命令，如插入、图表、审阅…" autocomplete="off"/>
+        <button type="button" class="ghost" id="closeCommands">关闭</button>
+      </div>
+      <div id="commandResults" role="group" aria-label="可用命令"></div>
+    </dialog>
+    <dialog id="wordTableDialog" aria-labelledby="wordTableHeading">
+      <div class="table-caption"><strong id="wordTableHeading">编辑表格</strong><span id="wordTableSize"></span></div>
+      <div id="wordTableBody"></div>
+      <div class="table-caption">
+        <button class="ghost" type="button" id="wordRow">＋ 行</button>
+        <button class="ghost" type="button" id="wordColumn">＋ 列</button>
+        <span class="spacer"></span>
+        <button class="ghost" type="button" id="wordCancel">取消</button>
+        <button class="primary" type="button" id="wordApply">应用</button>
+      </div>
+    </dialog>
+    <dialog id="renameSheetDialog" aria-labelledby="renameSheetHeading">
+      <h2 id="renameSheetHeading">重命名工作表</h2>
+      <label class="dialog-field">工作表名称
+        <input id="renameSheetInput" maxlength="40" autocomplete="off" placeholder="例如：Q4 销售汇总" />
+      </label>
+      <div class="dialog-actions">
+        <button type="button" id="renameSheetCancel">取消</button>
+        <button type="button" id="renameSheetSave" class="primary">保存</button>
+      </div>
+    </dialog>
 
     <div id="message" role="status" hidden>
       <span></span><button id="dismiss" aria-label="关闭提示">×</button>

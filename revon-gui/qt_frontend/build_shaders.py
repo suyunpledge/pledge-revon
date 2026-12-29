@@ -12,8 +12,9 @@ def build():
     if qsb is None:
         raise RuntimeError("Qt Shader Tools qsb was not found; install requirements-qt.txt")
     folder = Path(__file__).parent / "shaders"
-    for source in sorted(folder.glob("*.frag")):
-        subprocess.run([str(qsb), "--qt6", "-o", str(source.with_suffix(".frag.qsb")), str(source)],
+    for source in sorted((*folder.glob("*.frag"), *folder.glob("*.vert"))):
+        options = ["-b"] if source.suffix == ".vert" else []
+        subprocess.run([str(qsb), "--qt6", *options, "-o", str(source)+".qsb", str(source)],
                        check=True, creationflags=0x08000000 if sys.platform == "win32" else 0)
 
 

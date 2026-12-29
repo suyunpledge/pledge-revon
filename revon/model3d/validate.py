@@ -20,31 +20,98 @@ def _r(v: float, nd: int = 4) -> float:
     return 0.0 if out == 0 else out
 
 
-def _components(n_verts: int, tris) -> list[list[int]]:
-    """Triangle indices grouped by connected shell (union-find over vertices)."""
-    parent = list(range(n_verts))
+def _topology(vertices, tris):
+    """Count edge-connected shells and separate fans around each vertex.
 
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
+    Two solids touching at a point pass an edge-count-only test. Corners
+    incident on a vertex must also form one fan through shared edges.
+    """
+    from array import array
 
-    for a, b, c in tris:
-        ra = find(a)
-        for other in (b, c):
-            ro = find(other)
-            if ro != ra:
-                parent[ro] = ra
-    groups: dict[int, list[int]] = {}
-    for t, (a, _b, _c) in enumerate(tris):
-        groups.setdefault(find(a), []).append(t)
-    return list(groups.values())
+    def root(parent, i):
+        while parent[i] >= 0:
+            p = parent[i]
+            if parent[p] >= 0:
+                parent[i] = parent[p]
+            i = p
+        return i
+
+    def join(parent, i, j):
+        a, b = root(parent, i), root(parent, j)
+        if a != b:
+            if parent[a] > parent[b]:
+                a, b = b, a
+            parent[a] += parent[b]
+            parent[b] = a
+
+    n = len(vertices)
+    faces = array("i", [-1]) * len(tris)
+    corners = array("i", [-1]) * (3 * len(tris))
+    # Use one integer per edge, without retaining two large tuple-key maps.
+    first = {}
+    invalid = set()
+    flipped = set()
+    for i,(a,b,c) in enumerate(tris):
+        j = 3*i
+        for x,y,s,t in ((a,b,j,j+1),(b,c,j+1,j+2),(c,a,j+2,j)):
+            key = x*n+y if x < y else y*n+x
+            previous = first.get(key)
+            if previous is None:
+                first[key] = (s+1) if x<y else -(s+1)
+                continue
+            if previous == 0:
+                invalid.add(key)
+                flipped.discard(key)
+                continue
+            first[key] = 0
+            pa = abs(previous)-1
+            pb = pa-2 if pa%3 == 2 else pa+1
+            join(faces,i,pa//3)
+            if (previous>0) == (x<y):
+                flipped.add(key)
+            else:
+                pa,pb = pb,pa
+            join(corners,s,pa)
+            join(corners,t,pb)
+
+    pinched = set()
+    if not invalid:
+        seen = bytearray(n)
+        for corner, parent in enumerate(corners):
+            if parent < 0:
+                v = tris[corner//3][corner%3]
+                if seen[v]:
+                    pinched.add(v)
+                seen[v] = 1
+    groups = {}
+    for t in range(len(tris)):
+        groups.setdefault(root(faces,t), []).append(t)
+    return (sum(item!=0 for item in first.values()),len(invalid),len(flipped),
+            len(first),pinched,list(groups.values()))
+
+
+def _shell_overlap(boxes):
+    """Count bounding-box candidates with a sweep; stop on pathological scene complexity."""
+    ordered = sorted(boxes,key=lambda b:b[0][0])
+    count = checks = 0
+    for i,(lo,hi) in enumerate(ordered):
+        for j in range(i+1,len(ordered)):
+            low,high = ordered[j]
+            if low[0] >= hi[0] - 1e-6:
+                break
+            checks += 1
+            if checks > 2_000_000:
+                return count, False
+            if all(low[k] < hi[k] - 1e-6 and lo[k] < high[k] - 1e-6 for k in (1,2)):
+                count += 1
+    return count, True
 
 
 def analyze(mesh: Mesh, *, units: str = "mm", expect: dict | None = None,
-            purpose: str = "print") -> dict[str, Any]:
-    mesh = mesh.welded()
+            purpose: str = "print", cancel=None) -> dict[str, Any]:
+    # UV seams and material boundaries can store the same corner more than once.
+    # Validate the occupied geometry irrespective of texture coordinates.
+    mesh = Mesh(mesh.vertices, mesh.triangles).welded()
     v, tris = mesh.vertices, mesh.triangles
     report: dict[str, Any] = {"units": units, "triangles": len(tris), "vertices": len(v)}
     problems: list[str] = []
@@ -66,64 +133,64 @@ def analyze(mesh: Mesh, *, units: str = "mm", expect: dict | None = None,
         n = tri_normal(v[a], v[b], v[c])
         double = length(n)
         area += double / 2
-        if double <= 1e-10 * scale * scale:
+        if double <= 1e-12 * scale * scale:
             degenerate += 1
     report["surface_area"] = _r(area, 3)
     report["degenerate_faces"] = degenerate
 
-    # edges
-    directed: dict[tuple[int, int], int] = {}
-    for a, b, c in tris:
-        for e in ((a, b), (b, c), (c, a)):
-            directed[e] = directed.get(e, 0) + 1
-    undirected: dict[tuple[int, int], list[int]] = {}
-    for (a, b), count in directed.items():
-        key = (a, b) if a < b else (b, a)
-        undirected.setdefault(key, [0, 0])[0 if a < b else 1] += count
-    boundary = nonmanifold = flipped = 0
-    for fwd, back in undirected.values():
-        total = fwd + back
-        if total == 1:
-            boundary += 1
-        elif total > 2:
-            nonmanifold += 1
-        elif fwd != 1 or back != 1:
-            flipped += 1
-    watertight = boundary == 0 and nonmanifold == 0
+    boundary, nonmanifold, flipped, edge_count, pinched, shells = _topology(v, tris)
+    watertight = not (boundary or nonmanifold or pinched)
     report.update(boundary_edges=boundary, nonmanifold_edges=nonmanifold,
                   orientation_conflicts=flipped, watertight=watertight)
+    if not nonmanifold:
+        report["pinched_vertices"] = len(pinched)
+    if pinched:
+        report["pinch_examples"] = [[_r(x) for x in v[i]] for i in sorted(pinched)[:4]]
+        problems.append(f"{len(pinched)} non-manifold point contact(s) at {report['pinch_examples']}")
+        hints.append("Separate touching corners or join the solids with a positive volume overlap.")
 
-    shells = _components(len(v), tris)
     report["shells"] = len(shells)
     volume = mesh.signed_volume()
     report["volume"] = _r(abs(volume), 3)
     report["inverted"] = watertight and volume < 0
     if watertight and flipped == 0:
-        euler = len(v) - len(undirected) + len(tris)
+        euler = len(v) - edge_count + len(tris)
         genus = (2 * len(shells) - euler) // 2
         report["through_holes"] = max(0, genus)
 
-    # shells whose boxes overlap usually mean parts were placed, not unioned
+    boxes = []
     if len(shells) > 1:
-        boxes = []
         for group in shells:
             ids = {i for t in group for i in tris[t]}
             pts = [v[i] for i in ids]
             boxes.append(([min(p[k] for p in pts) for k in range(3)],
                           [max(p[k] for p in pts) for k in range(3)]))
-        overlap = 0
-        for i in range(len(boxes)):
-            for j in range(i + 1, len(boxes)):
-                (a0, a1), (b0, b1) = boxes[i], boxes[j]
-                if all(a0[k] < b1[k] - 1e-6 and b0[k] < a1[k] - 1e-6 for k in range(3)):
-                    overlap += 1
+        overlap, complete = _shell_overlap(boxes)
         report["overlapping_shell_pairs"] = overlap
+        if not complete:
+            report["overlap_truncated"] = True
+            hints.append("Overlap candidates are a lower bound. Inspect large assemblies part by part.")
         if overlap:
-            hints.append(f"{overlap} pair(s) of separate shells overlap in space: wrap the parts in "
-                         "{\"op\":\"union\"} so they become one solid (slicers may mis-fill overlaps)")
-        else:
-            hints.append(f"model has {len(shells)} separate pieces; fine for a multi-part print, "
-                         "otherwise make the parts touch/overlap and union them")
+            hints.append(f"{overlap} overlapping shell bounding box pair(s). Check for intersections and union parts intended as one solid.")
+        elif complete:
+            hints.append(f"model has {len(shells)} separate shells. Check assembly spacing before printing.")
+        if watertight and not flipped and volume >= 0:
+            # Oppositely wound nested shells may be intentional voids.
+            # A separate inward-wound solid cannot be masked by a larger one.
+            reversed_groups = []
+            for i,group in enumerate(shells):
+                signed = math.fsum(dot(v[tris[t][0]],cross(v[tris[t][1]],v[tris[t][2]])) for t in group)
+                if signed >= 0:
+                    continue
+                a,b = boxes[i]
+                if not any(j!=i and all(c[k] <= a[k] and d[k] >= b[k] for k in range(3))
+                           for j,(c,d) in enumerate(boxes)):
+                    reversed_groups.append(i)
+                if len(reversed_groups) >= 8:
+                    break
+            if reversed_groups:
+                problems.append(f"isolated shell(s) have inward normals: {reversed_groups}")
+                report["inverted_shells"] = reversed_groups
 
     if boundary:
         problems.append(f"not watertight: {boundary} open edge(s)")
@@ -170,6 +237,23 @@ def analyze(mesh: Mesh, *, units: str = "mm", expect: dict | None = None,
         elif mm > 400:
             hints.append(f"largest dimension is {_r(mm, 1)} mm: larger than most printer beds (~250 mm)")
 
+    if isinstance(expect,dict) and ("contact_groups" in expect or "contact_tolerance_mm" in expect):
+        from .contacts import surface_contacts
+        gap = expect.get("contact_tolerance_mm",0.)
+        if type(gap) not in (int,float) or not 0 <= gap <= 10:
+            problems.append("contact_tolerance_mm must be between 0 and 10.")
+        elif degenerate or not watertight or flipped:
+            problems.append("Repair shell geometry before checking surface contacts.")
+        else:
+            contact = surface_contacts(v,tris,shells,boxes,UNIT_TO_MM[units],gap,cancel)
+            report["contacts"] = contact
+            if contact["complete"]:
+                report["contact_groups"] = contact["groups"]
+                if contact["groups"]>1:
+                    hints.append("Separate surface groups may be detached details, enclosed shells, or intentional loose parts.")
+            else:
+                problems.append(contact["reason"])
+
     checks = _expectations(report, expect or {}, units)
     if checks:
         report["expect"] = checks
@@ -199,11 +283,11 @@ def _expectations(report: dict, expect: dict, units: str) -> list[dict[str, Any]
                 rows.append({"check": f"size {axis}", "want": w, "got": g, "ok": bool(ok)})
         else:
             rows.append({"check": "size", "want": "[x, y, z]", "got": want, "ok": False})
-    for key, label in (("through_holes", "through_holes"), ("shells", "shells")):
+    for key, label in (("through_holes", "through_holes"), ("shells", "shells"), ("contact_groups","contact_groups")):
         if key in expect:
             want = expect[key]
             got = report.get(key)
-            rows.append({"check": label, "want": want, "got": got, "ok": got == want})
+            rows.append({"check": label, "want": want, "got": got, "ok": type(want) is int and got == want})
     if "max_size" in expect and size is not None:
         limit = expect["max_size"]
         if isinstance(limit, (list, tuple)) and len(limit) == 3:
@@ -235,6 +319,26 @@ def summary_lines(report: dict[str, Any]) -> list[str]:
         lines.append(f"size: {sx} x {sy} x {sz} {u} (min {bbox['min']}, max {bbox['max']})")
     lines.append(f"mesh: {report.get('triangles', 0)} triangles, {report.get('vertices', 0)} vertices, "
                  f"{report.get('shells', 0)} shell(s)")
+    if report.get("scene"):
+        scene = report["scene"]
+        lines.append(f"active scene: {scene['mesh_instances']} mesh instances, {scene['primitives']} primitives, "
+                     f"{scene['source_triangles']} source triangles before welding")
+        if scene["mesh_instances"] > 1:
+            for part in scene.get("parts",())[:6]:
+                if "size_mm" in part:
+                    lines.append(f"part {part['name']}: size {part['size_mm']} mm, center {part['center_mm']} mm")
+    contact = report.get("contacts")
+    if contact and contact["complete"]:
+        lines.append(f"表面接触检查：{contact['shells']} 个壳体，{contact['groups']} 个接触组，"
+                     f"间隙容差 {contact['tolerance_mm']:g} mm。此项不证明已布尔合并。")
+        for item in contact["isolated"]:
+            label = item.get("part") or f"face {item['example_face']}"
+            if "gap_mm" in item:
+                other = item.get("main_part") or f"face {item['main_face']}"
+                lines.append(f"独立表面 {label} → {other}，最近间隙 {item['gap_mm']:g} mm，"
+                             f"对应点 {item['surface_mm']} → {item['main_mm']} mm")
+            else:
+                lines.append(f"独立表面 {label}，未测得最近间距。")
     if bbox:
         topo = (f"watertight: {'yes' if report.get('watertight') else 'NO'}; "
                 f"open edges {report.get('boundary_edges', 0)}, non-manifold {report.get('nonmanifold_edges', 0)}, "

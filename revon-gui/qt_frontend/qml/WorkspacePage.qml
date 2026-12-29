@@ -1,4 +1,5 @@
 import QtQuick
+import "AuroraAssets.js" as Art
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
@@ -288,12 +289,12 @@ Item {
         sidebar.search(code.editor.selectedText)
     }
     CodeQuickOpen { id: quickOpen; objectName: "codeQuickOpen"; rootPath: page.viewData.hint || ""; onPicked: entry => page.openEntry(entry) }
-    PageSurface { anchors.fill: parent; material: page.material; radius: page.ide ? 0 : 20; tint: page.ide ? "#121721" : "#22232d39" }
+    PageSurface { anchors.fill: parent; material: page.material; radius: page.ide ? 0 : 20; tint: page.ide ? "#121721" : "#201e2b3c"; emphasis: page.ide ? 0 : 0.14 }
     ColumnLayout {
-        anchors.fill: parent; anchors.margins: page.ide ? 0 : 18; spacing: page.ide ? 0 : 12
-        Text { visible: !page.ide; Layout.fillWidth: true; text: page.viewData.hint || "正在载入…"; color: "#9eacbc"; font.pixelSize: 12; wrapMode: Text.Wrap; maximumLineCount: 3; elide: Text.ElideMiddle }
+        anchors.fill: parent; anchors.margins: page.ide ? 0 : 20; spacing: page.ide ? 0 : 12
+        Text { visible: !page.ide; Layout.fillWidth: true; text: page.viewData.hint || "正在载入…"; color: Theme.textSecondary; font.pixelSize: Theme.captionSize; wrapMode: Text.Wrap; maximumLineCount: 3; elide: Text.ElideMiddle }
         Flow {
-            visible: !page.ide; Layout.fillWidth: true; spacing: 7
+            visible: !page.ide; Layout.fillWidth: true; spacing: 8
             Repeater { model: page.viewData.actions || []
                 // The page's first action is its main one: solid primary; the rest stay secondary.
                 PageButton { required property var modelData; required property int index; primary: index === 0 && !modelData.danger; material: page.material; text: modelData.label; enabled: !workbench.busy || modelData.key === "cancel" || (page.pageKey === "computer" && modelData.key === "revoke"); ink: modelData.danger ? Theme.danger : index === 0 ? Theme.accentInk : Theme.textPrimary; onClicked: page.invoke(modelData.key) }
@@ -362,7 +363,7 @@ Item {
                                 text: modelData.title; textFormat: Text.PlainText; color: "#c7d0db"; font.pixelSize: 12
                                 verticalAlignment: Text.AlignVCenter; elide: Text.ElideMiddle; leftPadding: page.ide ? 8 : 32
                                 Glyph {
-                                    visible: !page.ide; illustrated: true; name: modelData.directory ? "folder" : "file"
+                                    visible: !page.ide; illustrated: true; name: modelData.directory ? "folder" : Art.fileGlyph(modelData.title)
                                     x: 8; anchors.verticalCenter: parent.verticalCenter; width: 17; height: 17
                                 }
                             }
@@ -432,7 +433,7 @@ Item {
                                                     contentItem: Row {
                                                         id: tabLabelRow; spacing: 6; leftPadding: 11; rightPadding: 4
                                                         Glyph {
-                                                            name: "file-code"; width: 14; height: 14
+                                                            name: Art.fileGlyph(fileTab.modelData.name, "file-code"); width: 14; height: 14
                                                             ink: page.fileIconColor(fileTab.modelData.name)
                                                             emphasized: fileTab.selected
                                                             anchors.verticalCenter: parent.verticalCenter
@@ -473,7 +474,7 @@ Item {
                         RowLayout {
                             anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 6; spacing: 4
                             Glyph {
-                                visible: page.hasDocument; name: "file-code"
+                                visible: page.hasDocument; name: Art.fileGlyph(page.editorPath, "file-code")
                                 Layout.preferredWidth: 13; Layout.preferredHeight: 13
                                 ink: page.fileIconColor(page.editorPath)
                             }
@@ -597,9 +598,10 @@ Item {
                         // VS Code style empty editor watermark & shortcut guide
                         Column {
                             visible: page.ide && !page.hasDocument; anchors.centerIn: parent; spacing: 18
-                            Image {
-                                source: brandUrl; width: 64; height: 64; smooth: true; mipmap: true
-                                opacity: 0.16; anchors.horizontalCenter: parent.horizontalCenter
+                            AuroraArt {
+                                scene: "terminalStar"
+                                width: 78; height: 64; ground: "#0f141e"
+                                opacity: .58; anchors.horizontalCenter: parent.horizontalCenter
                             }
                             Column {
                                 spacing: 10; anchors.horizontalCenter: parent.horizontalCenter
@@ -788,35 +790,41 @@ Item {
                 Repeater {
                     model: page.viewData.rows || []
                     Item {
+                        id: wsRow
                         required property var modelData
                         property bool compact: page.pageKey === "config"
-                        Layout.fillWidth: true; implicitHeight: compact ? 60 : rowContent.implicitHeight + 24
-                        GlassSurface { anchors.fill: parent; material: page.material; radius: 14; tint: "#252c3743" }
+                        Layout.fillWidth: true; implicitHeight: compact ? 62 : rowContent.implicitHeight + 28
+                        GlassSurface {
+                            anchors.fill: parent; material: page.material; radius: 14; tint: "#24243448"
+                            hoverAmount: wsRowHover.hovered ? 1 : 0; pointer: wsRowHover.point.position
+                        }
+                        HoverHandler { id: wsRowHover }
                         RowLayout {
-                            visible: parent.compact; anchors.fill: parent; anchors.margins: 12; spacing: 14
+                            visible: parent.compact; anchors.fill: parent; anchors.margins: 14; spacing: 14
                             Image {
                                 source: modelData.modelIcon || ""; visible: status === Image.Ready
                                 Layout.preferredWidth: 22; Layout.preferredHeight: 22; fillMode: Image.PreserveAspectFit
                             }
-                            Text { Layout.preferredWidth: Math.min(180, parent.width * 0.27); text: modelData.title; textFormat: Text.PlainText; color: Theme.textPrimary; font.pixelSize: 14; elide: Text.ElideRight }
-                            Text { Layout.fillWidth: true; text: modelData.subtitle || ""; textFormat: Text.PlainText; color: Theme.textMuted; font.pixelSize: 12; elide: Text.ElideRight }
+                            Text { Layout.preferredWidth: Math.min(180, parent.width * 0.27); text: modelData.title; textFormat: Text.PlainText; color: Theme.textPrimary; font.pixelSize: Theme.itemSize; font.weight: Font.Medium; elide: Text.ElideRight }
+                            Text { Layout.fillWidth: true; text: modelData.subtitle || ""; textFormat: Text.PlainText; color: Theme.textMuted; font.pixelSize: Theme.captionSize; elide: Text.ElideRight }
                             Repeater {
                                 model: modelData.actions || []
-                                GlassButton { required property var modelData; material: page.material; text: modelData.label; height: 32; enabled: !workbench.busy; onClicked: page.invoke(modelData.key, {id:parent.parent.modelData.id}) }
+                                GlassButton { required property var modelData; material: page.material; text: modelData.label; height: 32; cornerRadius: 10; enabled: !workbench.busy; onClicked: page.invoke(modelData.key, {id:parent.parent.modelData.id}) }
                             }
                         }
                         ColumnLayout {
-                            id: rowContent; visible: !parent.compact; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 12; spacing: 7
-                            Text { Layout.fillWidth: true; text: modelData.title; color: "#e1e7ee"; font.pixelSize: 14; wrapMode: Text.Wrap; maximumLineCount: 5; elide: Text.ElideRight }
-                            Text { Layout.fillWidth: true; text: modelData.subtitle || ""; color: "#8e9daf"; font.pixelSize: 11; wrapMode: Text.Wrap; maximumLineCount: 3; elide: Text.ElideRight }
+                            id: rowContent; visible: !parent.compact; anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 14; spacing: 8
+                            Text { Layout.fillWidth: true; text: modelData.title; color: Theme.textPrimary; font.pixelSize: Theme.itemSize; font.weight: Font.Medium; wrapMode: Text.Wrap; maximumLineCount: 5; elide: Text.ElideRight }
+                            Text { Layout.fillWidth: true; text: modelData.subtitle || ""; color: Theme.textSecondary; font.pixelSize: Theme.captionSize; wrapMode: Text.Wrap; maximumLineCount: 3; elide: Text.ElideRight }
                             Flow {
-                                Layout.fillWidth: true; spacing: 6
+                                Layout.fillWidth: true; spacing: 8
                                 property var row: modelData
                                 Repeater { model: modelData.actions || []
                                     GlassButton {
                                         required property var modelData
-                                        material: page.material; text: modelData.label; height: 32
-                                        ink: modelData.danger ? "#e9aaa4" : "#cbd4de"; enabled: !workbench.busy
+                                        material: page.material; text: modelData.label; height: 32; cornerRadius: 10
+                                        danger: !!modelData.danger
+                                        enabled: !workbench.busy
                                         onClicked: page.invoke(modelData.key, {id:parent.row.id})
                                     }
                                 }

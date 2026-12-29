@@ -53,10 +53,17 @@ class ChatMessage:
     requested_planning: str | None = None
     turn_usage: dict | None = None
     work_checks: dict | None = None  # Host-side acceptance receipts; never serialized onto the wire.
+    document_refs: tuple[str, ...] = ()  # Only conversation-owned, integrity-checked text snapshots.
     work_pngs: dict | None = None  # Local attachment references and source names.
     decision_state: str = ''  # Desktop-owned tool reply marker; never sent to the model.
     reply_error: str = ''  # Local failure for this user turn, excluded from model history.
     selected_skill: str = ''  # Only the selection is stored; its permissions are rechecked on resume.
+    work_turn: str = ''  # Host-generated idempotency token. Never sent as part of the message.
+    review_info: dict | None = None  # Local review affordance only. Never an approval.
+    code_receipt: dict | None = None  # Local UI only, not included in to_dict().
+    writer_focus: dict | None = None  # Local selection and manuscript revision, retained on retries.
+    writer_refs: list | None = None  # Reference snapshots for this turn, never in ordinary model history.
+    role_decision: dict | None = None  # A historical label, not an executable grant.
 
     def to_dict(self, secret_scope=None) -> dict:
         d: dict = {"role": self.role, "content": self.content}
@@ -74,8 +81,22 @@ class ChatMessage:
         data = self.to_dict()
         if self.role == 'tool' and self.tool_call_id and self.decision_state in ('pending', 'answered'):
             data['decision_state'] = self.decision_state
+        if self.role == 'user' and self.work_turn:
+            data['work_turn'] = self.work_turn
+        if self.role == 'user' and self.writer_focus:
+            data['writer_focus'] = self.writer_focus
+        if self.role == 'user' and self.writer_refs:
+            data['writer_refs'] = redact(self.writer_refs[:6])
+        if self.role == 'user' and self.role_decision:
+            data['role_decision'] = self.role_decision
+        if self.role == 'assistant' and self.code_receipt:
+            data['code_receipt'] = redact(self.code_receipt)
+        if self.role == 'assistant' and not self.tool_calls and self.review_info:
+            data['review_info'] = redact(self.review_info)
         if self.role == 'user' and self.selected_skill:
             data['selected_skill'] = self.selected_skill
+        if self.role == 'user' and self.document_refs:
+            data['document_refs'] = list(self.document_refs)
         if self.role == 'user' and self.work_pngs:
             data['work_pngs'] = redact(self.work_pngs)
         if self.role == "user" and self.work_checks:
@@ -128,8 +149,17 @@ class ChatMessage:
                        and data.get('decision_state') in ('pending', 'answered') else '',
                    reasoning_content=str(data.get("reasoning_content") or ""),
                    user_text=text, attachment_names=names,
+                   work_turn=data['work_turn'] if data['role']=='user' and isinstance(data.get('work_turn'), str) else '',
+                   writer_focus=data['writer_focus'] if data['role']=='user' and isinstance(data.get('writer_focus'),dict) else None,
+                   role_decision=data['role_decision'] if data['role']=='user' and isinstance(data.get('role_decision'),dict) else None,
+                   writer_refs=[v for v in data['writer_refs'][:6] if isinstance(v,dict) and isinstance(v.get('text'),str)]
+                       if data['role']=='user' and isinstance(data.get('writer_refs'),list) else None,
+                   code_receipt=data['code_receipt'] if data['role']=='assistant' and isinstance(data.get('code_receipt'),dict) else None,
+                   review_info=data['review_info'] if data['role']=='assistant' and isinstance(data.get('review_info'), dict) else None,
                    selected_skill=data['selected_skill'] if data['role'] == 'user' and
                        isinstance(data.get('selected_skill'), str) else '',
+                   document_refs=tuple(r for r in data['document_refs'] if isinstance(r, str))
+                       if data['role'] == 'user' and isinstance(data.get('document_refs'), list) else (),
                    work_pngs={k: v for k, v in data['work_pngs'].items() if isinstance(v, str)}
                        if data['role'] == 'user' and isinstance(data.get('work_pngs'), dict) else None,
                    todos=saved_todos, task_plan=plan,
@@ -551,6 +581,7 @@ class RevonGatewayClient:
                     retryable_office_round: bool = False,
                     disable_thinking: bool = False,
                     stream_wait: str = '',
+                    max_tokens: int | None = None,
                     ) -> CompletionResult:
         def check_cancelled():
             if cancel_event is not None and cancel_event.is_set():
@@ -566,6 +597,8 @@ class RevonGatewayClient:
             "temperature": temperature,
             "stream": True,
         }
+        if max_tokens is not None:
+            body["max_tokens"] = max_tokens
         if tools:
             body["tools"] = tools
         if reasoning_effort:

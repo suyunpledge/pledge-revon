@@ -20,14 +20,14 @@ AbstractButton {
     padding: 12
     Accessible.name: text + (status ? "，" + status : "")
     background: GlassSurface {
-        material: row.material; radius: 12; tint: "#53232f3b"
-        emphasis: row.checked ? 0.55 : row.activeFocus ? 0.4 : 0
+        material: row.material; radius: 12; tint: "#38223042"
+        emphasis: row.checked ? 0.65 : row.activeFocus ? 0.45 : 0
         hoverAmount: row.hovered ? 1 : 0; pointer: hoverPoint.point.position
 
     }
     HoverHandler { id: hoverPoint; cursorShape: Qt.PointingHandCursor }
     contentItem: RowLayout {
-        spacing: 10
+        spacing: 12
         Image {
             id: brand
             source: row.iconUrl; visible: status === Image.Ready

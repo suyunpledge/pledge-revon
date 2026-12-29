@@ -77,9 +77,9 @@ DEFAULT_DOMAINS: dict[str, dict[str, Any]] = {
     },
     'model3d': {
         'label': '3D 建模', 'output': 'envelope', 'mode': '', 'maxSteps': 16,
-        'tools': ('model3d_build', 'model3d_inspect', 'read_file', 'list_dir', 'skill_list'),
+        'tools': ('model3d_blender', 'model3d_trace_layers', 'model3d_build', 'model3d_inspect', 'model3d_visfunc', 'read_file', 'list_dir', 'skill_list'),
         'keywords': ('stl', 'mesh', '3d print', '3d model', '建模', '3d 打印', '网格'),
-        'brief': 'build and check meshes with model3d_build/model3d_inspect',
+        'brief': 'derive calibrated profiles with model3d_visfunc, build and check meshes with model3d_build/model3d_inspect',
     },
     'video': {
         'label': '视频剪辑', 'output': 'envelope', 'mode': '', 'maxSteps': 16,

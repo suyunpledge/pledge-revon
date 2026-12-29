@@ -60,16 +60,85 @@ _LOOP_BOUNDS = {"maxSteps": (1, 200), "maxDepth": (0, 8), "spawnBudget": (0, 64)
 
 #: Desktop (Qt) tool names that are the same capability as a kernel tool.
 TOOL_ALIASES = {"public_search": "web_search"}
+TUTOR_TOOLS = frozenset({"tutor_lesson", "tutor_progress"})
+
+
+def tutor_role(template):
+    return bool(template and (template.id == "tutor" or template.based_on == "tutor"))
+
+
+WRITER_TOOLS = frozenset({"writer_context", "writer_review", "writer_propose", "writer_plan", "writer_lore"})
+
+
+def writer_role(template):
+    return bool(template and (template.id == "writer" or template.based_on == "writer"))
+
+
+SCIENCE_TOOLS = frozenset({"science_search", "science_info", "science_run",
+                           "science_read", "science_cite", "science_stats"})
+
+
+def science_role(template):
+    return bool(template and (template.id == "scientist" or template.based_on == "scientist"))
+
+
+# These routines belong to a single desktop persona. Generic calculations, search,
+# local file reads, attachment handling and inline visual cards stay shared.
+OFFICE_TOOLS = frozenset({"office_list","office_read","office_create","office_apply","office_export",
+                          "office_render","create_document","create_spreadsheet","create_slides","plot_chart"})
+MODELER_TOOLS = frozenset({"model3d_blender","model3d_visfunc","model3d_trace_layers","model3d_build","model3d_inspect"})
+SPECIALTIES = {
+    "writer": WRITER_TOOLS, "office": OFFICE_TOOLS, "scientist": SCIENCE_TOOLS,
+    "tutor": TUTOR_TOOLS, "modeler": MODELER_TOOLS,
+    "fullstack": frozenset({"code_task","project_skills"}), "reviewer": frozenset({"review_to_code"}),
+}
+TOOL_OWNERS = {name: role for role, tools in SPECIALTIES.items() for name in tools}
+
+
+def tool_owner(name):
+    key = canonical_tool(name)
+    for prefix in ("keystone_", "revon_", "forge_"):
+        key = key.removeprefix(prefix)
+    if key in TOOL_OWNERS:
+        return TOOL_OWNERS[key]
+    for prefix, role in (("office_", "office"), ("writer_", "writer"), ("tutor_", "tutor"),
+                         ("science_", "scientist"), ("model3d_", "modeler"), ("project_plugin_", "fullstack")):
+        if key.startswith(prefix):
+            return role
+    return ""
+
+
+def role_owns(template, name):
+    role = tool_owner(name)
+    if not role:
+        return True
+    if template is None:
+        return False
+    owner = template.id if template.builtin else template.based_on
+    return role == owner
+
+
 #: Tools only the desktop app provides (mediated locally, not kernel builtins).
-DESKTOP_TOOLS = frozenset({"public_search", "text_transform", "unit_convert", "7zip_extract", "file_fingerprint",
+DESKTOP_TOOLS = frozenset({"show_card"}) | TUTOR_TOOLS | SCIENCE_TOOLS | WRITER_TOOLS | frozenset({"code_task","review_to_code","project_skills","public_search", "text_transform", "unit_convert", "7zip_extract", "file_fingerprint",
                            "model3d_trace_layers", "view_image",
                            "generate_image", "generate_video", "comfyui_run",
-                           "office_list", "office_read", "office_create", "office_apply", "office_export"})
+                           "evaluate_math", "summarize_numbers", "plot_chart",
+                           "create_spreadsheet", "create_slides", "create_document",
+                           "office_list", "office_read", "office_create", "office_apply", "office_export",
+                           "office_render", "read_attachment", "read_pdf", "inspect_image_layout",
+                           "browser_connect", "browser_tabs", "browser_observe", "browser_verify",
+                           "browser_controls", "browser_click", "browser_type", "browser_scroll",
+                           "browser_switch_tab", "browser_disconnect"})
 
 _TOP_KEYS = {"schema", "id", "name", "nameEn", "icon", "description", "guidance", "tools", "policy",
              "loop", "planning", "thinking", "skills", "starters", "basedOn"}
 _POLICY_KEYS = {"mode", "sandbox", "readScope", "allow", "ask", "deny"}
-_TOOLS_KEYS = {"expose", "prefer", "mcp"}
+_TOOLS_KEYS = {"expose", "prefer", "mcp", "mcpCategories"}
+_OFFICE_MCP_KEYWORDS = ("office", "办公", "文档", "表格", "演示", "邮件", "日历", "会议", "网盘",
+                        "飞书", "钉钉", "企微", "语雀", "wps", "feishu", "dingtalk", "wecom",
+                        "notion", "obsidian", "linear", "excel", "word", "ppt", "pdf",
+                        "mail", "gmail", "outlook", "calendar", "drive", "docs", "sheets", "slides",
+                        "onedrive", "sharepoint", "teams", "file", "文件")
 
 
 class TemplateError(ValueError):
@@ -101,6 +170,7 @@ class AgentTemplate:
     expose: tuple[str, ...] = ()
     prefer: tuple[str, ...] = ()
     mcp: bool = True
+    mcp_categories: tuple[str, ...] = ()
     mode: Mode = Mode.DEFAULT
     sandbox: Sandbox = Sandbox.WORKSPACE_WRITE
     read_scope: ReadScope = ReadScope.WORKSPACE
@@ -155,6 +225,14 @@ class AgentTemplate:
             raise TemplateError(f"模板 {tid}: tools 只能含 {sorted(_TOOLS_KEYS)}{where}")
         if not isinstance(tools.get("mcp", True), bool):
             raise TemplateError(f"模板 {tid}: tools.mcp 须为 true/false{where}")
+        raw_mcp_cats = tools.get("mcpCategories")
+        if raw_mcp_cats is None:
+            mcp_categories: tuple[str, ...] = ()
+        elif (isinstance(raw_mcp_cats, list) and len(raw_mcp_cats) <= 16
+              and all(isinstance(v, str) and 1 <= len(v.strip()) <= 40 for v in raw_mcp_cats)):
+            mcp_categories = tuple(dict.fromkeys(v.strip() for v in raw_mcp_cats))
+        else:
+            raise TemplateError(f"模板 {tid}: tools.mcpCategories 须为分类名列表{where}")
 
         policy = raw.get("policy") or {}
         if not isinstance(policy, dict) or set(policy) - _POLICY_KEYS:
@@ -200,6 +278,7 @@ class AgentTemplate:
             guidance=text("guidance", 4000), name_en=text("nameEn", 40, required=False),
             expose=names(tools.get("expose"), "tools.expose"),
             prefer=names(tools.get("prefer"), "tools.prefer"), mcp=tools.get("mcp", True),
+            mcp_categories=mcp_categories,
             mode=mode, sandbox=sandbox, read_scope=read_scope, allow=allow,
             ask=names(policy.get("ask"), "policy.ask", _RULE),
             deny=names(policy.get("deny"), "policy.deny", _RULE),
@@ -221,6 +300,8 @@ class AgentTemplate:
             tools["prefer"] = list(self.prefer)
         if not self.mcp:
             tools["mcp"] = False
+        if self.mcp_categories:
+            tools["mcpCategories"] = list(self.mcp_categories)
         out["tools"] = tools
         out["policy"] = {"mode": self.mode.value, "sandbox": self.sandbox.value,
                          "readScope": self.read_scope.value, "allow": list(self.allow),
@@ -234,8 +315,9 @@ class AgentTemplate:
     def role_text(self) -> str:
         """Role guidance for the run envelope (Agent.extra_system / Qt system context)."""
         parts = [f"[角色模板：{self.name}]", self.guidance]
-        if self.prefer:
-            parts.append("优先使用的工具：" + "、".join(self.prefer) + "。")
+        preferred = [name for name in self.prefer if self.tool_allowed(name)]
+        if preferred:
+            parts.append("优先使用的工具：" + "、".join(preferred) + "。")
         if self.skills:
             parts.append("开始前先加载技能：" + "、".join(
                 f"skill_list(name=\"{s}\")" for s in self.skills) + "，按其中的说明工作。")
@@ -250,15 +332,39 @@ class AgentTemplate:
     def policy_warnings(self) -> list[str]:
         return override_warnings(self.own_policy(Path('.')))
 
+    def mcp_row_allowed(self, row: dict[str, Any]) -> bool:
+        """Whether an MCP server row from the desktop catalog is allowed by this role."""
+        if not self.mcp:
+            return False
+        if not self.mcp_categories:
+            return True
+        if not isinstance(row, dict):
+            return False
+        category = str(row.get("category") or "").strip()
+        if category:
+            return category in self.mcp_categories
+        if row.get("family") in ("google", "microsoft"):
+            return True
+        haystack = " ".join(str(row.get(k) or "") for k in ("id", "key", "name", "detail")).casefold()
+        return any(token in haystack for token in _OFFICE_MCP_KEYWORDS)
+
     def tool_allowed(self, name: str) -> bool:
         """Whether this role exposes ``name`` (kernel or desktop spelling)."""
         if not isinstance(name, str) or not name:
             return False
         if name.startswith("mcp_"):
             return self.mcp
+        if name.startswith(("connector_google_", "connector_microsoft_")):
+            return self.mcp
         key = canonical_tool(name)
+        if not role_owns(self, name):
+            return False
         if Policy._matches(self.deny, key) or Policy._matches(self.deny, name.removeprefix("keystone_")):
             return False
+        if key=='show_card' and self.builtin:
+            return True  # UI-only, after explicit denies. No filesystem or command authority.
+        if self.builtin and self.id=='fullstack' and key.startswith('project_plugin_'):
+            return True  # Declarative broker only; the underlying target is checked independently.
         if not self.expose:
             return True
         exposed = {canonical_tool(t) for t in self.expose}
@@ -269,7 +375,7 @@ class AgentTemplate:
                 "description": self.description, "builtin": self.builtin, "basedOn": self.based_on,
                 "mode": self.mode.value, "sandbox": self.sandbox.value,
                 "maxSteps": int(self.loop.get("maxSteps", 0)), "planning": self.planning,
-                "tools": len(self.expose), "skills": list(self.skills), "starters": list(self.starters),
+                "tools": sum(self.tool_allowed(t) for t in self.expose), "skills": list(self.skills), "starters": list(self.starters),
                 "guidance": self.guidance}
 
 
@@ -324,7 +430,7 @@ def load_templates(home: str | Path | None = None) -> tuple[list[AgentTemplate],
 
 
 #: Display order of the built-ins (the user's own list order).
-_ORDER = ("fullstack", "modeler", "tutor", "butler", "writer", "reviewer", "researcher")
+_ORDER = ("office", "fullstack", "modeler", "tutor", "butler", "writer", "reviewer", "researcher", "scientist")
 
 
 def get_template(template_id: str, home: str | Path | None = None) -> AgentTemplate:
@@ -433,11 +539,14 @@ def clamp_policy(ceiling_conf: dict[str, Any], template: AgentTemplate, *,
 
     allow: list[str] = []
     for tool in template.allow:
+        if not role_owns(template, tool):
+            continue
         if ceiling.evaluate(tool) is Decision.ALLOW:
             allow.append(tool)
         else:
             notes.append(f"{tool} 未获免询问授权（用户策略为 {ceiling.evaluate(tool).value}）")
-    deny = list(dict.fromkeys([*ceiling.deny, *template.deny]))
+    deny = list(dict.fromkeys([*ceiling.deny, *template.deny,
+                              *(t for t in sorted(TOOL_OWNERS) if not role_owns(template, t))]))
     ask = [r for r in dict.fromkeys([*ceiling.ask, *template.ask]) if r not in deny]
     out.update(mode=mode.value, sandbox=sandbox.value, readScope=read_scope.value,
                allow=allow, ask=ask, deny=deny)
@@ -494,7 +603,7 @@ def apply_template(cfg, template: AgentTemplate, *, workspace: Path | None = Non
     else:
         expose = list(current) if current is not None else None
     if expose is not None:
-        expose = [t for t in expose if not Policy._matches(policy_conf["deny"], t)]
+        expose = [t for t in expose if role_owns(template,t) and not Policy._matches(policy_conf["deny"], t)]
         tools_row = cfg.row("tools")
         merged = dict(tools_row.config) if tools_row else {}
         merged["expose"] = expose
@@ -526,7 +635,7 @@ def apply_template(cfg, template: AgentTemplate, *, workspace: Path | None = Non
     # -- role guidance ----------------------------------------------------
     cfg.apply_patch([{"id": "role", "name": "role:template", "config": {
         "template": template.id, "name": template.name, "guidance": template.role_text(),
-        "skills": list(template.skills), "preferTools": list(template.prefer)}}], label=label)
+        "skills": list(template.skills), "preferTools": [n for n in template.prefer if template.tool_allowed(n)]}}], label=label)
     return AppliedTemplate(template=template, policy=policy_conf, expose=expose, loop=loop_conf, narrowed=notes)
 
 

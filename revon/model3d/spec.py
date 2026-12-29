@@ -23,8 +23,8 @@ COMMON = {"op", "name", "translate", "rotate", "scale", "mirror", "comment"}
 
 OPS: dict[str, tuple[set[str], str]] = {
     "assembly": ({"children"}, '{"op":"assembly","children":[{"op":"sphere","r":5}]}'),
-    "relief": ({"outline", "thickness", "depth", "offset", "detail"},
-               '{"op":"relief","outline":[[0,0],[20,0],[10,30]],"thickness":2,"depth":4}'),
+    "relief": ({"outline", "thickness", "depth", "offset", "detail", "profile", "back_depth", "bend_y", "tilt_y", "bend_center_x"},
+               '{"op":"relief","outline":[[0,0],[20,0],[10,30]],"thickness":2,"depth":4,"profile":"dome","bend_y":12}'),
     "sweep": ({"points", "radii", "segments"},
               '{"op":"sweep","points":[[0,0,0],[0,1,5],[1,2,8]],"radii":[2,1,0.3]}'),
     "box": ({"size", "center"}, '{"op":"box","size":[40,40,10]}'),
@@ -308,6 +308,10 @@ class Compiler:
         outer, holes = self.profile(node["profile"], f"{path}.profile")
         center = bool(node.get("center", False))
         scale_top = _num(node, "scale_top", path, positive=True, default=1.0)
+        if holes and scale_top == 1.0:
+            direct = profiles.extrude_perforated(outer, holes, h, center)
+            if direct is not None:
+                return direct
         try:
             mesh = profiles.extrude(outer, h, center, scale_top)
         except ValueError as exc:
@@ -363,19 +367,27 @@ class Compiler:
     def op_relief(self, node, path, example):
         from .organic import relief
         outline = node.get("outline")
-        detail = node.get("detail",3)
-        if not isinstance(outline,list) or not 3 <= len(outline) <= 180:
-            raise _err(path,"outline needs 3–180 X,Z points",example)
+        detail = node.get("detail", 3)
+        if not isinstance(outline, list) or not 3 <= len(outline) <= 180:
+            raise _err(path, "outline needs 3–180 X,Z points", example)
         if type(detail) is not int or not 1 <= detail <= 4:
-            raise _err(path,"detail must be an integer in [1,4]",example)
-        points = [_vec(p,f"{path}.outline",2) for p in outline]
-        thickness = _num(node,"thickness",path,positive=True,default=1.)
-        depth = _num(node,"depth",path,minimum=0.,default=4.)
-        offset = _num(node,"offset",path,default=0.)
+            raise _err(path, "detail must be an integer in [1,4]", example)
+        points = [_vec(p, f"{path}.outline", 2) for p in outline]
+        thickness = _num(node, "thickness", path, positive=True, default=1.)
+        depth = _num(node, "depth", path, minimum=0., default=4.)
+        offset = _num(node, "offset", path, default=0.)
+        profile = node.get("profile", "dome")
+        if profile not in ("dome", "bevel", "slab"):
+            raise _err(f"{path}.profile", "profile must be 'dome', 'bevel', or 'slab'", example)
+        back_depth = _num(node, "back_depth", path, minimum=0., default=None)
+        bend_y = _num(node, "bend_y", path, default=0.0)
+        tilt_y = _num(node, "tilt_y", path, default=0.0)
+        bend_center_x = _num(node, "bend_center_x", path, default=None)
         try:
-            return relief(points,thickness,depth,offset,detail)
+            return relief(points, thickness, depth, offset, detail, profile=profile,
+                          back_depth=back_depth, bend_y=bend_y, tilt_y=tilt_y, bend_center_x=bend_center_x)
         except ValueError as exc:
-            raise _err(path,str(exc),example) from None
+            raise _err(path, str(exc), example) from None
 
     def op_sweep(self, node, path, example):
         from .organic import sweep
@@ -459,6 +471,10 @@ class Compiler:
 
 def parse_spec(spec: Any) -> tuple[dict, str]:
     """Accept a dict or JSON text; return (root node, units)."""
+    return _parse_object(_spec_object(spec))
+
+
+def _spec_object(spec):
     if isinstance(spec, str):
         try:
             spec = json.loads(spec)
@@ -466,8 +482,12 @@ def parse_spec(spec: Any) -> tuple[dict, str]:
             raise SpecError(f"spec is not valid JSON: {exc.msg} at line {exc.lineno} column {exc.colno}") from None
     if not isinstance(spec, dict):
         raise SpecError('spec must be an object: {"units":"mm","model":{"op":...}}')
+    return spec
+
+
+def _parse_object(spec):
     units = spec.get("units", "mm")
-    if units not in UNITS:
+    if not isinstance(units,str) or units not in UNITS:
         raise SpecError(f"units must be one of {sorted(UNITS)}")
     root = spec.get("model", spec.get("root"))
     if root is None:
@@ -479,17 +499,24 @@ def parse_spec(spec: Any) -> tuple[dict, str]:
 
 
 def compile_spec(spec: Any) -> tuple[Mesh, dict[str, Any]]:
-    root, units = parse_spec(spec)
+    raw_spec = _spec_object(spec)
+    root, units = _parse_object(raw_spec)
     compiler = Compiler()
     mesh = compiler.node(root, "model").welded()
     meta = {"units": units, "nodes": compiler.nodes, "parts": compiler.parts, **compiler.info}
-    envelope = json.loads(spec) if isinstance(spec, str) else spec
-    if "front_surface" in envelope:
-        from .front_surface import FrontSurface
-        try:
-            meta["front_surface"] = FrontSurface.parse(envelope["front_surface"])
-        except ValueError as exc:
-            raise SpecError(str(exc)) from exc
+    if isinstance(raw_spec, dict):
+        if "front_surface" in raw_spec:
+            from .front_surface import FrontSurface
+            if "texture_image" in raw_spec:
+                raise SpecError("Use either front_surface or texture_image, not both.")
+            try:
+                meta["front_surface"] = FrontSurface.parse(raw_spec["front_surface"])
+            except ValueError as exc:
+                raise SpecError(str(exc)) from None
+        if "texture_image" in raw_spec:
+            meta["texture_image"] = raw_spec["texture_image"]
+        if "uv_map" in raw_spec:
+            meta["uv_map"] = raw_spec["uv_map"]
     if compiler.notes:
         meta["notes"] = sorted(set(compiler.notes))
     return mesh, meta

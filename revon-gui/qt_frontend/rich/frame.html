@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; script-src 'unsafe-inline' 'unsafe-eval' blob: 'wasm-unsafe-eval'; style-src 'unsafe-inline' blob:; font-src data: blob:; connect-src blob: data:; media-src data: blob:; frame-src 'none'; worker-src blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<script>
+'use strict';
+const policy=document.querySelector('meta[http-equiv]').outerHTML;
+addEventListener('message',function start(e){
+ if(e.source!==parent||!e.ports[0]||!e.data||e.data.type!=='render')return;
+ removeEventListener('message',start);
+ const channel=e.ports[0], data=e.data;
+ let count=0;
+ const log=(type,...args)=>{
+   if(count++>100)return;
+   const text=args.map(v=>{try{return typeof v==='object'?JSON.stringify(v).slice(0,3000):String(v).slice(0,3000)}catch{return String(v)}}).join(' ').slice(0,4000);
+   channel.postMessage({type,text});
+ };
+ document.open();
+ document.write('<!doctype html><meta charset="utf-8">'+policy+'<style>html,body{margin:0;min-height:100%;font-family:system-ui,sans-serif}*{box-sizing:border-box}canvas{display:block;max-width:100%}body{overflow-wrap:anywhere}</style>');
+ for(const k of ['log','warn','info','error','debug']) console[k]=(...a)=>log(k,...a);
+ addEventListener('error',e=>log('error',e.message+' @ '+e.lineno+':'+e.colno));
+ addEventListener('unhandledrejection',e=>log('error',String(e.reason)));
+ if(data.bundle) window.localAvatar=data.bundle;
+ if(data.html)document.write(data.html);
+ if(data.js) {
+   if(!document.body)document.write('<body></body>');
+   const node=document.createElement('script');
+   node.textContent=data.js;
+   document.documentElement.append(node);
+ }
+ document.close();
+ channel.postMessage({type:'loaded'});
+},{capture:false});
+parent.postMessage({type:'frame-ready'},'*');
+</script>

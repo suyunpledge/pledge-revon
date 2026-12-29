@@ -35,7 +35,13 @@ Item {
         Row {
             spacing: 6
             GlassButton { material: card.material; text: "查看修改"; glyph: "code"; quiet: true; enabled: !controller.busy; onClicked: card.reviewRequested() }
-            GlassButton { material: card.material; text: "回退"; glyph: "undo-2"; quiet: true; visible: !card.info.restored; enabled: !controller.busy && card.info.canRevert === true; tip: card.info.unavailable ? "此记录没有可用的回退快照" : "检查差异并回退本次修改"; onClicked: card.revertRequested() }
+            GlassButton {
+                objectName:"keepReplyChanges";material:card.material;quiet:true
+                text:card.info.accepted?"已接受":"接受修改";glyph:"check"
+                visible:!card.info.restored;enabled:!card.info.accepted && !controller.busy
+                onClicked:controller.changeReview.accept(card.info.key)
+            }
+            GlassButton { material: card.material; text: "拒绝并回退"; glyph: "undo-2"; quiet: true; visible: !card.info.restored; enabled: !controller.busy && card.info.canRevert === true; tip: card.info.unavailable ? "此记录没有可用的回退快照" : "检查差异并回退本次修改"; onClicked: card.revertRequested() }
         }
     }
 }

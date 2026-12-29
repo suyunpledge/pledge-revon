@@ -39,9 +39,13 @@ class Mesh:
     vertices: list[Vec] = field(default_factory=list)
     triangles: list[tuple[int, int, int]] = field(default_factory=list)
     colors: list[Vec] = field(default_factory=list)
+    uvs: list[tuple[float, float]] = field(default_factory=list)
+    normals: list[Vec] = field(default_factory=list)
+    texture_png: bytes | None = None
 
     def copy(self) -> "Mesh":
-        return Mesh(list(self.vertices), list(self.triangles), list(self.colors))
+        return Mesh(list(self.vertices), list(self.triangles), list(self.colors),
+                    list(self.uvs), list(self.normals), self.texture_png)
 
     def extend(self, other: "Mesh") -> "Mesh":
         base = len(self.vertices)
@@ -50,6 +54,16 @@ class Mesh:
             if not self.colors:
                 self.colors = [neutral] * base
             self.colors.extend(other.colors or [neutral] * len(other.vertices))
+        if self.uvs or other.uvs:
+            if not self.uvs:
+                self.uvs = [(0.5, 0.5)] * base
+            self.uvs.extend(other.uvs or [(0.5, 0.5)] * len(other.vertices))
+        if self.normals or other.normals:
+            if not self.normals:
+                self.normals = [(0.0, -1.0, 0.0)] * base
+            self.normals.extend(other.normals or [(0.0, -1.0, 0.0)] * len(other.vertices))
+        if other.texture_png and not self.texture_png:
+            self.texture_png = other.texture_png
         self.vertices.extend(other.vertices)
         self.triangles.extend((a + base, b + base, c + base) for a, b, c in other.triangles)
         return self
@@ -64,7 +78,9 @@ class Mesh:
         return (min(xs), min(ys), min(zs)), (max(xs), max(ys), max(zs))
 
     def flipped(self) -> "Mesh":
-        return Mesh(list(self.vertices), [(a, c, b) for a, b, c in self.triangles], list(self.colors))
+        return Mesh(list(self.vertices), [(a, c, b) for a, b, c in self.triangles],
+                    list(self.colors), list(self.uvs),
+                    [(-n[0], -n[1], -n[2]) for n in self.normals], self.texture_png)
 
     def signed_volume(self) -> float:
         v = self.vertices
@@ -74,24 +90,34 @@ class Mesh:
         return total / 6.0
 
     def transformed(self, m: "Matrix") -> "Mesh":
-        out = Mesh([m.apply(p) for p in self.vertices], list(self.triangles), list(self.colors))
+        out = Mesh([m.apply(p) for p in self.vertices], list(self.triangles),
+                   list(self.colors), list(self.uvs), [], self.texture_png)
         return out.flipped() if m.determinant() < 0 else out
 
     def welded(self, tol: float = 1e-6) -> "Mesh":
         """Merge coincident vertices, drop unused ones and index-degenerate triangles."""
-        index: dict[tuple[int, int, int], int] = {}
+        index: dict[tuple, int] = {}
         verts: list[Vec] = []
         colors = []
+        uvs = []
         remap: list[int] = []
         inv = 1.0 / tol
+        has_uv = bool(self.uvs) and len(self.uvs) == len(self.vertices)
         for i, p in enumerate(self.vertices):
-            key = (round(p[0] * inv), round(p[1] * inv), round(p[2] * inv))
+            if has_uv:
+                u, v = self.uvs[i]
+                key = (round(p[0] * inv), round(p[1] * inv), round(p[2] * inv),
+                       round(u * 1e4), round(v * 1e4))
+            else:
+                key = (round(p[0] * inv), round(p[1] * inv), round(p[2] * inv))
             slot = index.get(key)
             if slot is None:
                 slot = index[key] = len(verts)
                 verts.append(p)
                 if self.colors:
                     colors.append(self.colors[i])
+                if has_uv:
+                    uvs.append(self.uvs[i])
             remap.append(slot)
         tris = []
         for a, b, c in self.triangles:
@@ -104,8 +130,10 @@ class Mesh:
             verts = [verts[i] for i in used]
             if colors:
                 colors = [colors[i] for i in used]
+            if uvs:
+                uvs = [uvs[i] for i in used]
             tris = [(pack[a], pack[b], pack[c]) for a, b, c in tris]
-        return Mesh(verts, tris, colors)
+        return Mesh(verts, tris, colors, uvs, [], self.texture_png)
 
 
 class Matrix:

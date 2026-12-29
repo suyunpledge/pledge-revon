@@ -668,7 +668,13 @@ class HttpTransport:
             sampling.strip_extra_params(payload, model, provider.wire)
             from .opencode import anthropic_base
             base = anthropic_base(provider.base_url, provider.wire)
-            url = base + "/messages" if base else provider.url("/v1/messages")
+            # Code routes directly through this transport. Honor a versioned
+            # custom base (including a reverse-proxy path) exactly once.
+            base = base or provider.base_url.rstrip("/")
+            if base.endswith("/v1/messages"):
+                url = base
+            else:
+                url = base + ("/messages" if base.endswith("/v1") else "/v1/messages")
         else:
             payload = {
                 "model": model,

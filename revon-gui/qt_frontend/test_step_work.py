@@ -158,8 +158,14 @@ class StepWorkTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=4) as executor:
             samples = list(executor.map(one, markers))
         prefix = samples[0][0][0][0]['content'].split('role-')[0]
-        self.assertIn(conversation.STEP_WORK_CONTEXT, prefix)
-        self.assertIn(conversation.TOOL_GUARDS, prefix)
+        # This fixture grants only READ. Other tools' instructions would
+        # both leak across roles and fragment the cached shared prefix.
+        self.assertIn("只调用本轮提供的工具。", prefix)
+        self.assertIn("工作区内读文件优先用相对路径。", prefix)
+        self.assertIn("复用成功结果和附件，勿重复执行。", prefix)
+        self.assertIn("用户明确要求先询问时也先等答复。", prefix)
+        self.assertNotIn("keystone_delete_file", prefix)
+        self.assertNotIn("连接器中的删除", prefix)
         for mark, sample in zip(markers, samples):
             (start, tools), (follow, _) = sample
             self.assertEqual(start[0]['content'], prefix + 'role-' + mark)
@@ -204,10 +210,24 @@ class StepWorkTests(unittest.TestCase):
         client, _ = work('fixture', step_plan=False, role_context='role-first')
         (start, tools), (follow, _) = client.wire
         self.assertTrue(start[0]['content'].startswith('fixed identity\nrole-first\n'))
-        self.assertIn(conversation.TOOL_GUARDS, start[0]['content'])
+        self.assertIn("用户明确要求先询问时也先等答复。", start[0]["content"])
+        self.assertNotIn("keystone_delete_file", start[0]["content"])
         self.assertIn('x-keystone-meta', tools[0])
         self.assertIn('request_digest', follow[-1]['content'])
         self.assertIn(conversation.TODO_GUIDANCE, [t['function']['description'] for t in tools])
+
+    def test_delete_guidance_is_scoped_to_the_tools_actually_granted(self):
+        for step_plan in (True, False):
+            for delete, connector in ((True, False), (False, True), (True, True), (False, False)):
+                names = {READ}
+                if delete:
+                    names.add("keystone_delete_file")
+                if connector:
+                    names.add("mcp_sample")
+                prompt = conversation._work_tool_context(names, stable_work=step_plan)
+                self.assertEqual("keystone_delete_file" in prompt, delete)
+                self.assertEqual("先确认已保存可恢复的副本" in prompt, connector)
+                self.assertIn("等用户回答", prompt)
 
     def test_checklist_toggle_only_changes_its_own_declaration(self):
         enabled, _ = work('first')

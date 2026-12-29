@@ -50,9 +50,6 @@ def self_intersects(pts: list[P2]) -> bool:
         v = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
         return 0 if abs(v) < 1e-12 else (1 if v > 0 else -1)
 
-    def contains(a, b, p):
-        return all(min(x,y) - 1e-12 <= z <= max(x,y) + 1e-12 for x,y,z in zip(a,b,p))
-
     for i in range(n):
         a, b = pts[i], pts[(i + 1) % n]
         for j in range(i + 2, n):
@@ -60,19 +57,18 @@ def self_intersects(pts: list[P2]) -> bool:
                 continue
             c, d = pts[j], pts[(j + 1) % n]
             o1, o2, o3, o4 = orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b)
-            if (o1 * o2 < 0 and o3 * o4 < 0
-                    or o1 == 0 and contains(a,b,c) or o2 == 0 and contains(a,b,d)
-                    or o3 == 0 and contains(c,d,a) or o4 == 0 and contains(c,d,b)):
+            if o1 * o2 < 0 and o3 * o4 < 0:
                 return True
     return False
 
 
-def triangulate(pts: list[P2]) -> list[tuple[int, int, int]]:
+def triangulate(pts: list[P2], *, boundary=None) -> list[tuple[int, int, int]]:
     """Ear clipping for a simple CCW polygon (indices into ``pts``)."""
     n = len(pts)
     if n < 3:
         return []
-    ring = list(range(n))
+    ring = list(range(n)) if boundary is None else list(boundary)
+    n = len(ring)
     out = []
 
     def cross(o, a, b):
@@ -192,6 +188,103 @@ def gear(teeth: int, module: float, pressure_angle: float = 20.0,
 
 
 # -- solids -----------------------------------------------------------------
+
+def extrude_perforated(outer, holes, height, center=False):
+    """Extrude clean, disjoint inner contours directly, retaining every rim vertex.
+
+    A cutter crossing the outer boundary or another cutter needs a full
+    boolean. Return None for that and for ambiguous/over-budget inputs.
+    """
+    rings = [clean(outer)] + [clean(h)[::-1] for h in holes]
+    if (sum(map(len,rings)) > 1600 or len(rings) > 65 or
+            any(len(loop) < 3 or self_intersects(loop) for loop in rings)):
+        return None
+    verts = []
+    loops = []
+    for loop in rings:
+        loops.append(list(range(len(verts),len(verts)+len(loop))))
+        verts.extend(loop)
+    if len(set(verts)) != len(verts):
+        return None
+    eps = 1e-10
+
+    def cross(a,b,c):
+        return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])
+
+    def touches(a,b,c,d):
+        if (max(a[0],b[0])+eps < min(c[0],d[0]) or max(c[0],d[0])+eps < min(a[0],b[0]) or
+                max(a[1],b[1])+eps < min(c[1],d[1]) or max(c[1],d[1])+eps < min(a[1],b[1])):
+            return False
+        def spans(p,q):
+            return min(p,q)<=eps and max(p,q)>=-eps
+        return spans(cross(a,b,c),cross(a,b,d)) and spans(cross(c,d,a),cross(c,d,b))
+
+    def contains(loop,point):
+        x,y = point
+        inside = False
+        a = loop[-1]
+        for b in loop:
+            if (a[1] > y) != (b[1] > y) and x < (b[0]-a[0])*(y-a[1])/(b[1]-a[1])+a[0]:
+                inside = not inside
+            a = b
+        return inside
+
+    edges = []
+    for index,loop in enumerate(loops):
+        if index and (not contains(rings[0], verts[loop[0]]) or any(
+                contains(other,verts[loop[0]]) or contains(rings[index],other[0])
+                for other in rings[1:index])):
+            return None
+        pairs = list(zip(loop,loop[1:]+loop[:1]))
+        for a,b in pairs:
+            if any(touches(verts[a],verts[b],verts[c],verts[d]) for c,d in edges):
+                return None
+        edges.extend(pairs)
+
+    # Cut each hole to a visible earlier contour by a temporary double edge.
+    # Both sides reference the same indexed endpoints: no cap seam or new
+    # intersection coordinates to round differently in STL and GLB.
+    ring = loops[0][:]
+    anchors = set()
+    bridges = []
+    for loop in sorted(loops[1:],key=lambda ids:min(verts[i] for i in ids)):
+        h = min(loop,key=verts.__getitem__)
+        a = verts[h]
+        candidates = sorted((u for u in ring if u not in anchors and verts[u][0] <= a[0]),
+                            key=lambda u:math.dist(a,verts[u]))
+        for u in candidates:
+            b = verts[u]
+            mid = ((a[0]+b[0])*.5,(a[1]+b[1])*.5)
+            if not contains(rings[0],mid) or any(contains(hole,mid) for hole in rings[1:]):
+                continue
+            if any(touches(a,b,verts[i],verts[j]) for i,j in edges+bridges
+                   if h not in (i,j) and u not in (i,j)):
+                continue
+            k = loop.index(h)
+            m = ring.index(u)+1
+            ring[m:m] = loop[k:]+loop[:k]+[h,u]
+            anchors.update((h,u))
+            bridges.append((h,u))
+            break
+        else:
+            return None
+    try:
+        cap = triangulate(verts,boundary=ring)
+    except ValueError:
+        return None
+    areas = [cross(verts[a],verts[b],verts[c])*.5 for a,b,c in cap]
+    intended = math.fsum(signed_area(loop) for loop in rings)
+    if (len(cap)!=len(verts)+2*len(holes)-2 or min(areas) <= 1e-12 or
+            not math.isclose(math.fsum(areas),intended,rel_tol=1e-8,abs_tol=1e-10)):
+        return None
+    n = len(verts)
+    z = -height*.5 if center else 0.
+    points = [(x,y,level) for level in (z,z+height) for x,y in verts]
+    faces = [(c,b,a) for a,b,c in cap] + [(a+n,b+n,c+n) for a,b,c in cap]
+    for i,j in edges:
+        faces.extend(((i,j,j+n),(i,j+n,i+n)))
+    return Mesh(points,faces)
+
 
 def extrude(pts: list[P2], height: float, center: bool = False, scale_top: float = 1.0) -> Mesh:
     pts = clean(pts)

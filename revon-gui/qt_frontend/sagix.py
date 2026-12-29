@@ -46,6 +46,7 @@ class SagixPanel(QObject):
         self.blocked = threading.Event()
         self.generation = 0
         self.pending = []
+        self._local_preview = None
         self.ready = threading.Event()
         self.worker = threading.local()
         self.failed = False
@@ -82,6 +83,7 @@ class SagixPanel(QObject):
         self._allow_approval()
 
     enabled = Property(bool, lambda s: bool(s.definitions) and not s.failed, notify=changed)
+    hasUserPanels = Property(bool, lambda s: s.bundled and bool(s.surface) and not s.failed, notify=changed)
     nativeWindow = Property(QObject, lambda s: s.surface, notify=changed)
     unavailable = Property(bool, lambda s: s.failed, notify=changed)
     pairCode = Property(str, lambda s: s._code, notify=changed)
@@ -125,15 +127,40 @@ class SagixPanel(QObject):
             else:
                 self.pending = (self.pending + [url])[-16:]
 
+    @Slot(str)
+    def openUserPanel(self, panel):
+        if (self.surface and self._shown and self.bundled and not self.closing
+                and panel in ('downloads','extensions','sessionSettings','webPreview')):
+            self._send('userPanel', panel=panel)
+
+    def preview_saved_html(self, path):
+        # Separate from open(): links in chat, tool results and the URL bar can
+        # never promote themselves to a project-file preview.
+        self._local_preview = (self.host.workspace, str(path))
+        self.host.showSideTool('browser')
+        self._flush_preview()
+
+    def _flush_preview(self):
+        if not self.surface or self._local_preview is None:
+            return
+        workspace, path = self._local_preview
+        self._local_preview = None
+        if (workspace == self.host.workspace and self.host.page == 'development'
+                and self.host.browserVisible and self.host.sideTool == 'browser'):
+            self._send('previewLocal', path=path)
+
     @Slot()
     def sync(self):
         if self.closing or not self.enabled:
             return
         visible = self.host.browserVisible and self.host.sideTool == 'browser'
         if self.surface:
-            self.layout()
+            if visible:
+                self.layout()
             parent = self.surface.parent()
             shown = visible and parent is not None and parent.isVisible() and parent.visibility() != QWindow.Minimized
+            if self.surface.isVisible() != shown:
+                self.surface.setVisible(shown)
             if shown != self._shown:
                 self._shown = shown
                 self._send('visible', value=shown)
@@ -175,6 +202,9 @@ class SagixPanel(QObject):
                 if key.upper().startswith('WEBVIEW2_'):
                     env.remove(key)
             env.insert('WEBVIEW2_BROWSER_EXECUTABLE_FOLDER', str(self.assets / 'webview2'))
+            # Keep the embedded Qt shell on the tested, low-motion renderer.
+            # WebView2 remains independent of Qt's compositing policy.
+            env.insert('SAGIX_SOFTWARE_RENDERING', '1')
             env.insert('PYINSTALLER_RESET_ENVIRONMENT', '1')
         env.insert('REVON_SAGIX_PIPE', self.server.serverName())
         home = os.path.normcase(str(self.host.home.resolve())).encode()
@@ -226,6 +256,7 @@ class SagixPanel(QObject):
             self._send('open', url=url)
         self.pending.clear()
         self.sync()
+        self._flush_preview()
 
     def _send(self, op, **data):
         if self.channel and self.channel.state() == QLocalSocket.ConnectedState:
@@ -244,6 +275,7 @@ class SagixPanel(QObject):
         self.agent = self._code = self._notice = ''
         self.blocked.set()
         self.pending.clear()
+        self._local_preview = None
         self.ready.set()
         if not hasattr(self, 'server'):
             return

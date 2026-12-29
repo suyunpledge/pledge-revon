@@ -1,5 +1,5 @@
 """UI-independent work mode, layout and immutable per-task choices."""
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from enum import Enum
 import json
@@ -38,6 +38,7 @@ class ModeState:
         self._lock = threading.RLock()
         self._listeners = []
         self._data = {'version': 1, 'mode': 'general', 'project': '', 'recent': [],
+                      'fullstack': {'mode':'standard', 'frontend':None, 'backend':None},
                       'roles': {}, 'agent_models': {}, 'tabs': [], 'session': '', 'planning': 'none',
                       'planningPolicy': 'manual',
                       'layout': {'visible': True, 'preset': 'agent', 'fractions': [.2, .6],
@@ -54,6 +55,12 @@ class ModeState:
                 self._validate_role(role, pair)
             for name, pair in raw.get('agent_models', {}).items():
                 self._validate_agent(name, pair)
+            stack = raw.get("fullstack")
+            if stack is not None:
+                if not isinstance(stack, dict) or stack.get("mode") not in ("standard","single","split"):
+                    raise ValueError("Invalid full-stack configuration")
+                for side in ("frontend","backend","executor"):
+                    self._validate_role("default", stack.get(side))
             for key in self._data:
                 if key in raw:
                     self._data[key] = raw[key]
@@ -76,7 +83,38 @@ class ModeState:
         self._listeners.append(listener)
         return lambda: self._listeners.remove(listener)
 
+    def worker_view(self):
+        """A child may not change the IDE's active session, model, or layout on disk."""
+        with self._lock:
+            child = copy(self)
+            child._data = deepcopy(self._data)
+            child._listeners = []
+            child._lock = threading.RLock()
+            child._volatile = True
+            return child
+
+    def configure_fullstack(self, mode, frontend=None, backend=None, *, executor=...):
+        if mode not in ('standard', 'single', 'split'):
+            raise ValueError("请选择全栈模式或前后端协作模式。")
+        row = {'mode': mode}
+        for side, value in (('frontend',frontend),('backend',backend)):
+            pair = self._validate_role('default', value)
+            row[side] = list(pair) if pair else None
+        with self._lock:
+            previous = self._data['fullstack']
+            active = previous.get('executor') if executor is ... else self._validate_role('default',executor)
+            if active:
+                row['executor']=list(active)
+            self._data['fullstack'] = row
+            try:
+                self._save()
+            except Exception:
+                self._data['fullstack'] = previous
+                raise
+
     def _save(self):
+        if getattr(self, '_volatile', False):
+            return
         self.home.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix='.development-', suffix='.tmp', dir=self.home)
         try:

@@ -5,7 +5,10 @@ Flickable {
     id: field
     property alias editor: input
     property alias text: input.text
-    property alias placeholder: input.placeholderText
+    property string placeholder: ""
+    property string suggestion: ""
+    readonly property bool suggesting: suggestion.length > 0 && !input.length && !input.inputMethodComposing && !input.readOnly
+    signal dismissSuggestion()
     property string editorName: ""
     property bool submitOnEnter: true
     property bool horizontalScroll: false
@@ -86,6 +89,7 @@ Flickable {
     TextArea {
         id: input
         objectName: field.editorName
+        placeholderText: field.suggesting ? "" : field.placeholder
         width: field.width
         height: Math.max(field.height, implicitHeight)
         color: "#edf0f4"; placeholderTextColor: "#97a2b0"
@@ -96,6 +100,27 @@ Flickable {
         background: null
         selectionColor: "#526477"; selectedTextColor: "white"
         onActiveFocusChanged: Qt.callLater(field.refreshInputMethod)
+        onInputMethodComposingChanged: if (inputMethodComposing) field.dismissSuggestion()
+        Text {
+            objectName: field.editorName + "Suggestion"
+            visible: field.suggesting
+            anchors.left: parent.left; anchors.leftMargin: input.leftPadding + 1
+            anchors.top: parent.top; anchors.topMargin: input.topPadding
+            anchors.right: tabHint.left; anchors.rightMargin: 8
+            text: field.suggestion; textFormat: Text.PlainText
+            font: input.font; color: "#a6b4c9"; opacity: 0.78
+            wrapMode: Text.Wrap; maximumLineCount: Math.max(1, Math.floor((field.height - 8) / 21))
+            elide: Text.ElideRight
+        }
+        Rectangle {
+            id: tabHint
+            visible: field.suggesting
+            anchors.right: parent.right; anchors.rightMargin: input.rightPadding
+            anchors.top: parent.top; anchors.topMargin: input.topPadding
+            width: 34; height: 19; radius: 5
+            color: "#152a9bda"; border.color: "#508ca8c2"
+            Text { anchors.centerIn: parent; text: "Tab"; font.pixelSize: 11; color: "#bdcce0" }
+        }
         onCursorRectangleChanged: {
             field.scrollToRect(cursorRectangle)
             Qt.callLater(field.refreshInputMethod)
@@ -126,7 +151,21 @@ Flickable {
             if (next && next !== input) next.forceActiveFocus(forward ? Qt.TabFocusReason : Qt.BacktabFocusReason)
             event.accepted = true
         }
-        Keys.onTabPressed: event => moveFocus(event, true)
+        Keys.onTabPressed: event => {
+            if (!field.suggesting || event.modifiers !== Qt.NoModifier) {
+                moveFocus(event, true)
+                return
+            }
+            const value = field.suggestion
+            input.insert(0, value)
+            input.cursorPosition = input.length
+            field.dismissSuggestion()
+            event.accepted = true
+        }
+        Keys.onEscapePressed: event => {
+            event.accepted = field.suggesting
+            if (event.accepted) field.dismissSuggestion()
+        }
         Keys.onBacktabPressed: event => moveFocus(event, false)
     }
 }

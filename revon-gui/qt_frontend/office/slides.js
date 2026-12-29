@@ -1,6 +1,7 @@
 "use strict";
 
 let slideShow = null;
+let startingShow = false;
 const slideHints = {title: "幻灯片标题", body: "正文", right: "右栏正文"};
 const slideField = (page, role) => role === "title" ? page : page + "." + role;
 
@@ -76,34 +77,70 @@ function slideBoard(file, page, mode) {
 // Only measure the active full-sized canvas. Thumbnails never trigger layout fitting.
 function fitSlideText(board) {
   if (!board?.isConnected || !board.clientWidth) return;
-  for (const node of board.querySelectorAll("[data-font-size]")) {
-    let size = Number(node.dataset.fontSize);
-    node.style.fontSize = size / 9.6 + "cqw";
-    while (size > 10 && (node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1)) {
-      size = Math.max(10, size * .9);
-      node.style.fontSize = size / 9.6 + "cqw";
+  // Measure all overflowing fields together, including table cells, before writing sizes.
+  let fields = Array.from(board.querySelectorAll("[data-font-size]"),
+    node => ({node, size: Number(node.dataset.fontSize)}));
+  while (fields.length) {
+    for (const field of fields) {
+      field.node.style.fontSize = field.size / 9.6 + "cqw";
     }
+    fields = fields.filter(({node, size}) => size > 10 &&
+      (node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1));
+    for (const field of fields) field.size = Math.max(10, field.size * .9);
   }
 }
 const slideResize = new ResizeObserver(entries => {
   for (const {target} of entries) fitSlideText(target);
 });
+let slideFitFrame = 0;
+
+function loadThumbnail(thumb) {
+  if (!thumb.isConnected || doc?.kind !== "presentation" || !thumb.lastElementChild?.hasAttribute("data-lazy")) return;
+  thumb.lastElementChild.replaceWith(slideBoard(doc, thumb.dataset.slide, "mini"));
+  slideThumbnails.unobserve(thumb);
+}
+const slideThumbnails = new IntersectionObserver(entries => {
+  for (const entry of entries) if (entry.isIntersecting) loadThumbnail(entry.target);
+}, {root: document.getElementById("outline"), rootMargin: "260px 0px"});
 
 function updateSlidePreview(key) {
   if (key.endsWith(".notes")) return;
   const node = $("outline").querySelector('[data-preview="' + CSS.escape(key) + '"]');
   if (node) node.textContent = fieldValue(key).slice(0, 120);
   const thumb = $("outline").querySelector('[data-slide="' + CSS.escape(key) + '"]');
-  if (thumb) thumb.setAttribute("aria-label", thumb.firstChild.textContent + " " + fieldValue(key));
-  fitSlideText($("canvas").querySelector(".deck-board"));
+  if (thumb) thumb.setAttribute("aria-label", thumb.firstChild.title + " " + fieldValue(key));
+  if (!slideFitFrame) slideFitFrame = requestAnimationFrame(() => {
+    slideFitFrame = 0;
+    fitSlideText($("canvas").querySelector(".deck-board.edit"));
+  });
 }
 
+let navigationTicket = 0;
 async function chooseSlide(page) {
+  const ticket = ++navigationTicket, id = doc.id;
   await flush();
-  if (!doc.slideOrder.includes(page)) return;
+  if (ticket !== navigationTicket || doc?.id !== id || slideShow || !doc.slideOrder.includes(page)) return;
+  const outline = $("outline");
+  const previous = outline.querySelector(".slide-thumb.on");
+  const current = outline.querySelector('[data-slide="' + CSS.escape(page) + '"]');
+  if (!current) return;
   section = Number(page.slice(1));
   selected = page;
-  redraw();
+  if (previous !== current) {
+    previous?.classList.remove("on");
+    previous?.removeAttribute("aria-current");
+    if (previous) previous.tabIndex = -1;
+    current.classList.add("on");
+    current.setAttribute("aria-current", "page");
+    current.tabIndex = 0;
+    loadThumbnail(current);
+    renderActiveSlide(outline, $("canvas"));
+    updateFieldHints(pendingFields());
+    api.rememberPosition?.(doc.id, section, "");
+  }
+  current.focus({preventScroll: true});
+  current.scrollIntoView({block: "nearest"});
+  status();
 }
 
 async function arrangeSlide(command, index, source) {
@@ -124,19 +161,15 @@ async function arrangeSlide(command, index, source) {
 function renderDeck(outline, canvas) {
   const ids = doc.slideOrder;
   if (!ids.includes("S" + section)) section = ids.length ? Number(ids[0].slice(1)) : 1;
-  const key = "S" + section, at = ids.indexOf(key);
-  $("slideTheme").value = doc.fields.slideTheme || "paper";
-  $("slideLayout").value = doc.fields[key + ".layout"] || "content";
-  $("slideTransition").value = doc.fields[key + ".transition"] || "none";
-  $("editSlideTable").textContent = doc.fields[key + ".table"] ? "编辑表格" : "插入表格";
+  const key = "S" + section;
   for (const id of ["slideLayout", "slideTransition", "editSlideTable", "play", "playStart"])
     $(id).disabled = !ids.length;
   outline.append(el("h3", "幻灯片"));
   if (!ids.length) { canvas.append(el("p", "添加第一张幻灯片。")); return; }
   const commands = el("div", undefined, "slide-commands");
   for (const [label, hint, fn, disabled] of [
-    ["↑", "上移当前页", () => arrangeSlide("move", at - 1), at === 0],
-    ["↓", "下移当前页", () => arrangeSlide("move", at + 1), at === ids.length - 1],
+    ["↑", "上移当前页", () => arrangeSlide("move", ids.indexOf("S" + section) - 1), false],
+    ["↓", "下移当前页", () => arrangeSlide("move", ids.indexOf("S" + section) + 1), false],
     ["复制", "复制当前页", () => arrangeSlide("duplicate"), false],
     ["删除", "删除当前页", () => arrangeSlide("delete"), ids.length === 1]
   ]) {
@@ -152,7 +185,16 @@ function renderDeck(outline, canvas) {
     const label = "第 " + (i + 1) + " 页" + (hidden ? " · 已隐藏" : "");
     const thumb = btn("", () => chooseSlide(id), "slide-thumb" + (id === key ? " on" : ""));
     thumb.dataset.slide = id;
-    thumb.setAttribute("aria-current", id === key ? "page" : "false");
+    if (id === key) thumb.setAttribute("aria-current", "page");
+    thumb.tabIndex = id === key ? 0 : -1;
+    thumb.onkeydown = event => {
+      if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+      const offsets = {ArrowUp: -1, ArrowDown: 1, PageUp: -1, PageDown: 1};
+      const index = event.key === "Home" ? 0 : event.key === "End" ? ids.length - 1 : i + offsets[event.key];
+      if (!Number.isInteger(index)) return;
+      event.preventDefault();
+      if (ids[index]) job(() => chooseSlide(ids[index]));
+    };
     thumb.setAttribute("aria-label", label + " " + (doc.fields[id] || ""));
     thumb.draggable = true;
     thumb.ondragstart = event => event.dataTransfer.setData("application/x-keystone-slide", id);
@@ -164,9 +206,33 @@ function renderDeck(outline, canvas) {
       const source = event.dataTransfer.getData("application/x-keystone-slide");
       if (ids.includes(source) && source !== id) job(() => arrangeSlide("move", i, source));
     };
-    thumb.append(el("small", label), slideBoard(doc, id, "mini"));
+    const badge=el("small",String(i+1)+(hidden ? " ∕" : ""));
+    badge.title=label;
+    thumb.append(badge);
+    if (id === key || i < 5) {
+      thumb.append(slideBoard(doc, id, "mini"));
+    } else {
+      const placeholder = el("div", undefined, "deck-board mini");
+      placeholder.dataset.lazy = "";
+      thumb.append(placeholder);
+      slideThumbnails.observe(thumb);
+    }
     outline.append(thumb);
   }
+  renderActiveSlide(outline, canvas);
+}
+
+function renderActiveSlide(outline, canvas) {
+  const key = "S" + section, at = doc.slideOrder.indexOf(key);
+  const controls = outline.querySelector(".slide-commands").children;
+  controls[0].disabled = at === 0;
+  controls[1].disabled = at === doc.slideOrder.length - 1;
+  $("slideTheme").value = doc.fields.slideTheme || "paper";
+  $("slideLayout").value = doc.fields[key + ".layout"] || "content";
+  $("slideTransition").value = doc.fields[key + ".transition"] || "none";
+  $("editSlideTable").textContent = doc.fields[key + ".table"] ? "编辑表格" : "插入表格";
+  const previous = canvas.querySelector(".deck-board.edit");
+  if (previous) slideResize.unobserve(previous);
   const board = slideBoard(doc, key, "edit");
   const panel = el("div", undefined, "slide-notes");
   const toggle = btn(doc.fields[key + ".hidden"] === "true" ? "恢复放映此页" : "放映时隐藏此页",
@@ -177,7 +243,8 @@ function renderDeck(outline, canvas) {
   notes.rows = 2;
   label.append(notes);
   panel.append(label, toggle);
-  canvas.append(board, panel);
+  canvas.replaceChildren(board, panel);
+  canvas.scrollTop = 0;
   slideResize.observe(board);
 }
 
@@ -187,17 +254,31 @@ async function setSlideOption(field, value) {
     changes: [{field, before: doc.fields[field] ?? null, value}]});
 }
 
-async function startSlideShow(current) {
-  if (doc?.kind !== "presentation" || document.querySelector("dialog[open]")) return;
-  await flush();
-  const ids = doc.slideOrder.filter(k => doc.fields[k + ".hidden"] !== "true");
-  if (!ids.length) throw Error("请先恢复至少一张幻灯片参与放映。");
-  const active = "S" + section, order = doc.slideOrder;
-  const index = current ? ids.findIndex(k => order.indexOf(k) >= order.indexOf(active)) : 0;
-  slideShow = {file: doc, ids, index: index < 0 ? 0 : index};
-  $("presentation").showModal();
-  api.setSlideShow(true);
-  displaySlide(slideShow.index);
+async function startSlideShow(current, resumeSlide = "") {
+  if (startingShow || slideShow || doc?.kind !== "presentation" || document.querySelector("dialog[open]")) return;
+  const id = doc.id;
+  startingShow = true;
+  try {
+    await flush();
+    if (doc?.id !== id || document.querySelector("dialog[open]")) return;
+    const order = doc.slideOrder;
+    const ids = order.filter(k => doc.fields[k + ".hidden"] !== "true");
+    if (!ids.length) throw Error("请先恢复至少一张幻灯片参与放映。");
+    const active = "S" + section;
+    const index = resumeSlide ? ids.indexOf(resumeSlide) :
+      current ? ids.findIndex(k => order.indexOf(k) >= order.indexOf(active)) : 0;
+    if (resumeSlide && index < 0) throw Error("原放映页已被隐藏或移除。");
+    slideShow = {file: doc, ids, index: Math.max(0, index)};
+    displaySlide(slideShow.index);
+    $("presentation").showModal();
+    api.setSlideShow(true);
+  } catch (error) {
+    slideShow = null;
+    $("presentation").close();
+    throw error;
+  } finally {
+    startingShow = false;
+  }
 }
 
 function displaySlide(index) {
@@ -206,14 +287,23 @@ function displaySlide(index) {
   slideShow.index = Math.max(0, Math.min(ids.length - 1, index));
   const page = ids[slideShow.index], stage = $("screen");
   const board = slideBoard(file, page, "projected");
-  if (file.fields[page + ".transition"] === "fade") board.classList.add("fade-in");
-  const old = stage.firstElementChild;
+  const old = stage.lastElementChild;
   if (old) slideResize.unobserve(old);
-  stage.replaceChildren(board);
+  // Keep the previous opaque slide underneath the fade, including on a slow first frame.
+  if (old && file.fields[page + ".transition"] === "fade" && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    old.setAttribute("aria-hidden", "true");
+    old.getAnimations().forEach(animation => animation.cancel());
+    stage.replaceChildren(old, board);
+    const fade = board.animate([{opacity: 0}, {opacity: 1}], {duration: 240, easing: "ease-out"});
+    fade.onfinish = () => old.remove();
+  } else {
+    stage.replaceChildren(board);
+  }
   slideResize.observe(board);
   $("showPosition").textContent = (slideShow.index + 1) + " / " + ids.length;
   $("prevSlide").disabled = slideShow.index === 0;
   $("nextSlide").disabled = slideShow.index === ids.length - 1;
+  api.rememberPosition?.(file.id, section, page);
 }
 function bindSlideTable() {
   const dialog = $("slideTableDialog"), inputs = $("tableInputs");
@@ -277,15 +367,20 @@ function bindSlideControls() {
   $("nextSlide").onclick = () => displaySlide(slideShow.index + 1);
   $("endShow").onclick = () => $("presentation").close();
   $("presentation").onclose = () => {
-    if ($("screen").firstChild) slideResize.unobserve($("screen").firstChild);
+    if ($("presentation").open) return;
+    if ($("screen").lastElementChild) slideResize.unobserve($("screen").lastElementChild);
     $("screen").replaceChildren();
     slideShow = null;
     api.setSlideShow(false);
   };
   document.addEventListener("keydown", e => {
     if (doc?.kind !== "presentation" || e.isComposing) return;
+    if (e.key === "F5") {
+      e.preventDefault();
+      if (!slideShow && !e.repeat) job(() => startSlideShow(e.shiftKey));
+      return;
+    }
     if (!slideShow) {
-      if (e.key === "F5") { e.preventDefault(); job(() => startSlideShow(e.shiftKey)); }
       return;
     }
     const previous = ["ArrowLeft", "ArrowUp", "PageUp", "Backspace"];

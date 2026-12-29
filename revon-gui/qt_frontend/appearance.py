@@ -17,10 +17,43 @@ _SILHOUETTES = frozenset("""
 """.split())
 
 
+# Bespoke pure-line mode icons (Chat / Work / Code) drawn on a 24-unit grid.
+# Strictly open strokes (fill="none") with balanced Apple SF Symbols proportions.
+_PURE_LINE_ICONS = {
+    "mode-chat": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" '
+        'fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M5.5 18.2 3.2 20.5c-.4.4-1.1.1-1.1-.5v-3.4A7.8 7.8 0 0 1 3 11.4C3 6.8 7 3.5 12 3.5s9 3.3 9 7.9-4 7.9-9 7.9c-1.4 0-2.7-.2-3.9-.7a3.2 3.2 0 0 0-2.6-.4Z"/>'
+        '<path d="M8.5 10.4h7"/>'
+        '<path d="M8.5 13.6h4.4"/>'
+        '</svg>'
+    ),
+    "mode-work": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" '
+        'fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">'
+        '<rect x="3" y="7.2" width="18" height="13.3" rx="3.2"/>'
+        '<path d="M8.8 7.2V5.4c0-1 .8-1.9 1.9-1.9h2.6c1.1 0 1.9.9 1.9 1.9v1.8"/>'
+        '<path d="M3.2 12.2c5.4 2.1 12.2 2.1 17.6 0"/>'
+        '<path d="M10.8 12.6h2.4"/>'
+        '</svg>'
+    ),
+    "mode-code": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" '
+        'fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="m7.8 7.8-4.3 4.2 4.3 4.2"/>'
+        '<path d="m16.2 7.8 4.3 4.2-4.3 4.2"/>'
+        '<path d="m13.8 5.8-3.6 12.4"/>'
+        '</svg>'
+    ),
+}
+
+
 @lru_cache(maxsize=128)
 def _glyph_template(name):
     if not re.fullmatch(r"[a-z0-9-]+", name):
         return "", ""
+    if name in _PURE_LINE_ICONS:
+        return name, _PURE_LINE_ICONS[name]
     lucide_dir = Path(__file__).resolve().parents[1] / "assets" / "ui" / "lucide"
     path = lucide_dir / (name + ".svg")
     if not path.is_file():
@@ -28,7 +61,7 @@ def _glyph_template(name):
             "pencil": "square-pen", "panel-right": "panels-top-left", "arrow-down": "chevron-down",
             "code": "code-xml", "blocks": "puzzle", "grid-2x2": "layers", "list-checks": "clipboard-check",
             "users": "user-round", "sparkles": "dna", "calendar-clock": "clock-3", "file-code": "file-text",
-            "refresh": "refresh-cw", "file": "file-text", "wrench": "sliders-horizontal",
+            "refresh": "refresh-cw", "file": "file-text", "office": "file-text", "wrench": "sliders-horizontal",
         }.get(name, name)
         path = lucide_dir / (fallback + ".svg")
     if not path.is_file():

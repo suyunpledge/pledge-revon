@@ -41,6 +41,7 @@ class ServiceHost:
         self.cancel = threading.Event()
         self.lock, self.out_lock = threading.RLock(), threading.Lock()
         self.waiters = {}
+        self.work_code_queue = []
         self.decision_waiters = {}
         self.active_call = ''
         self.worker = None
@@ -52,6 +53,8 @@ class ServiceHost:
         self.pages = WorkspaceService(self)
         self.queries = WorkspaceQueries(self.emit)
         self.terminal = TerminalService(self)
+        from qt_frontend.code_connectors import ConnectorClient
+        self.code_connectors = ConnectorClient(self)
         self.coding = CodingService(self)
         self.runner = RunService(self)
         from qt_frontend.scheduler_service import SchedulerService
@@ -115,7 +118,11 @@ class ServiceHost:
                         elif self.pending_open is not None:
                             request, self.pending_open = self.pending_open, None
                             self.command(request)
-                        elif self.coding.queue:
+                        elif self.work_code_queue:
+                            from qt_frontend.work_code_host import submit
+                            while self.work_code_queue and not self.running:
+                                submit(self,self.work_code_queue.pop(0))
+                        if not self.running and self.coding.queue and not (self.coding.team and self.coding.interrupted_request):
                             request = self.coding.queue.pop(0)
                             self.work(lambda: self.coding.run(request))
                 self.coding.publish()
@@ -313,10 +320,30 @@ class ServiceHost:
             with self.lock:
                 if self.active_call and row.get('id') == self.active_call:
                     self.cancel.set()
+                else:
+                    for request in list(self.work_code_queue):
+                        if request['id']==row.get('id'):
+                            self.work_code_queue.remove(request)
+                            from qt_frontend.work_code import denied
+                            self.emit('call_result',id=request['id'],result=denied('排队中的 Code 任务已取消。','cancelled'))
+                            break
         elif command == 'computer_settings':
             if self.pages.computer:
                 self.pages.computer.settings_changed(row.get('values'))
                 self.publish_tools()
+        elif command in ('code_connector_ready','code_connector_result'):
+            self.code_connectors.receive(row)
+        elif command == 'prepare_coding':
+            def prepare():
+                try:
+                    self.coding.initialize()
+                    self.coding.publish()
+                except Exception as exc:
+                    self.emit('error',message=str(redact(str(exc))))
+            self.navigation.submit(prepare)
+        elif command == 'work_code':
+            from qt_frontend.work_code_host import submit
+            submit(self,row)
         elif command == 'coding':
             with self.lock:
                 self.coding.command(row)
@@ -386,6 +413,7 @@ class ServiceHost:
         with self.lock:
             self.closed.set()
             self.cancel.set()
+        self.work_code_queue.clear()
         for waiter in tuple(self.waiters.values()):
             waiter['done'].set()
         self.terminal.close()

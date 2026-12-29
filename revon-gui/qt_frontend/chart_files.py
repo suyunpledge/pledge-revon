@@ -8,7 +8,7 @@ from .office_files import items, text
 _RENDER_LOCK = threading.Lock()
 
 
-def write_chart(args, dest):
+def _series(args):
     kind = args['kind']
     if kind == 'function':
         fn = expression(args['expression'])
@@ -38,6 +38,34 @@ def write_chart(args, dest):
             raise ValueError('横纵坐标数量必须一致。')
     else:
         raise ValueError('未知图表类型。')
+    return xs, ys
+
+
+def inline_chart(args):
+    """Use the PNG renderer's validated axes, samples and domain gaps for ECharts."""
+    xs, ys = _series(args)
+    kind = args['kind']
+    categorical = isinstance(xs[0], str)
+    x_axis = {'type': 'category' if categorical else 'value', 'name': args.get('x_label', '')}
+    if categorical:
+        x_axis['data'] = xs
+    else:
+        x_axis['scale'] = True
+    points = [v if math.isfinite(v) else None for v in ys]
+    line = {'type': 'line' if kind == 'function' else kind,
+            'data': points if categorical else [[x,y] for x,y in zip(xs,points)]}
+    if line['type'] == 'line':
+        line.update(showSymbol=len(xs)<=16, connectNulls=False)
+    if args.get('y_label'):
+        line['name'] = args['y_label']
+    return {'type': 'chart', 'title': text(args['title'],120)[:100],
+            'option': {'xAxis': x_axis, 'yAxis': {'type': 'value'}, 'series': [line],
+                       'tooltip': {'trigger': 'item' if kind=='scatter' else 'axis'}}}
+
+
+def write_chart(args, dest):
+    kind = args['kind']
+    xs, ys = _series(args)
 
     from .chart_fonts import load_font_manager
     with _RENDER_LOCK:

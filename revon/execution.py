@@ -445,8 +445,12 @@ class ActionExecutor:
                 result = ActionResult.from_tool(ctx, request, value)
                 # If recording fails after a side effect, the durable start remains
                 # UNKNOWN. Do not report failure as safely retryable or auto-rollback.
+                recorded_args = request.arguments
+                if request.name in ("model3d_build", "model3d_inspect", "model3d_blender"):
+                    from .model3d_tools import journal_arguments
+                    recorded_args = journal_arguments(request.arguments)
                 completed = ctx.publish('tool_completed', action_id=request.action_id, tool=request.name,
-                    ok=result.outcome == 'succeeded', args=request.arguments,
+                    ok=result.outcome == 'succeeded', args=recorded_args,
                     result=(result.content or result.error)[:1500], meta=result.as_tool_result().meta,
                     outcome=result.outcome, execution_state=result.execution_state,
                     error_code=result.error_code, authorization=result.authorization,
@@ -458,4 +462,3 @@ class ActionExecutor:
                 return result
             finally:
                 self._active.discard(key)
-

@@ -227,11 +227,13 @@ class OfficeTests(unittest.TestCase):
 
         roles, errors = load_templates(None)
         self.assertFalse(errors)
+        self.assertIn("office", {role.id for role in roles})
         for role in roles:
-            self.assertTrue(role.tool_allowed("keystone_office_read"), role.id)
-            self.assertEqual(
-                role.tool_allowed("keystone_office_apply"), role.id != "reviewer"
-            )
+            # Only the Office specialist owns Office tools. A transfer to
+            # that role still requires the user's explicit approval.
+            for operation in ("read", "apply"):
+                self.assertEqual(role.tool_allowed("keystone_office_" + operation),
+                                 role.id == "office", (role.id, operation))
         with self.assertRaises(ValueError):
             self.store.load("../other.kdoc")
         with self.assertRaises(ValueError):

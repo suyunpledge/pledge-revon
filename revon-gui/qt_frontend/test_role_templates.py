@@ -38,8 +38,8 @@ class RoleTemplateServiceTests(unittest.TestCase):
         roles = self.make().templates
         self.assertEqual(roles.activeId, '')
         self.assertEqual(roles.activeName, '通用助手')
-        self.assertEqual([row['name'] for row in roles.rows][:7],
-                         ['全栈开发师', '建模设计师', '学习助手', '智能管家', '写作助手', '代码审查员', '信息调研师'])
+        self.assertEqual([row['name'] for row in roles.rows][:8],
+                         ['办公助手', '全栈开发师', '建模设计师', '学习助手', '智能管家', '写作助手', '代码审查员', '信息调研师'])
         roles.select('researcher')
         self.assertEqual((roles.activeName, roles.activeIcon), ('信息调研师', 'globe'))
         self.assertTrue(roles.activeStarters)

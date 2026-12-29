@@ -2,6 +2,8 @@
 from hashlib import sha256
 from base64 import b64encode
 from io import BytesIO
+from contextlib import contextmanager
+from .input_source import source, PendingFile, check_cancel, MiB
 import os
 from pathlib import Path
 import re
@@ -11,8 +13,8 @@ from PIL import Image, ImageOps
 from revon.secrets import read_public_bytes
 from .local_tool_runtime import ToolFailure, workspace_path
 
-LIMIT = 64 * 1024 * 1024
-TOTAL_LIMIT = 128 * 1024 * 1024
+LIMIT = 64 * MiB  # In-memory compatibility budget for downstream pixel tools only.
+STREAM_THRESHOLD = 4 * MiB
 MAX_PIXELS = 48_000_000
 MAX_IMAGES = 8
 SUFFIXES = {'.png':'PNG', '.jpg':'JPEG', '.jpeg':'JPEG', '.webp':'WEBP'}
@@ -30,31 +32,60 @@ def depth_only(message):
     return bool(message.work_pngs and _DEPTH.search(text) and not _LAYOUT.search(text))
 
 
-def select(path, *, remaining=TOTAL_LIMIT):
+def select(path, *, folder=None, cancel=None):
     path = Path(path).resolve(strict=True)
-    size = path.stat().st_size
-    if size > LIMIT:
-        raise ValueError('单张图片上限为 64 MiB。')
-    if size > remaining:
-        raise ValueError('一次附加的图片合计最多 128 MiB。')
-    return select_bytes(read_public_bytes(path, limit=min(LIMIT, remaining)), str(path))
+    if folder is None or path.stat().st_size <= STREAM_THRESHOLD:
+        return select_bytes(read_public_bytes(path, limit=LIMIT if folder is None else STREAM_THRESHOLD), str(path))
+    # A large original stays on disk. Hash it while copying, never in a GUI-thread read().
+    draft = PendingFile(folder, 'work-png')
+    digest = sha256()
+    try:
+        with source(path) as f:
+            while part := f.read(MiB):
+                check_cancel(cancel)
+                digest.update(part)
+                draft.temp.write(part)
+        draft.temp.close()
+        with source(draft.path, root=folder) as f:
+            ref = _identify(f, str(path), digest.hexdigest())
+        thumbnail(folder, ref, draft=draft.path)
+        return {'path': str(path), 'work_png': ref, 'pending': draft}
+    except Exception:
+        draft.discard()
+        raise
 
 
-def select_bytes(raw, name):
-    if len(raw) > LIMIT:
-        raise ValueError('单张图片上限为 64 MiB。')
+def _identify(stream, name, digest):
     fmt = SUFFIXES.get(Path(name).suffix.lower())
     if not fmt:
         raise ValueError('支持 PNG、JPEG 和 WebP。')
     try:
-        with Image.open(BytesIO(raw), formats=(fmt,)) as image:
+        with Image.open(stream, formats=(fmt,)) as image:
             if image.width * image.height > MAX_PIXELS or getattr(image, 'is_animated', False):
                 raise ValueError('请选择不超过 4800 万像素的静态图片。')
             image.verify()
     except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise ValueError('图片损坏，或文件内容与扩展名不符。') from exc
     suffix = 'jpg' if fmt == 'JPEG' else fmt.lower()
-    return {'path': name, 'work_png': f'attached/{sha256(raw).hexdigest()}.{suffix}', 'bytes': raw}
+    return f'attached/{digest}.{suffix}'
+
+
+def select_bytes(raw, name):
+    ref = _identify(BytesIO(raw), name, sha256(raw).hexdigest())
+    return {'path': name, 'work_png': ref, 'bytes': raw}
+
+
+@contextmanager
+def _image_stream(path, root, expected=None):
+    with source(path, root=root) as stream:
+        if expected:
+            digest = sha256()
+            while chunk := stream.read(MiB):
+                digest.update(chunk)
+            if digest.hexdigest() != expected:
+                raise ValueError('图片附件快照已改变，请重新添加。')
+            stream.seek(0)
+        yield stream
 
 
 def snapshot_path(folder, ref):
@@ -77,14 +108,15 @@ def atomic_snapshot(path, data):
             tmp.unlink(missing_ok=True)
 
 
-def thumbnail(folder, ref, raw=None):
+def thumbnail(folder, ref, raw=None, *, draft=None):
     path = snapshot_path(folder, ref)
     thumb = workspace_path(folder, 'attachment-thumbs/' + path.name + '.jpg')
     if (raw is not None or path.is_file()) and thumb.is_file():
         return thumb
-    if raw is None:
-        raw = read_public_bytes(path, limit=LIMIT, root=folder)
-    with Image.open(BytesIO(raw)) as source:
+    device = BytesIO(raw) if raw is not None else _image_stream(draft or path, folder, None if draft else REFERENCE.fullmatch(ref)[1])
+    with device as stream, Image.open(stream, formats=('PNG','JPEG','WEBP')) as source:
+        if source.width * source.height > MAX_PIXELS:
+            raise ValueError('缩略图超过像素容量。')
         source.draft('RGB', (320, 320))
         with ImageOps.exif_transpose(source) as image:
             image.thumbnail((320, 320), Image.Resampling.LANCZOS)
@@ -96,11 +128,8 @@ def thumbnail(folder, ref, raw=None):
 
 def model_view(path, root, expected=None):
     """Decode an authorized snapshot. Only the bounded, metadata-free copy travels."""
-    raw = read_public_bytes(path, limit=LIMIT, root=root)
-    if expected and sha256(raw).hexdigest() != expected:
-        raise ValueError('图片附件快照已改变，请重新添加。')
     try:
-        with Image.open(BytesIO(raw), formats=('PNG', 'JPEG', 'WEBP')) as source:
+        with _image_stream(path, root, expected) as stream, Image.open(stream, formats=('PNG', 'JPEG', 'WEBP')) as source:
             if source.width * source.height > MAX_PIXELS or getattr(source, 'is_animated', False):
                 raise ValueError('看图需要不超过 4800 万像素的静态图像。')
             source.draft('RGB', (2048, 2048))
@@ -125,12 +154,15 @@ def publish(folder, items):
     for item in items:
         ref = item.get('work_png')
         if not ref:
-            inputs.append(item)
+            from .attachment_text import for_prompt
+            inputs.append(for_prompt(folder, item))
             continue
         Path(folder).mkdir(parents=True, exist_ok=True)
         path = snapshot_path(folder, ref)
         path.parent.mkdir(exist_ok=True)
-        if not path.exists() or read_public_bytes(path, limit=LIMIT, root=folder) != item['bytes']:
+        if 'pending' in item:
+            item['pending'].publish(folder, path)
+        elif not path.exists() or read_public_bytes(path, limit=max(LIMIT, len(item['bytes'])), root=folder) != item['bytes']:
             atomic_snapshot(path, item['bytes'])
         refs[ref] = item['path']
         inputs.append({'path': ref, 'content': '用户附加的原图：' + Path(item['path']).name +
@@ -156,12 +188,10 @@ def preview(folder, workspace, ref, original):
     digest = match[1]
     try:
         source = workspace_path(workspace, original)
-        if sha256(read_public_bytes(source, limit=LIMIT, root=workspace)).hexdigest() == digest:
+        with _image_stream(source, workspace, digest):
             return source
     except (ToolFailure, ValueError, OSError):
         pass
     path = snapshot_path(folder, ref)
-    if sha256(read_public_bytes(path, limit=LIMIT, root=folder)).hexdigest() != digest:
-        raise ValueError('图片附件快照已改变，请重新添加。')
-    return path
-
+    with _image_stream(path, folder, digest):
+        return path

@@ -33,8 +33,12 @@ STEP_WORK_PROGRESS_TIMEOUT = 40.0
 def step_work_stream_limits(payload, policy, timeout):
     """Called only for the verified Step Plan transport. Never cap total generation time."""
     tools = payload.get('tools')
-    if (policy != STEP_WORK_WAIT or payload.get('model') != 'step-3.7-flash'
-            or payload.get('reasoning_effort') != 'low' or payload.get('stream') is not True
+    model = payload.get('model')
+    # Step 5 uses the desktop's ordinary stream markers in both Chat and Work.
+    # Bound waits for progress, not the model's configured output capacity.
+    eligible = (model == 'step-3.7-flash' and policy == STEP_WORK_WAIT
+                or model == 'step-5' and policy in ('initial', 'continuation', 'idle'))
+    if (not eligible or payload.get('reasoning_effort') != 'low' or payload.get('stream') is not True
             or not isinstance(tools, list) or not tools
             or any(not isinstance(t, dict) or t.get('type') != 'function' for t in tools)):
         return None, None

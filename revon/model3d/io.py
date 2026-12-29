@@ -56,6 +56,26 @@ def obj_text(mesh: Mesh, name: str = "model") -> bytes:
     return ("\n".join(rows) + "\n").encode("ascii")
 
 
+def _smooth_normals(mesh: Mesh) -> list[tuple[float, float, float]]:
+    """Compute area-weighted smooth vertex normals in glTF Y-up space."""
+    n_verts = len(mesh.vertices)
+    if mesh.normals and len(mesh.normals) == n_verts:
+        return [(_unit((n[0], n[2], -n[1]))) for n in mesh.normals]
+    acc = [[0.0, 0.0, 0.0] for _ in range(n_verts)]
+    v = mesh.vertices
+    for a, b, c in mesh.triangles:
+        fn = tri_normal(v[a], v[b], v[c])
+        for idx in (a, b, c):
+            acc[idx][0] += fn[0]
+            acc[idx][1] += fn[1]
+            acc[idx][2] += fn[2]
+    out = []
+    for nx, ny, nz in acc:
+        u = _unit((nx, nz, -ny))
+        out.append(u if (u[0] or u[1] or u[2]) else (0.0, 0.0, 1.0))
+    return out
+
+
 def _gltf_parts(mesh: Mesh, mm_per_unit: float = 1.0, front=None):
     s = mm_per_unit / 1000.0  # glTF is metres, Y up: (x, y, z) -> (x, z, -y)
     pos = [(p[0] * s, p[2] * s, -p[1] * s) for p in mesh.vertices]
@@ -74,12 +94,18 @@ def _gltf_parts(mesh: Mesh, mm_per_unit: float = 1.0, front=None):
     buffer = vbytes + b"\0" * pad + ibytes
     lo = [min(p[k] for p in pos) for k in range(3)] if pos else [0, 0, 0]
     hi = [max(p[k] for p in pos) for k in range(3)] if pos else [0, 0, 0]
+    material = {
+        "pbrMetallicRoughness": {
+            "baseColorFactor": [0.72, 0.74, 0.78, 1.0],
+            "metallicFactor": 0.0,
+            "roughnessFactor": 0.68,
+        }
+    }
     doc = {
         "asset": {"version": "2.0", "generator": "Pledge revon model3d"},
         "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0, "name": "model"}],
         "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "mode": 4, "material": 0}]}],
-        "materials": [{"pbrMetallicRoughness": {"baseColorFactor": [0.72, 0.74, 0.78, 1.0],
-                                                "metallicFactor": 0.0, "roughnessFactor": 0.8}}],
+        "materials": [material],
         "buffers": [{"byteLength": len(buffer)}],
         "bufferViews": [
             {"buffer": 0, "byteOffset": 0, "byteLength": len(vbytes), "target": 34962},
@@ -90,15 +116,54 @@ def _gltf_parts(mesh: Mesh, mm_per_unit: float = 1.0, front=None):
             {"bufferView": 1, "componentType": 5125, "count": 3 * len(triangles), "type": "SCALAR"},
         ],
     }
-    if mesh.colors:
+    attributes = doc["meshes"][0]["primitives"][0]["attributes"]
+    # Emit smooth vertex normals for sculptural shading in glTF viewers.
+    if pos:
+        norms = _smooth_normals(mesh)
+        nbytes = b"".join(struct.pack("<3f", *n) for n in norms)
+        pad_n = (-len(buffer)) % 4
+        if pad_n:
+            buffer += b"\0" * pad_n
+        doc["bufferViews"].append({"buffer": 0, "byteOffset": len(buffer), "byteLength": len(nbytes), "target": 34962})
+        attributes["NORMAL"] = len(doc["accessors"])
+        doc["accessors"].append({"bufferView": len(doc["bufferViews"]) - 1, "componentType": 5126,
+                                 "count": len(norms), "type": "VEC3"})
+        buffer += nbytes
+    has_texture = bool(mesh.texture_png) and bool(mesh.uvs) and len(mesh.uvs) == len(mesh.vertices)
+    if has_texture:
+        uvbytes = b"".join(struct.pack("<2f", float(u), float(v)) for u, v in mesh.uvs)
+        pad_u = (-len(buffer)) % 4
+        if pad_u:
+            buffer += b"\0" * pad_u
+        doc["bufferViews"].append({"buffer": 0, "byteOffset": len(buffer), "byteLength": len(uvbytes), "target": 34962})
+        attributes["TEXCOORD_0"] = len(doc["accessors"])
+        doc["accessors"].append({"bufferView": len(doc["bufferViews"]) - 1, "componentType": 5126,
+                                 "count": len(mesh.uvs), "type": "VEC2"})
+        buffer += uvbytes
+        pad_t = (-len(buffer)) % 4
+        if pad_t:
+            buffer += b"\0" * pad_t
+        img_bv = len(doc["bufferViews"])
+        doc["bufferViews"].append({"buffer": 0, "byteOffset": len(buffer), "byteLength": len(mesh.texture_png)})
+        buffer += mesh.texture_png
+        doc["images"] = [{"bufferView": img_bv, "mimeType": "image/png"}]
+        doc["samplers"] = [{"magFilter": 9729, "minFilter": 9987, "wrapS": 33071, "wrapT": 33071}]
+        doc["textures"] = [{"sampler": 0, "source": 0}]
+        material["pbrMetallicRoughness"]["baseColorFactor"] = [1.0, 1.0, 1.0, 1.0]
+        material["pbrMetallicRoughness"]["baseColorTexture"] = {"index": 0}
+    elif mesh.colors:
         colored = b"".join(struct.pack("<3f", *color) for color in mesh.colors)
+        pad_c = (-len(buffer)) % 4
+        if pad_c:
+            buffer += b"\0" * pad_c
         doc["bufferViews"].append({"buffer": 0, "byteOffset": len(buffer), "byteLength": len(colored), "target": 34962})
-        attributes = doc["meshes"][0]["primitives"][0]["attributes"]
         attributes["COLOR_0"] = len(doc["accessors"])
-        doc["accessors"].append({"bufferView": len(doc["bufferViews"])-1, "componentType": 5126,
+        doc["accessors"].append({"bufferView": len(doc["bufferViews"]) - 1, "componentType": 5126,
                                  "count": len(mesh.colors), "type": "VEC3"})
-        doc["materials"][0]["pbrMetallicRoughness"]["baseColorFactor"] = [1,1,1,1]
+        material["pbrMetallicRoughness"]["baseColorFactor"] = [1.0, 1.0, 1.0, 1.0]
         buffer += colored
+    if coated and has_texture:
+        raise ValueError("Use only one texture source per model.")
     if coated:
         buffer = _add_projection(doc, buffer, coated, mesh, front, front_only)
     doc["buffers"][0]["byteLength"] = len(buffer)
@@ -174,33 +239,26 @@ def encode(mesh: Mesh, fmt: str, *, mm_per_unit: float = 1.0, ascii_stl: bool = 
 
 # -- readers ------------------------------------------------------------------
 
-def _gltf_mesh(doc: dict, buffer: bytes) -> Mesh:
-    primitives = doc["meshes"][0]["primitives"]
-    position = primitives[0]["attributes"]["POSITION"]
-    acc_p = doc["accessors"][position]
-    views = doc["bufferViews"]
-
-    def view(acc):
-        bv = views[acc["bufferView"]]
-        start = bv.get("byteOffset", 0) + acc.get("byteOffset", 0)
-        return start, bv["byteLength"]
-
-    start, _ = view(acc_p)
-    pos = [struct.unpack_from("<3f", buffer, start + 12 * i) for i in range(acc_p["count"])]
-    verts = [(x * 1000.0, -z * 1000.0, y * 1000.0) for x, y, z in pos]
-    tris = []
-    for prim in primitives:
-        acc_i = doc["accessors"][prim["indices"]]
-        if (prim["attributes"]["POSITION"] != position or prim.get("mode",4) != 4
-                or acc_i["componentType"] != 5125 or acc_i["count"] % 3):
-            raise ValueError("expected shared glTF positions with uint32 triangle indices")
-        start, _ = view(acc_i)
-        idx = struct.unpack_from(f"<{acc_i['count']}I", buffer, start)
-        tris.extend(tuple(idx[k:k + 3]) for k in range(0, len(idx), 3))
-    return Mesh(verts, tris)
+def _read_mesh(mesh, details):
+    count = len(mesh.triangles)
+    try:
+        welded = mesh.welded()
+    except (ValueError, OverflowError) as exc:
+        raise ValueError("Mesh contains a non-finite or out-of-range coordinate.") from exc
+    if details is not None:
+        details.update(source_triangles=count, collapsed_triangles=count-len(welded.triangles))
+    return welded
 
 
-def decode(data: bytes, fmt: str) -> Mesh:
+def _gltf_mesh(doc, buffer, details):
+    from .gltf_scene import read_scene
+    try:
+        return _read_mesh(read_scene(doc, buffer, details), details)
+    except (AttributeError, KeyError, IndexError, TypeError, OverflowError, struct.error) as exc:
+        raise ValueError("invalid glTF scene structure") from exc
+
+
+def decode(data: bytes, fmt: str, *, details=None) -> Mesh:
     """Parse file bytes into a mesh in millimetres, Z up."""
     if fmt == "stl":
         if len(data) >= 84:
@@ -212,7 +270,7 @@ def decode(data: bytes, fmt: str) -> Mesh:
                     base = len(verts)
                     verts += [vals[3:6], vals[6:9], vals[9:12]]
                     tris.append((base, base + 1, base + 2))
-                return Mesh([tuple(map(float, p)) for p in verts], tris).welded()
+                return _read_mesh(Mesh(verts, tris), details)
         text = data.decode("ascii", "replace")
         if not text.lstrip().lower().startswith("solid"):
             raise ValueError("not an STL file (no binary size match and no 'solid' header)")
@@ -224,7 +282,7 @@ def decode(data: bytes, fmt: str) -> Mesh:
         if len(verts) % 3:
             raise ValueError("ASCII STL vertex count is not a multiple of 3")
         tris = [(k, k + 1, k + 2) for k in range(0, len(verts), 3)]
-        return Mesh(verts, tris).welded()
+        return _read_mesh(Mesh(verts, tris), details)
     if fmt == "obj":
         verts, tris = [], []
         for line in data.decode("utf-8", "replace").splitlines():
@@ -237,31 +295,38 @@ def decode(data: bytes, fmt: str) -> Mesh:
                 ids = []
                 for token in parts[1:]:
                     k = int(token.split("/")[0])
+                    if k == 0:
+                        raise ValueError("OBJ face indices cannot be zero")
                     ids.append(k - 1 if k > 0 else len(verts) + k)
                 for k in range(1, len(ids) - 1):
                     tris.append((ids[0], ids[k], ids[k + 1]))
         if any(not 0 <= i < len(verts) for t in tris for i in t):
             raise ValueError("OBJ face references a missing vertex")
-        return Mesh(verts, tris).welded()
+        return _read_mesh(Mesh(verts, tris), details)
     if fmt == "glb":
+        if len(data) < 28:
+            raise ValueError("incomplete glb header")
         magic, version, total = struct.unpack_from("<III", data, 0)
         if magic != 0x46546C67 or version != 2 or total != len(data):
             raise ValueError("not a glTF 2.0 binary (bad header or length)")
         jlen, jtype = struct.unpack_from("<II", data, 12)
-        if jtype != 0x4E4F534A:
+        if jtype != 0x4E4F534A or jlen + 28 > total:
             raise ValueError("glb first chunk is not JSON")
         doc = json.loads(data[20:20 + jlen])
         off = 20 + jlen
         blen, btype = struct.unpack_from("<II", data, off)
-        if btype != 0x004E4942:
+        if btype != 0x004E4942 or off + 8 + blen > total:
             raise ValueError("glb second chunk is not BIN")
-        return _gltf_mesh(doc, data[off + 8:off + 8 + blen]).welded()
+        return _gltf_mesh(doc, memoryview(data)[off + 8:off + 8 + blen], details)
     if fmt == "gltf":
         doc = json.loads(data.decode("utf-8"))
-        uri = doc["buffers"][0].get("uri", "")
-        if not uri.startswith("data:"):
+        try:
+            uri = doc["buffers"][0].get("uri", "")
+        except (AttributeError, TypeError, KeyError, IndexError) as exc:
+            raise ValueError("Cannot locate embedded glTF buffer") from exc
+        if not isinstance(uri,str) or not uri.startswith("data:") or ";base64," not in uri:
             raise ValueError("only embedded (data URI) glTF buffers are supported")
-        return _gltf_mesh(doc, base64.b64decode(uri.split(",", 1)[1])).welded()
+        return _gltf_mesh(doc, base64.b64decode(uri.split(",", 1)[1],validate=True), details)
     raise ValueError(f"unsupported format {fmt!r}")
 
 

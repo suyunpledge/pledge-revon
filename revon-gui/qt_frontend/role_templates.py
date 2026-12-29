@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Property, Signal, Slot
+from . import role_router
 
 from revon.agent_templates import (TemplateError, delete_template, duplicate_template, load_templates,
                                       save_template)
@@ -33,6 +34,24 @@ class RoleTemplates(QObject):
         self._reload()
         if owner.demo and not self._active_id:
             self._active_id = 'fullstack'
+        self._mode = owner.conversationMode
+        self.routing_enabled = False
+        self._session_role = None
+        owner.changed.connect(self._mode_changed)
+
+    def _mode_changed(self):
+        selected = self.owner._session_role
+        if self._mode != self.owner.conversationMode or selected!=self._session_role:
+            self._mode = self.owner.conversationMode
+            self._session_role = selected
+            self.changed.emit()
+            self.owner._tool_settings._publish()
+
+    def visible_templates(self):
+        if self.owner.conversationMode == 'work':
+            return self._templates
+        builtins = {t.id:t for t in self._templates if t.builtin}
+        return [builtins[key] for key in role_router.CHAT_ROLES if key in builtins]
 
     # -- data -------------------------------------------------------------
     def _reload(self):
@@ -40,28 +59,57 @@ class RoleTemplates(QObject):
             self._templates, self._problems = load_templates(self.home)
         except TemplateError as exc:  # a broken built-in is a packaging bug; keep the app usable
             self._templates, self._problems = [], [str(exc)]
-        if self._active_id and self.active() is None:
+        if self._active_id and not any(t.id == self._active_id for t in self._templates):
             self._active_id = ''
 
     def active(self):
         """The active ``AgentTemplate`` or None (general assistant)."""
-        return next((t for t in self._templates if t.id == self._active_id), None)
+        chosen=self.owner._session_role
+        if chosen is None:chosen=self._active_id
+        return next((t for t in self.visible_templates() if t.id == chosen), None)
+
+    def choices(self):
+        if not self.routing_enabled or self.active() is not None:return []
+        return role_router.catalog(self._templates,self.owner.conversationMode)
+
+    def routing_targets(self):
+        if not self.routing_enabled:return ()
+        return role_router.options(self._templates,self.owner.conversationMode,self.activeId)
+
+    specialties=Property('QVariantList',lambda self:self.choices(),notify=changed)
+
+    def _description(self, template):
+        if self.owner.conversationMode == 'chat':
+            if not template:
+                return '可以直接提问、比较方案，或让我把数据做成可交互的图表。'
+            if template.id == 'office':
+                return '根据对话生成 Word、Excel、PPT 新附件。编辑工作区已有文件前会先申请进入 Work。'
+        return template.description if template else '日常任务直接处理。需要专业工具时，模型会推荐助手，等你同意后再转入。'
+
+    def _starters(self, template):
+        if not template:return []
+        if self.owner.conversationMode == 'chat' and template.id == 'office':
+            return ['根据以下数据制作一份 Excel 附件', '把这份会议纪要整理为 Word 文档',
+                    '根据这份大纲制作六页 PPT', '核算这组预算，列出超支项目']
+        return list(template.starters)
 
     def _row(self, template):
         row = template.summary()
-        row['active'] = template.id == self._active_id
+        row['description'] = self._description(template)
+        row['starters'] = self._starters(template)
+        if self.owner.conversationMode=='chat' and template.id=='office':
+            row['guidance']=role_router.CHAT_OFFICE
+        row['active'] = template.id == self.activeId
         row['permission'] = {'read-only': '只读', 'plan': '只规划', 'default': '写入前询问',
                              'acceptEdits': '工作区内直写', 'auto': '自动'}.get(row['mode'], row['mode'])
         return row
 
-    rows = Property('QVariantList', lambda self: [self._row(t) for t in self._templates], notify=changed)
-    activeId = Property(str, lambda self: self._active_id, notify=changed)
+    rows = Property('QVariantList', lambda self: [self._row(t) for t in self.visible_templates()], notify=changed)
+    activeId = Property(str, lambda self: self.active().id if self.active() else '', notify=changed)
     activeName = Property(str, lambda self: self.active().name if self.active() else '通用助手', notify=changed)
     activeIcon = Property(str, lambda self: self.active().icon if self.active() else 'bot', notify=changed)
-    activeDescription = Property(str, lambda self: self.active().description if self.active()
-                                 else '不使用角色模板，按你的权限与工具设置工作。', notify=changed)
-    activeStarters = Property('QStringList', lambda self: list(self.active().starters) if self.active() else [],
-                              notify=changed)
+    activeDescription = Property(str, lambda self: self._description(self.active()), notify=changed)
+    activeStarters = Property('QStringList', lambda self:self._starters(self.active()), notify=changed)
     error = Property(str, lambda self: self._error or ('；'.join(self._problems[:2])), notify=changed)
 
     # -- actions ----------------------------------------------------------
@@ -82,18 +130,23 @@ class RoleTemplates(QObject):
 
     @Slot(str)
     def select(self, template_id):
-        if self._blocked() or template_id == self._active_id:
+        if self._blocked() or (template_id == self._active_id and self.owner._session_role is None):
             return
-        if template_id and not any(t.id == template_id for t in self._templates):
+        if template_id and not any(t.id == template_id for t in self.visible_templates()):
             return
+        routed=self.owner._session_role is not None
+        self.owner._session_role=None
+        self._session_role=None
         self._active_id, self._error = template_id, ''
         self._persist()
+        if routed:self.owner._persist()
         self.changed.emit()
         self.owner._tool_settings._publish()  # the catalog shows which tools this role exposes
         self.owner.changed.emit()
 
     @Slot(str, result=str)
     def duplicate(self, template_id):
+        if self.owner.conversationMode == 'chat':return ''
         try:
             copy = duplicate_template(self.home, template_id)
         except (TemplateError, OSError) as exc:

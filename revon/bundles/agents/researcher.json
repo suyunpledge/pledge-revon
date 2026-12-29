@@ -10,9 +10,8 @@
     "expose": [
       "web_search",
       "fetch_url",
-      "office_list",
-      "office_read",
       "read_file",
+      "read_attachment",
       "artifact_read",
       "artifact_grep",
       "list_dir",
@@ -20,9 +19,6 @@
       "find_files",
       "read_range",
       "file_outline",
-      "office_create",
-      "office_apply",
-      "office_export",
       "write_file",
       "file_export",
       "memory_recall",
@@ -44,9 +40,8 @@
     "allow": [
       "web_search",
       "fetch_url",
-      "office_list",
-      "office_read",
       "read_file",
+      "read_attachment",
       "artifact_read",
       "artifact_grep",
       "list_dir",
@@ -62,9 +57,6 @@
       "datetime"
     ],
     "ask": [
-      "office_create",
-      "office_apply",
-      "office_export",
       "write_file",
       "file_export"
     ],

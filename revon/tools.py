@@ -46,7 +46,7 @@ BUILTIN_TOOL_NAMES = frozenset({
     "find_files", "review_changes", "file_stats", "file_export", "run_check", "view_image",
     "git_status", "git_add", "git_commit", "git_log",
     "artifact_read", "artifact_grep", "catalog_expand",
-    "model3d_build", "model3d_inspect",
+    "model3d_blender", "model3d_trace_layers", "model3d_build", "model3d_inspect", "model3d_visfunc",
 })
 
 #: 代码搜索 / 查找时整棵跳过的目录：版本控制、依赖、虚拟环境、各类缓存。

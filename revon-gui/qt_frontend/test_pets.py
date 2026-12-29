@@ -71,7 +71,10 @@ class PackTests(unittest.TestCase):
     def test_builtin_packs_carry_official_mascots_with_attribution(self):
         packs, errors = scan_packs(self.home)
         self.assertEqual(errors, [])
-        self.assertEqual(set(packs), {'crab', 'robot', 'whale', 'mingyue'})
+        self.assertEqual(set(packs), {'crab', 'robot', 'whale', 'mingyue', 'aurora'})
+        self.assertEqual(set(packs['aurora']['motion']),
+                         {'idle', 'views', 'steps', 'poses', 'leap',
+                          'pat_soft', 'pat_cheer', 'pat_laugh'})
         for pack in packs.values():
             self.assertTrue(pack['builtin'])
             self.assertIn('idle', pack['states'])

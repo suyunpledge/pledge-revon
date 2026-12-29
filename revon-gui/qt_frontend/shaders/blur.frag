@@ -7,12 +7,16 @@ layout(std140, binding = 0) uniform buf {
     vec2 direction;
 };
 layout(binding = 1) uniform sampler2D sourceTexture;
+
+// 9-tap separable Gaussian blur for silky Apple-style frosted glass diffusion.
 void main() {
     vec2 uv = qt_TexCoord0;
-    vec4 c = texture(sourceTexture, uv) * 0.227027;
-    c += texture(sourceTexture, uv + direction * 1.384615) * 0.316216;
-    c += texture(sourceTexture, uv - direction * 1.384615) * 0.316216;
-    c += texture(sourceTexture, uv + direction * 3.230769) * 0.070270;
-    c += texture(sourceTexture, uv - direction * 3.230769) * 0.070270;
+    vec4 c = texture(sourceTexture, uv) * 0.1630;
+    c += texture(sourceTexture, clamp(uv + direction * 1.40, 0.0, 1.0)) * 0.2480;
+    c += texture(sourceTexture, clamp(uv - direction * 1.40, 0.0, 1.0)) * 0.2480;
+    c += texture(sourceTexture, clamp(uv + direction * 3.30, 0.0, 1.0)) * 0.1280;
+    c += texture(sourceTexture, clamp(uv - direction * 3.30, 0.0, 1.0)) * 0.1280;
+    c += texture(sourceTexture, clamp(uv + direction * 5.20, 0.0, 1.0)) * 0.0425;
+    c += texture(sourceTexture, clamp(uv - direction * 5.20, 0.0, 1.0)) * 0.0425;
     fragColor = c * qt_Opacity;
 }

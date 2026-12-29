@@ -19,7 +19,10 @@ from .media_generation import tool_set as media_tool_set
 from .workbench import WorkbenchController
 from .productivity_tools import with_productivity
 from .pack_tools import with_packs
+from .tutor_lessons import bind as with_tutor
+from .writer_tools import bind as with_writer
 from revon.compat import default_home
+from revon.agent_templates import science_role, role_owns
 
 
 def main(argv=None):
@@ -41,9 +44,10 @@ def main(argv=None):
         qInstallMessageHandler(lambda _kind, _context, message: render_messages.append(str(message)))
     root = Path(__file__).resolve().parent
     if not args.software:
-        missing = [p for p in (root / "shaders").glob("*.frag")
-                   if not p.with_suffix(".frag.qsb").is_file()
-                   or p.stat().st_mtime > p.with_suffix(".frag.qsb").stat().st_mtime]
+        shaders = root / "shaders"
+        missing = [p for p in (*shaders.glob("*.frag"), *shaders.glob("*.vert"))
+                   if not p.with_name(p.name+".qsb").is_file()
+                   or p.stat().st_mtime > p.with_name(p.name+".qsb").stat().st_mtime]
         if missing:
             from .build_shaders import build
             build()
@@ -52,11 +56,13 @@ def main(argv=None):
         QQuickWindow.setGraphicsApi(QSGRendererInterface.GraphicsApi.Software)
     elif sys.platform == "win32" and not os.environ.get("QSG_RHI_BACKEND"):
         QQuickWindow.setGraphicsApi(QSGRendererInterface.GraphicsApi.Direct3D11)
+    from . import rich_view
+    rich_view.register()
     from PySide6.QtWebEngineQuick import QtWebEngineQuick
     QtWebEngineQuick.initialize()
     app = QApplication(sys.argv[:1])
     app.setApplicationName("Keystone")
-    app.setApplicationDisplayName("Revon")
+    app.setApplicationDisplayName("pledge-revon")
     app.setOrganizationName("Keystone")  # Existing QSettings and WebEngine profiles
     from .open_paths import OpenRequests, forward, normalize
     args.paths = normalize(args.paths)
@@ -79,6 +85,8 @@ def main(argv=None):
         app.setQuitOnLastWindowClosed(False)
         launch = LaunchSlot(args.home, brand).show()
     controller = ChatController(args.home, demo=args.demo)
+    controller.cards.registered = True
+    controller.templates.routing_enabled = True
     if not args.demo:
         from .team_service import work_context
         controller.work_context = lambda messages, model, cancel, status: work_context(args.home, messages, model, cancel, status)
@@ -88,6 +96,7 @@ def main(argv=None):
     system = DesktopSystem(app, enabled=not (args.demo or args.smoke))
     workbench = WorkbenchController(Path(preview_home.name) if preview_home else args.home, demo=args.demo, system=system)
     prefs = workbench.desktopPrefs
+    controller.promptHint.bind(prefs)
 
     def update_wake(*_):
         prefs.update_wake(app.applicationState() == Qt.ApplicationState.ApplicationActive
@@ -107,13 +116,28 @@ def main(argv=None):
     def tool_authorizer():
         profile, workspace = workbench.permission, workbench.workspace
         template = controller.templates.active()
+        from .card_review import ask
+        def request(title, payload, cancel):
+            return ask(workbench.approve, workspace, title, payload, cancel)
         return lambda name, arguments, cancel: authorize(
-            profile, workspace, name, arguments, workbench.approve, cancel, template=template)
+            profile, workspace, name, arguments, request, cancel, template=template)
     import platform
     controller.work_environment = lambda: (f'系统 {platform.system()}，工作区 {workbench.workspace}，'
         f'桌面权限 {workbench.permission}。工具调用还须通过当前角色和执行端的权限检查。')
     controller.tool_authorizer = tool_authorizer
+
+    def code_undo_authorizer():
+        profile, root = workbench.permission, workbench.workspace
+        def undo(name,args,cancel):
+            if (name not in {'delete_file','write_file'} or set(args)!={'path'} or
+                    not Path(args['path']).resolve().is_relative_to(Path(root).resolve()) or
+                    workbench.permission!=profile or workbench.workspace!=root or workbench.hasUnsavedDocuments):
+                raise PermissionError('请保存编辑器内容并确认仍在原项目后再回退。')
+            return authorize(profile,root,name,args,workbench.approve,cancel)
+        return undo
+    controller.code_undo_authorizer = code_undo_authorizer
     controller.workspace_path = lambda: workbench.workspace
+    controller.background_code = lambda: (workbench.call_code, workbench.permission)
     from .work_png import session_refs
     controller.outputsProduced.connect(lambda root, files: workbench.showChatOutputs(
         root, files, uploads=session_refs(controller._history), folder=controller.store.folder))
@@ -138,21 +162,33 @@ def main(argv=None):
         scene_reader = SceneReader()
         workspace = workbench.workspace
         uploads = session_refs(controller._history)
-        tools = {} if workbench.permission == 'sandbox' else workbench.mcp.chat_tools(workspace)
+        role = controller.templates.active()
+        mcp_filter = role.mcp_row_allowed if role is not None else None
+        tools = {} if workbench.permission == 'sandbox' else workbench.mcp.chat_tools(workspace, row_filter=mcp_filter)
         if workbench.permission != 'sandbox':
             tools.update(workbench.service_tools())
             tools.update(workbench.sagix.tools())
         tools.update(workbench.localTools.tools())
-        tools.update(workbench.office.tools(workspace))
+        if role_owns(role,'office_list'):
+            tools.update(workbench.office.tools(workspace))
         tools.update(visual_tools.tools(active_provider()))
         if not args.demo:
             from .project_checks import definition, execute
             tools['keystone_run_check'] = definition(), ('project_check',)
         tools.update(media_tool_set())
         tools['keystone_public_search'] = workbench.search.work_tool()
+        science = None
+        if controller.conversationMode == 'work' and science_role(role):
+            from .science_tools import ScienceTools, catalog
+            science = ScienceTools(controller.store.folder, controller.sessionId, demo=args.demo,
+                                   sources=controller.toolSettings.scienceSources,
+                                   status=controller.toolSettings.universeProgress.emit)
+            tools.update(catalog(science.sources))
         skipped_media = {}
 
         def dispatch(target, arguments, cancel):
+            if science and isinstance(target, tuple) and target[0] == 'science':
+                return science.call(target[1], arguments, cancel)
             if isinstance(target, tuple) and target[0] == 'sagix':
                 return workbench.sagix.call(target[1], arguments, cancel)
             if isinstance(target, tuple) and target[0] == 'visual':
@@ -178,12 +214,22 @@ def main(argv=None):
                 return workbench.call_service(target[1], arguments, cancel, target[2])
             return workbench.mcp.call_chat_tool(target, arguments, cancel)
 
-        return with_packs(with_productivity((tools, dispatch), controller.store.folder), args.home, workspace)
+        shared = with_productivity((tools, dispatch), controller.store.folder)
+        if role and role.id == 'fullstack' and role.builtin and not args.demo:
+            from .project_extensions import for_work
+            return for_work(({k:v for k,v in shared[0].items() if role_owns(role,k)},shared[1]),controller,workspace)
+        bound=with_writer(with_tutor(with_packs(shared, args.home, workspace), controller), controller)
+        return {k:v for k,v in bound[0].items() if role_owns(role,k)},bound[1]
 
     controller.mcp_tools = mcp_tools
+    from .project_extensions import shared_rows
+    controller.toolSettings.project_catalog = lambda:shared_rows(workbench)
     controller.office_review = workbench.office.wait_review
     def chat_mcp_tools():
-        tools = {} if workbench.permission == 'sandbox' else workbench.mcp.chat_tools(workbench.workspace, remote_only=True)
+        role = controller.templates.active()
+        mcp_filter = role.mcp_row_allowed if role is not None else None
+        tools = {} if workbench.permission == 'sandbox' else workbench.mcp.chat_tools(
+            workbench.workspace, remote_only=True, row_filter=mcp_filter)
         tools.update(visual_tools.tools(active_provider(), chat=True))
         uploads = session_refs(controller._history)
 
@@ -192,7 +238,9 @@ def main(argv=None):
                 return visual_tools.call(target, arguments, None, controller.store.folder, cancel, chat=True, uploads=uploads)
             return workbench.mcp.call_chat_tool(target, arguments, cancel)
 
-        return with_packs(with_productivity((tools, dispatch), controller.store.folder), args.home, workbench.workspace)
+        shared = with_productivity((tools, dispatch), controller.store.folder)
+        bound=with_writer(with_tutor(with_packs(shared, args.home, workbench.workspace), controller), controller)
+        return {k:v for k,v in bound[0].items() if role_owns(role,k)},bound[1]
 
     controller.chat_mcp_tools = chat_mcp_tools
     workbench.pets.bind(controller, workbench)
@@ -205,6 +253,8 @@ def main(argv=None):
     workbench.gatewayChanging.connect(controller.gatewayChanging)
     workbench.gatewayFailed.connect(controller.gatewayChangeFailed)
     engine = QQmlApplicationEngine()
+    renderer = rich_view.RichRenderer(app, controller.store.folder)
+    engine.rootContext().setContextProperty("messageRenderer", renderer)
     engine.rootContext().setContextProperty("controller", controller)
     engine.rootContext().setContextProperty("workbench", workbench)
     engine.rootContext().setContextProperty("desktopPrefs", prefs)
@@ -244,6 +294,7 @@ def main(argv=None):
             window.setPosition(-4000, -3000)
         window.show()
     app.aboutToQuit.connect(controller.shutdown)
+    app.aboutToQuit.connect(controller.toolSettings.universe.cancel)
     app.aboutToQuit.connect(workbench.shutdown)
     app.aboutToQuit.connect(pet_chat.shutdown)
     if not args.demo:

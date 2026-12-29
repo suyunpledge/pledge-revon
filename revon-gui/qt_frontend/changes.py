@@ -5,6 +5,23 @@ from PySide6.QtCore import QObject, Property, Signal, Slot, Qt
 from revon.secrets import redact
 
 
+def _project_change(name, meta, developer):
+    """Only host jobs and the full-stack role's authenticated native writes.
+    MCP and arbitrary tool payloads cannot opt into the explicit desktop undo route.
+    The gateway reopens and verifies each immutable snapshot on review and undo.
+    """
+    if not meta.get('change_ids') or meta.get('change_review_incomplete'):
+        return False
+    if name in ('keystone_code_task', 'keystone_review_to_code'):
+        return meta.get('source') == 'work_code'
+    if (not developer or meta.get('execution_state') != 'completed' or
+            not meta.get('action_id') or not meta.get('request_digest')):
+        return False
+    if name.startswith('project_plugin_'):
+        return meta.get('plugin_policy_checked') is True
+    return name in ('keystone_write_file','keystone_apply_patch','keystone_edit_file')
+
+
 class ReplyChanges(QObject):
     changed = Signal()
     openRequested = Signal()
@@ -24,7 +41,7 @@ class ReplyChanges(QObject):
 
     busy = Property(bool, lambda self: self._busy, notify=changed)
     error = Property(str, lambda self: self._error, notify=changed)
-    data = Property('QVariantMap', lambda self: self._data, notify=changed)
+    data = Property('QVariantMap', lambda self: {**self._data,'key':self.selected}, notify=changed)
 
     def begin(self):
         self.active = uuid.uuid4().hex
@@ -37,6 +54,10 @@ class ReplyChanges(QObject):
             return
         entry = self.entries.setdefault(self.active, {'ids': [], 'files': [],
             'endpoint': self.owner.gateway, 'anchor': len(self.owner._history)-1, 'canRevert': False})
+        code = _project_change(name, meta, getattr(self.owner, '_developer_turn', False))
+        entry['projectChangesOnly'] = bool(code and entry.get('projectChangesOnly', True))
+        if entry['projectChangesOnly']:
+            entry['project'] = str(self.owner._output_workspace)
         entry['ids'].extend(i for i in ids if isinstance(i, str) and i not in entry['ids'])
         entry['incomplete'] = entry.get('incomplete', False) or bool(meta.get('change_review_incomplete'))
         for value in files:
@@ -58,6 +79,7 @@ class ReplyChanges(QObject):
             'countsKnown': all(f.get('added') is not None and f.get('removed') is not None for f in files),
             'added': sum(f.get('added') or 0 for f in files),
             'removed': sum(f.get('removed') or 0 for f in files),
+            'accepted': entry.get('accepted', False),
             'restored': entry.get('restored', False),
             'canRevert': entry.get('canRevert', False),
             'unavailable': not entry.get('ids')}
@@ -92,6 +114,19 @@ class ReplyChanges(QObject):
         self.openRequested.emit()
         self._request(key)
 
+    @Slot(str)
+    def accept(self,key):
+        entry = self.entries.get(key)
+        if self._busy or self.owner._busy or not entry or entry.get('restored'):
+            return
+        entry['accepted']=True
+        if self.selected==key:self._data={**self._data,'accepted':True}
+        for i,row in enumerate(self.owner._messages.rows):
+            if row.get('changeKey')==key:
+                self.owner._messages.update(i,changeInfo=self.card(key))
+        self.owner._persist()
+        self.changed.emit()
+
     @Slot()
     def revert(self):
         if self._busy or self.owner._busy or not self._data.get('canRevert') or not self.selected:
@@ -109,6 +144,13 @@ class ReplyChanges(QObject):
         self.changed.emit()
         endpoint, ids = entry['endpoint'], list(entry['ids'])
         authorize = self.owner.tool_authorizer() if revert and self.owner.tool_authorizer else None
+        # This path is reachable only through the confirmation in ChangeReview.qml;
+        # models never receive an undo tool. The gateway validates every snapshot
+        # and current byte revision under its normal workspace lock.
+        if revert and entry.get('projectChangesOnly'):
+            same_project = (self.owner.workspace_path and self.owner.gateway==endpoint
+                            and entry.get('project')==str(self.owner.workspace_path()))
+            authorize = self.owner.code_undo_authorizer() if same_project and self.owner.code_undo_authorizer else None
         files = list(self._data.get('files', []))
         def worker():
             try:
@@ -137,6 +179,7 @@ class ReplyChanges(QObject):
             entry = self.entries.get(key)
             if entry is not None:
                 if result:
+                    if result.get('restored'):entry.pop('accepted',None)
                     previous_files = entry.get('files', [])
                     entry.update({k: result[k] for k in ('files', 'canRevert', 'restored')})
                     if entry.get('incomplete'):

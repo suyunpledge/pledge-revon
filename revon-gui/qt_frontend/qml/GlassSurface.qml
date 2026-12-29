@@ -9,8 +9,8 @@ Item {
     property real hoverAmount: 0
     property point pointer: Qt.point(width / 2, 0)
     property color tint: Theme.glassTint
-    Behavior on hoverAmount { NumberAnimation { duration: glass.material.reduced ? 0 : 150 } }
-    Behavior on emphasis { NumberAnimation { duration: glass.material.reduced ? 0 : 150 } }
+    Behavior on hoverAmount { NumberAnimation { duration: glass.material.reduced ? 0 : 160; easing.type: Easing.OutCubic } }
+    Behavior on emphasis { NumberAnimation { duration: glass.material.reduced ? 0 : 180; easing.type: Easing.OutCubic } }
     readonly property bool useShader: !flat && material.hardware && !material.solid
     // mapToItem alone does not subscribe to ancestor transforms. Read the chain
     // explicitly: Popup reparents its content into Overlay only when it opens.
@@ -33,7 +33,7 @@ Item {
         id: lens
         objectName: "glassShader"
         visible: glass.useShader
-        x: -12; y: -12; width: glass.width + 24; height: glass.height + 24
+        x: -14; y: -14; width: glass.width + 28; height: glass.height + 28
         property var backgroundTexture: glass.material.raw
         property var blurredTexture: glass.material.blurred
         property vector2d surfaceSize: Qt.vector2d(glass.width, glass.height)
@@ -42,9 +42,9 @@ Item {
         property vector2d pointerPosition: glass.material.reduced ? Qt.vector2d(glass.width / 2, 0) : Qt.vector2d(glass.pointer.x, glass.pointer.y)
         property color tintColor: glass.tint
         property real cornerRadius: glass.radius
-        property real shadowPadding: 12
-        property real refractionStrength: 5 + glass.material.strength * 18
-        property real frostAmount: 0.85 - glass.material.strength * 0.42
+        property real shadowPadding: 14
+        property real refractionStrength: 7 + glass.material.strength * 20
+        property real frostAmount: 0.78 - glass.material.strength * 0.44
         property real hoverAmount: glass.hoverAmount
         property real selectedAmount: glass.emphasis
         fragmentShader: "../shaders/glass.frag.qsb"

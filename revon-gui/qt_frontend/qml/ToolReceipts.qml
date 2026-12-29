@@ -32,15 +32,29 @@ Column {
                 return true
             })
         }
-        GlassButton {
+        Column {
+            id: fileRow
             required property var modelData
-            objectName: "openToolAttachment"
             readonly property string filename: modelData.attachment.split("/").pop()
-            material: card.material; glyph: "file-text"
-            text: attachmentMetrics.elidedText(filename, Qt.ElideMiddle, Math.max(60, card.width - 60))
-            Accessible.name: "打开 " + filename
-            tip: "打开 " + filename
-            onClicked: controller.openAttachment(modelData.attachment)
+            width:card.width;spacing:4
+            Row {
+                spacing:6
+                GlassButton {
+                    objectName: "openToolAttachment"
+                    material: card.material; glyph: "file-text"
+                    text: attachmentMetrics.elidedText(fileRow.filename, Qt.ElideMiddle, Math.max(60, card.width - 162))
+                    Accessible.name: "打开 " + fileRow.filename
+                    tip: "打开 " + fileRow.filename
+                    onClicked:controller.openAttachment(fileRow.modelData.attachment)
+                }
+                GlassButton {
+                    objectName:"saveToolAttachment"
+                    material:card.material; text:"另存为";glyph:"arrow-down"
+                    onClicked:save.choose("export",fileRow.modelData.attachment,"")
+                }
+            }
+            Text {id:saved;visible:!!text;color:Theme.textMuted;font.pixelSize:12}
+            CardFileSave {id:save;onFinished:ok=>saved.text=ok?"已保存副本。":"未能保存，请保留原扩展名。"}
         }
     }
 

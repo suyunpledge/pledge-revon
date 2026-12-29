@@ -132,10 +132,17 @@ Popup {
         RowLayout {
             Layout.fillWidth: true
             Text { Layout.fillWidth: true; text: review.service.data.restored ? "✓ 已回退" : "回退前会再次检查文件版本"; color: "#8f9dad"; font.pixelSize: 12 }
+            GlassButton {
+                objectName:"keepReviewedChanges";material:review.material
+                visible:!review.confirmUndo && !review.service.data.restored
+                text:review.service.data.accepted?"已接受":"接受修改"; primary:true
+                enabled:!review.service.data.accepted && !review.service.busy && !controller.busy
+                onClicked:{review.service.accept(review.service.data.key||"");review.close()}
+            }
             GlassButton { material: review.material; visible: review.confirmUndo; text: "取消"; quiet: true; enabled: !review.service.busy; onClicked: review.confirmUndo = false }
             GlassButton {
                 objectName: "confirmRevertButton"
-                material: review.material; text: review.confirmUndo ? "确认回退" : "回退本次修改"; glyph: "undo-2"
+                material: review.material; text: review.confirmUndo ? "确认回退" : "拒绝并回退"; glyph: "undo-2"
                 visible: !review.service.data.restored
                 enabled: review.service.data.canRevert === true && !review.service.busy && !controller.busy
                 onClicked: { if (review.confirmUndo) { review.service.revert(); review.confirmUndo = false } else review.confirmUndo = true }

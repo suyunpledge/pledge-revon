@@ -1,5 +1,6 @@
 """Built-in Office model shared by the local editor and the Work conversation."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 from threading import Event, Lock
@@ -32,7 +33,9 @@ CATALOG = {
     "office_list": ("List native Office files in this workspace.", obj({})),
     "office_create": (
         "Create an editable local Office document, spreadsheet or presentation. "
-        "Supply optional initial fields. Document P1, P2 (P1.style heading/paragraph/bullet); sheet A1, B2, T2.A1; "
+        "Supply optional initial fields. Document P1, P2 (P1.style heading/paragraph/bullet/numbered/quote/header/footer/note/table). "
+        "Use tab-separated cells and newline-separated rows for a document table. "
+        "P1.format takes space-separated bold, italic, underline, left/center/right/both, optional font-yahei/font-song/font-kai and hp-24 (half-points, 16..144). Sheet A1, B2, T2.A1; "
         "Optional T1.chart JSON string: xRange/yRange and style column (text categories), line or scatter, or "
         '{"expression":"x^2","min":-5,"max":5,"title":"Parabola"}. '
         "Slides: S1 title, S1.body, S1.right (second column), S1.notes (private speaker notes), "
@@ -206,9 +209,23 @@ def editor_state(d, chart_field="T1.chart"):
     return state
 
 
+def _draft_response(doc, args, chart_field):
+    """Send only changed fields for a confirmed save against the displayed version."""
+    state = editor_state(doc, chart_field)
+    latest = doc["history"][-1] if doc["history"] else None
+    if (latest and doc["version"] == args["version"] + 1
+            and latest["version"] == doc["version"] and latest["author"] == "user"
+            and latest["changes"] == args["changes"]
+            and all(edit["value"] is not None for edit in latest["changes"])):
+        state["fields"] = {edit["field"]: edit["value"] for edit in latest["changes"]}
+        state["baseVersion"] = args["version"]
+    return state
+
+
 class OfficeController(QObject):
     changed = Signal()
     inspectChart = Signal(str, str, int, str, int)
+    editorReplied = Signal(str, str)
 
     def __init__(self, workspace, parent=None):
         super().__init__(parent)
@@ -216,10 +233,22 @@ class OfficeController(QObject):
         self._view_lock = Lock()
         self._chart_view_active = False
         self._view_requests = {}
+        self._editor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="revon-office")
+        self._recent_cache = {}
+        from .office_reader import ImportReader
+        self._reader = ImportReader()
 
     def wait_review(self, root, doc_id, proposals, cancel):
         return wait_for_review(OfficeWorkspace(root), doc_id, proposals, cancel,
                                lambda: str(self.workspace()) == root)
+
+    @Slot(result=bool)
+    def canExpandProjection(self):
+        from sysmon import available_commit_bytes
+        # Resizing a high-DPI desktop temporarily keeps both sets of render
+        # targets alive. Avoid another swap-chain allocation under pressure.
+        available = available_commit_bytes()
+        return available is None or available >= 1024 ** 3
 
     @Slot(bool)
     def setChartViewActive(self, active):
@@ -254,11 +283,57 @@ class OfficeController(QObject):
             with self._view_lock:
                 self._view_requests.pop(token, None)
 
+    def shutdown(self):
+        # Drain previously accepted saves. The worker never waits for a GUI callback.
+        self._reader.closed.set()
+        self._editor.shutdown(wait=True)
+        self._reader.close()
+
+    def _submit(self, token, operation, payload):
+        # Resolve the workspace on the GUI thread, before a potential project switch.
+        root = self.workspace()
+
+        def dispatch():
+            try:
+                response = operation(root, payload, self._recent_cache)
+            except Exception as exc:
+                response = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
+            self.editorReplied.emit(token, response)
+
+        self._editor.submit(dispatch)
+
+    @Slot(str, str)
+    def submitEditorRequest(self, token, payload):
+        self._submit(token, self._editor_request, payload)
+
+    def _editor_request(self, root, payload, recent_cache):
+        args = json.loads(payload)
+        if isinstance(args, dict) and args.get("action") in ("readPage", "closeReader"):
+            return self._reader.request(root, args)
+        return self._request(root, args, recent_cache)
+
+    @Slot(str, QUrl)
+    def submitImport(self, token, url):
+        self._submit(token, self._read_selection, QUrl(url))
+
+    def _read_selection(self, root, url, recent_cache):
+        from .input_source import EditorCapacity
+        self._reader.close()
+        try:
+            return self._import(root, url, recent_cache, allow_paging=True)
+        except EditorCapacity:
+            data = self._reader.open(root, Path(url.toLocalFile()))
+            return json.dumps({"ok": True, "data": data}, ensure_ascii=False)
+
     @Slot(str, result=str)
     def request(self, payload):
+        return self._request(self.workspace(), payload)
+
+    @staticmethod
+    def _request(root, payload, recent_cache=None):
         try:
-            a = json.loads(payload)
-            store = OfficeWorkspace(self.workspace())
+            a = payload if isinstance(payload, dict) else json.loads(payload)
+            store = OfficeWorkspace(root, recent_cache=recent_cache)
             action = a["action"]
             if action == "list":
                 data = store.recent()
@@ -297,7 +372,12 @@ class OfficeController(QObject):
                 args = a.get("args", {})
                 if action == "apply":
                     args = prepare(store, args)
-                data = editor_state(store.change(a["id"], action, args), a.get("chartField", "T1.chart"))
+                doc = store.change(a["id"], action, args)
+                chart_field = a.get("chartField", "T1.chart")
+                if action == "apply" and a.get("draft") is True:
+                    data = _draft_response(doc, args, chart_field)
+                else:
+                    data = editor_state(doc, chart_field)
             else:
                 raise ValueError("未知的办公操作。")
             return json.dumps({"ok": True, "data": data}, ensure_ascii=False)
@@ -314,16 +394,29 @@ class OfficeController(QObject):
 
     @Slot(QUrl, result=str)
     def importSelected(self, url):
+        return self._import(self.workspace(), url)
+
+    @staticmethod
+    def _import(root, url, recent_cache=None, *, allow_paging=False):
+        from .input_source import EditorCapacity
         try:
             if not url.isLocalFile():
                 raise ValueError("请选择本地文件。")
             p = Path(url.toLocalFile())
+            size = p.stat().st_size
             kind, fields = import_file(p)
-            d = OfficeWorkspace(self.workspace()).create(
+            d = OfficeWorkspace(root, recent_cache=recent_cache).create(
                 kind, p.stem[:120] or "Office", fields
             )
-            return json.dumps({"ok": True, "data": editor_state(d)}, ensure_ascii=False)
+            state = editor_state(d)
+            state["importSummary"] = {
+                "extension": p.suffix.lower(), "size": size,
+                "tables": sum(v == "table" for k, v in fields.items() if k.endswith(".style")),
+            }
+            return json.dumps({"ok": True, "data": state}, ensure_ascii=False)
         except Exception as exc:
+            if allow_paging and isinstance(exc, EditorCapacity):
+                raise
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
     def tools(self, workspace):
